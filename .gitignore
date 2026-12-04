@@ -1,2 +1,13 @@
 .superpowers/
 __pycache__/
+vae_dec.bin
+vae_dec.json
+vae_dec_ref.bin
+vae_dec_ref.json
+tests/.profile/
+tests/.cpu_audit.json
+tests/.names_shots/
+tests/.flat_table/
+tests/.globe_table/
+tests/.class_weights/
+tests/.blend_load/

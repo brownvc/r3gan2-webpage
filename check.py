@@ -1,7 +1,7 @@
 """Checks the page before a push: python check.py (exit 1 on a problem).
 
 Section order, local links and images, leftover template text, and that every heavy data file is fetched
-through DATA (config.js), so pointing DATA at the weights host moves all of them at once.
+through DATA (src/config.js), so pointing DATA at the weights host moves all of them at once.
 """
 import pathlib
 import re
@@ -29,10 +29,10 @@ for page in ['index.html', 'map.html', 'generator.html']:
         if not re.match(r'(https?:|mailto:|data:|//)', ref) and not (ROOT / ref).exists():
             problems.append(f'{page}: {ref} not found')
 
-# The comparison's samples: images/samples/<method>_<class>.jpg for every method and class in page.js.
-js = (ROOT / 'page.js').read_text(encoding='utf-8') if (ROOT / 'page.js').exists() else ''
-fig8 = re.search(r"const FIG8 = \[(.*?)\];", js)
-classes = re.search(r"const CLASSES = \[(.*?)\];", js)
+# The images page.js shows: the samples figure's (FIG8's folders and CLASSES) and the speed panels'.
+js = (ROOT / 'src' / 'page.js').read_text(encoding='utf-8') if (ROOT / 'src' / 'page.js').exists() else ''
+fig8 = re.search(r"const FIG8 = \[(.*?)\];", js, re.S)
+classes = re.search(r"const CLASSES = \[(.*?)\];", js, re.S)
 if not (fig8 and classes):
     problems.append('page.js: FIG8 or CLASSES not found')
 else:  # the samples figure: images/<folder>/<class>_<nn>.jpg, 5 per class
@@ -51,9 +51,9 @@ for leftover in ['PROJECT TITLE', 'XXXX', 'AUTHOR1', 'ALL-CAPS']:
     if leftover in index:
         problems.append(f'index.html still has template text {leftover!r}')
 
-# Heavy data: every fetch of a weight, embedding, test or ONNX file goes through DATA.
-DATA_NAME = re.compile(r"""['"`][^'"`]*?(weights\.(bin|json)|embed\.bin|test(_full)?\.bin|\.onnx)['"`]""")
-for f in ['generator.html', 'lab.js', 'map.html']:
+# Heavy data: every fetch of a weight, embedding or test file goes through DATA.
+DATA_NAME = re.compile(r"""['"`][^'"`]*?(weights\.(bin|json)|embed\.bin|test(_full)?\.bin)['"`]""")
+for f in ['generator.html', 'src/lab.js', 'map.html']:
     p = ROOT / f
     if not p.exists():
         continue

@@ -1,0 +1,525 @@
+<!doctype html> <meta charset="utf-8" /><link rel="icon" href="data:," />
+<title>labels.js check</title>
+<!-- tests/labels_page.py runs window.runChecks(): labels.js's sprites and lines, drawn into a texture and read back,
+     against 2D canvas drawings made by this page's copy of the 2D canvas calls that drew the names before labels.js. -->
+<script type="module">
+  import { createLabels, packShelves } from '../src/labels.js';
+
+  const W = 512,
+    H = 256,
+    DPR = 2,
+    Q4 = Math.log(2) / 4;
+  // mem's bound: it took 32,309,848 bytes at 679de5b (rgba8unorm pictures of whole pills), 4,208,914 with r8unorm cells of
+  // the text's ink alone (Chrome on Windows, the test page's fonts); that with 10% to spare, under a fifth of 679de5b's
+  const MEM_MAX = Math.floor(4208914 * 1.1);
+  // the 2D canvas calls that drew the names before labels.js (map.html: DYN_FONT, still its fonts, and drawDyn; globeview.js:
+  // drawLabels), kept here as the reference to compare with
+  const DYN_FONT = {
+    cls: ['600 14px freight-sans-pro, system-ui, sans-serif', 0, 16],
+    grp: ['600 17px freight-sans-pro, system-ui, sans-serif', 1.5, 8],
+  };
+  const mc = new OffscreenCanvas(1, 1).getContext('2d');
+  function cssWidth(text, style, dpr) {
+    if (style === 'globe') {
+      mc.font = `600 ${13 * dpr}px system-ui, sans-serif`;
+      mc.letterSpacing = '0px';
+      return (mc.measureText(text).width + 14 * dpr) / dpr;
+    }
+    const f = style === 'pill' ? DYN_FONT.cls : DYN_FONT.grp;
+    mc.font = f[0];
+    mc.letterSpacing = `${f[1]}px`;
+    return mc.measureText(text).width + f[2];
+  }
+  function drawToday(ctx, text, style, x, y, dpr) {
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    if (style === 'globe') {
+      ctx.font = `600 ${13 * dpr}px system-ui, sans-serif`;
+      ctx.letterSpacing = '0px';
+      const tw = cssWidth(text, style, dpr) * dpr,
+        th = 20 * dpr;
+      ctx.fillStyle = 'rgba(33,37,41,0.78)';
+      ctx.beginPath();
+      ctx.roundRect(x - tw / 2, y - th / 2, tw, th, th / 2);
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.fillText(text, x, y + 0.5 * dpr);
+      return;
+    }
+    const f = style === 'pill' ? DYN_FONT.cls : DYN_FONT.grp;
+    ctx.font = f[0].replace(/\d+px/, (m) => `${Math.round(parseInt(m) * dpr)}px`);
+    ctx.letterSpacing = `${f[1] * dpr}px`;
+    if (style === 'pill') {
+      const tw = cssWidth(text, style, dpr) * dpr,
+        th = 22 * dpr;
+      ctx.fillStyle = 'rgba(33,37,41,0.78)';
+      ctx.beginPath();
+      ctx.roundRect(x - tw / 2, y - th / 2, tw, th, th / 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(text, x, y + 0.5 * dpr);
+    } else {
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = 4 * dpr;
+      ctx.strokeStyle = 'rgba(0,0,0,0.65)';
+      ctx.strokeText(text, x, y);
+      ctx.fillStyle = 'rgba(255,255,255,0.92)';
+      ctx.fillText(text, x, y);
+    }
+  }
+  // on black: RGBA bytes, and edge: 1 for the pixels whose centre is on a pill's curved ends (past its straight part) and
+  // within 0.75 px of its outline
+  function reference(draws) {
+    const ctx = new OffscreenCanvas(W, H).getContext('2d');
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, W, H);
+    for (const d of draws) drawToday(ctx, ...d);
+    const px = ctx.getImageData(0, 0, W, H).data;
+    px.edge = new Uint8Array(W * H);
+    for (const [text, style, cx, cy, dpr] of draws) {
+      if (style === 'halo') continue;
+      const tw = cssWidth(text, style, dpr) * dpr,
+        th = (style === 'pill' ? 22 : 20) * dpr,
+        r = Math.min(tw, th) / 2;
+      for (let y = Math.max(0, Math.floor(cy - th / 2 - 2)); y < Math.min(H, cy + th / 2 + 2); y++)
+        for (
+          let x = Math.max(0, Math.floor(cx - tw / 2 - 2));
+          x < Math.min(W, cx + tw / 2 + 2);
+          x++
+        ) {
+          const qx = Math.abs(x + 0.5 - cx) - tw / 2 + r,
+            qy = Math.abs(y + 0.5 - cy) - th / 2 + r;
+          if (qx > 0 && Math.abs(Math.hypot(qx, Math.max(qy, 0)) - r) < 0.75)
+            px.edge[y * W + x] = 1;
+        }
+    }
+    return px;
+  }
+
+  let device, format;
+  async function newDevice() {
+    const adapter = await navigator.gpu.requestAdapter();
+    device = await adapter.requestDevice();
+    device.addEventListener('uncapturederror', (e) =>
+      console.error('WebGPU error: ' + e.error.message),
+    );
+    format = navigator.gpu.getPreferredCanvasFormat();
+  }
+  // One frame into a W x H texture of the canvas's format, cleared to black (alpha 1, or 0 with clear0), with a depth
+  // attachment of format `depth` cleared to 0 if given: RGBA bytes.
+  async function frame(draw, clear0 = false, depth = '') {
+    const tex = device.createTexture({ size: [W, H], format, usage: 0x11 }); // RENDER_ATTACHMENT | COPY_SRC
+    const out = device.createBuffer({ size: W * H * 4, usage: 0x9 }); // MAP_READ | COPY_DST
+    const enc = device.createCommandEncoder();
+    const dt = depth && device.createTexture({ size: [W, H], format: depth, usage: 0x10 }); // RENDER_ATTACHMENT
+    const pass = enc.beginRenderPass({
+      colorAttachments: [
+        {
+          view: tex.createView(),
+          loadOp: 'clear',
+          storeOp: 'store',
+          clearValue: [0, 0, 0, clear0 ? 0 : 1],
+        },
+      ],
+      depthStencilAttachment: dt
+        ? {
+            view: dt.createView(),
+            depthClearValue: 0,
+            depthLoadOp: 'clear',
+            depthStoreOp: 'discard',
+          }
+        : undefined,
+    });
+    draw(pass);
+    pass.end();
+    enc.copyTextureToBuffer({ texture: tex }, { buffer: out, bytesPerRow: W * 4 }, [W, H]);
+    device.queue.submit([enc.finish()]);
+    await out.mapAsync(1);
+    const px = new Uint8Array(out.getMappedRange()).slice();
+    out.destroy();
+    tex.destroy();
+    if (dt) dt.destroy();
+    if (format === 'bgra8unorm')
+      for (let i = 0; i < px.length; i += 4) {
+        const t = px[i];
+        px[i] = px[i + 2];
+        px[i + 2] = t;
+      }
+    return px;
+  }
+  // The largest difference of a frame a from b = reference(...), away from the pills' curved ends' outlines. There (b.edge)
+  // the canvas covers a pixel by 4 samples of its flattened curve and the shader by the distance to the true one: each channel
+  // there may differ by up to EDGE (half a pixel's coverage of the pill's largest channel, 0.78 * 41 = 32; measured up to
+  // 14 at dpr 1 to 3), and more counts as 255. edgeMax: the largest seen there.
+  const EDGE = 16;
+  let edgeMax = 0;
+  const maxDiff = (a, b) => {
+    let m = 0;
+    for (let i = 0; i < a.length; i++) {
+      if (i % 4 === 3) continue;
+      const d = Math.abs(a[i] - b[i]);
+      if (b.edge[i >> 2]) {
+        edgeMax = Math.max(edgeMax, d);
+        if (d > EDGE) m = 255;
+      } else m = Math.max(m, d);
+    }
+    return m;
+  };
+  const lit = (px) => {
+    let n = 0;
+    for (let i = 0; i < px.length; i += 4) n += px[i] | px[i + 1] | px[i + 2] ? 1 : 0;
+    return n;
+  };
+  const view = (o) => ({ W, H, sd: 1, s: 8, ox: 0, oy: 0, alpha: 1, ...o });
+
+  // (a): a pill, a halo and a globe name at fractional positions (b = Infinity for the last two), against today's drawing
+  // at the rounded positions (the halo in an atlas of its own: an atlas is all halo names or none)
+  const ITEMS = [
+      { text: 'goldfish', style: 'pill' },
+      { text: 'tench', style: 'globe' },
+    ],
+    HALO = [{ text: 'Fishes', style: 'halo' }];
+  async function checkA() {
+    const L = createLabels(device, format),
+      A = L.atlas(ITEMS, DPR),
+      B = L.atlas(HALO, DPR),
+      S = L.sprites(A, 4),
+      Sh = L.sprites(B, 1);
+    S.set(0, 200.4, 100.6, 0, 4, 16);
+    Sh.set(0, 400.3, 50.2, 0, 4, Infinity);
+    S.set(1, 380.6, 200.4, 1, 4, Infinity);
+    S.count = 2;
+    Sh.count = 1;
+    const px = await frame((p) => {
+      S.draw(p, view({}));
+      Sh.draw(p, view({}));
+    });
+    const ref = reference([
+      ['goldfish', 'pill', 200, 101, DPR],
+      ['Fishes', 'halo', 400, 50, DPR],
+      ['tench', 'globe', 381, 200, DPR],
+    ]);
+    const widths = [
+        ...ITEMS.map((it, i) => [A.width(i), cssWidth(it.text, it.style, DPR)]),
+        [B.width(0), cssWidth('Fishes', 'halo', DPR)],
+      ],
+      d = maxDiff(px, ref);
+    A.destroy();
+    B.destroy();
+    return {
+      ok: d <= 2 && lit(px) > 3000 && widths.every(([a, b]) => a === b),
+      detail: `largest difference ${d} of 255 (${edgeMax} on the pills' outlines), ${lit(px)} px lit, widths ${JSON.stringify(widths)}`,
+    };
+  }
+  const checks = {
+    a: checkA,
+    async b() {
+      // a sixteenth of an octave above a: a quarter of the alpha (on transparent)
+      const L = createLabels(device, format),
+        A = L.atlas(ITEMS.slice(0, 1), DPR),
+        S = L.sprites(A, 1);
+      S.set(0, 200.4, 100.6, 0, 4, 16);
+      S.count = 1;
+      const full = await frame((p) => S.draw(p, view({})), true),
+        q = await frame((p) => S.draw(p, view({ s: 4 * 2 ** (1 / 16) })), true);
+      let sf = 0,
+        sq = 0;
+      for (let i = 3; i < full.length; i += 4) {
+        sf += full[i];
+        sq += q[i];
+      }
+      A.destroy();
+      return {
+        ok: sf > 0 && Math.abs(sq / sf - 0.25) <= 0.02,
+        detail: `alpha ratio ${(sq / sf).toFixed(4)}`,
+      };
+    },
+    async c() {
+      // outside a < s < b: nothing
+      const L = createLabels(device, format),
+        A = L.atlas(ITEMS.slice(0, 1), DPR),
+        S = L.sprites(A, 1);
+      S.set(0, 200.4, 100.6, 0, 4, 16);
+      S.count = 1;
+      const lo = await frame((p) => S.draw(p, view({ s: 3.9 }))),
+        hi = await frame((p) => S.draw(p, view({ s: 16.5 })));
+      A.destroy();
+      return {
+        ok: lit(lo) === 0 && lit(hi) === 0,
+        detail: `lit below a: ${lit(lo)}, above b: ${lit(hi)}`,
+      };
+    },
+    async zero() {
+      // a = 0 (shown from the start): full alpha at any zoom, and no instance's float uploaded is not finite
+      // (ln 0 = -Infinity, and WGSL arithmetic does not define infinities)
+      const L = createLabels(device, format),
+        A = L.atlas(ITEMS.slice(0, 1), DPR),
+        S = L.sprites(A, 1),
+        q = device.queue,
+        write = q.writeBuffer;
+      let bad = 0;
+      q.writeBuffer = function (buf, off, data, dOff = 0, size) {
+        if (data instanceof ArrayBuffer) {
+          const f = new Float32Array(data, dOff, size / 4);
+          for (let i = 0; i < f.length; i += 8)
+            for (let k = 0; k < 4; k++) bad += !Number.isFinite(f[i + k]);
+        }
+        return write.apply(this, arguments);
+      };
+      try {
+        S.set(0, 200.4, 100.6, 0, 0, Infinity);
+        S.count = 1;
+        const ref = reference([['goldfish', 'pill', 200, 101, DPR]]),
+          ds = [];
+        for (const s of [1e-3, 1, 1e4])
+          ds.push(maxDiff(await frame((p) => S.draw(p, view({ s }))), ref));
+        A.destroy();
+        return {
+          ok: bad === 0 && ds.every((d) => d <= 2),
+          detail: `${bad} instance floats not finite; largest difference at zooms 1e-3, 1, 1e4: ${ds.join(', ')} of 255`,
+        };
+      } finally {
+        delete q.writeBuffer;
+      }
+    },
+    async d() {
+      // a segment 2 px wide from (10, 50) to (110, 50): rows 49-50 from x = 9 to 110, white, and nothing else
+      const L = createLabels(device, format),
+        Ln = L.lines(2);
+      Ln.set(0, 10, 50, 110, 50, 1, 1);
+      Ln.count = 1;
+      const px = await frame((p) => Ln.draw(p, view({ widthPx: 2, fade: false })));
+      let bad = 0;
+      for (let y = 0; y < H; y++)
+        for (let x = 0; x < W; x++) {
+          const on = y >= 49 && y <= 50 && x >= 9 && x <= 110,
+            i = 4 * (y * W + x);
+          if (
+            on
+              ? px[i] !== 255 || px[i + 1] !== 255 || px[i + 2] !== 255
+              : px[i] | px[i + 1] | px[i + 2]
+          )
+            bad++;
+        }
+      return { ok: bad === 0, detail: `${bad} pixels wrong, ${lit(px)} lit (expected ${2 * 102})` };
+    },
+    async depth() {
+      // with a depth format, each shape covers a pixel once and a later shape draws over it: shape 0 an L
+      // (its square caps overlap at the corner), shape 1 a run along part of its top. At alpha 0.5 on transparent: shape 0
+      // alone 128 (the corner too), shape 1 over shape 0 191, shape 1 alone 128.
+      const L = createLabels(device, format),
+        Ln = L.lines(3, 'depth16unorm');
+      Ln.set(0, 10, 50, 110, 50, 1, 1, 0);
+      Ln.set(1, 110, 50, 110, 150, 1, 1, 0);
+      Ln.set(2, 60, 50, 200, 50, 1, 1, 1);
+      Ln.count = 3;
+      const px = await frame(
+        (p) => Ln.draw(p, view({ widthPx: 2, fade: false, alpha: 0.5 })),
+        true,
+        'depth16unorm',
+      );
+      let lit = 0,
+        half = 0,
+        both = 0;
+      for (let i = 3; i < px.length; i += 4)
+        if (px[i]) {
+          lit++;
+          if (Math.abs(px[i] - 128) <= 1) half++;
+          else if (Math.abs(px[i] - 191) <= 1) both++;
+        }
+      return {
+        ok: lit === 584 && half === 480 && both === 104,
+        detail: `${lit} px lit (expected 584), ${half} at 128 (480), ${both} at 191 (104)`,
+      };
+    },
+    async e() {
+      // origin (2^25, 2^25), rel (0.5, 0.5), sd 64: where the doubles say
+      const L = createLabels(device, format),
+        A = L.atlas(ITEMS.slice(0, 1), DPR),
+        S = L.sprites(A, 1);
+      const O = 2 ** 25,
+        vx = O + 1.3,
+        vy = O - 0.7,
+        sd = 64;
+      S.origin = [O, O];
+      S.set(0, 0.5, 0.5, 0, 4, 16);
+      S.count = 1;
+      const ox = W / 2 + (S.origin[0] - vx) * sd,
+        oy = H / 2 + (S.origin[1] - vy) * sd;
+      const cx = Math.round(W / 2 + (O + 0.5 - vx) * sd),
+        cy = Math.round(H / 2 + (O + 0.5 - vy) * sd);
+      const px = await frame((p) => S.draw(p, view({ sd, ox, oy }))),
+        d = maxDiff(px, reference([['goldfish', 'pill', cx, cy, DPR]]));
+      A.destroy();
+      return {
+        ok: d <= 2 && lit(px) > 1000,
+        detail: `centre (${cx}, ${cy}), largest difference ${d} of 255`,
+      };
+    },
+    async layers() {
+      // past maxTextureDimension2D in height: a second layer; the first and last names drawn right
+      const L = createLabels(device, format),
+        D = 4,
+        items = Array.from({ length: 2400 }, (_, i) => ({ text: `goldfish ${i}`, style: 'pill' }));
+      const A = L.atlas(items, D),
+        S = L.sprites(A, 2),
+        last = items.length - 1,
+        r = A.rect(last);
+      S.set(0, 140.2, 64.4, 0, 4, 16);
+      S.set(1, 370.4, 180.3, last, 4, 16);
+      S.count = 2;
+      const px = await frame((p) => S.draw(p, view({})));
+      const d = maxDiff(
+        px,
+        reference([
+          [items[0].text, 'pill', 140, 64, D],
+          [items[last].text, 'pill', 370, 180, D],
+        ]),
+      );
+      // shelves go down in order, so a name above the one before it starts a new layer (rect: v within its layer)
+      const k = items.findIndex((_, i) => i && A.rect(i)[1] < A.rect(i - 1)[1]);
+      // the layers balanced (an array texture's layers share one size): no taller than the single-layer height's share
+      // plus a shelf, and bytes the texture's
+      const sizes = items.map((_, i) => A.rect(i).slice(4)),
+        lim = device.limits.maxTextureDimension2D,
+        total = packShelves(sizes, Math.min(4096, lim)).H;
+      const shelf = Math.max(...sizes.map((s) => s[1])),
+        layers = 1 + Math.max(...items.map((_, i) => A.cells[8 * i + 2]));
+      const r0 = A.rect(0),
+        TW = Math.round(r0[4] / (r0[2] - r0[0])),
+        TH = Math.round(r0[5] / (r0[3] - r0[1])),
+        bytes = A.bytes;
+      A.destroy();
+      // bytes: the r8unorm texture's and the item table's (32 an item)
+      const even =
+        TH <= Math.ceil(total / layers) + shelf &&
+        bytes === TW * TH * layers + 32 * items.length &&
+        L.atlasBytes(items, D) === bytes;
+      return {
+        ok: d <= 2 && k > 0 && even,
+        detail: `largest difference ${d} of 255, second layer from name ${k}, last name's rect ${r.map((v) => +v.toFixed(4))}, limit ${lim}; ${layers} layers of ${TW} x ${TH} for ${total} px of shelves (a shelf ${shelf}), ${bytes} bytes`,
+      };
+    },
+    async uploads() {
+      // a draw uploads the instances set since the last one, and only those
+      const L = createLabels(device, format),
+        A = L.atlas(ITEMS, DPR),
+        S = L.sprites(A, 100),
+        q = device.queue,
+        write = q.writeBuffer;
+      let bytes = 0;
+      q.writeBuffer = function (buf, off, data, dOff = 0, size) {
+        const k = data.BYTES_PER_ELEMENT || 1;
+        bytes += size !== undefined ? size * k : data.byteLength - dOff * k;
+        return write.apply(this, arguments);
+      };
+      const drawn = async () => {
+        bytes = 0;
+        await frame((p) => S.draw(p, view({})));
+        return bytes;
+      };
+      try {
+        for (let i = 0; i < 50; i++) S.set(i, 10 + i, 10, i % 2, 4, 16);
+        S.count = 50;
+        const all = await drawn(),
+          none = await drawn();
+        S.set(7, 30, 30, 1, 4, 16);
+        S.set(9, 30, 30, 1, 4, 16);
+        const three = await drawn();
+        const one = (all - none) / 50;
+        A.destroy();
+        return {
+          ok: one > 0 && three - none === 3 * one,
+          detail: `bytes: 50 set ${all}, none ${none}, 7 and 9 set ${three}`,
+        };
+      } finally {
+        delete q.writeBuffer;
+      }
+    },
+    async job() {
+      // atlasJob: the same atlas as atlas, in more than one step
+      const L = createLabels(device, format),
+        D = 2,
+        items = Array.from({ length: 1000 }, (_, i) => ({
+          text: `class ${i} ${'x'.repeat(i % 23)}`,
+          style: i % 3 ? 'globe' : 'pill',
+        }));
+      const B = L.atlas(items, D),
+        job = L.atlasJob(items, D);
+      let steps = 0,
+        r;
+      while (!(r = job.next()).done) steps++;
+      const A = r.value,
+        same =
+          A.bytes === B.bytes &&
+          A.cells.every((v, i) => v === B.cells[i]) &&
+          items.every((_, i) => A.width(i) === B.width(i));
+      A.destroy();
+      B.destroy();
+      return {
+        ok: steps > 1 && same && typeof L.atlasJob === 'function',
+        detail: `${steps} steps, same cells, widths and bytes: ${same}`,
+      };
+    },
+    async edges() {
+      // an empty atlas, no room, nothing set: no errors, nothing drawn; halo and other names in one atlas: it throws
+      const L = createLabels(device, format),
+        A = L.atlas([], DPR),
+        S = L.sprites(A, 0),
+        S2 = L.sprites(A, 4),
+        Ln = L.lines(0);
+      S.set(0, 10, 10, 0, 4, 16);
+      S.count = 1;
+      Ln.set(0, 0, 0, 9, 9, 1, 1);
+      Ln.count = 1;
+      const px = await frame((p) => {
+        S.draw(p, view({}));
+        S2.draw(p, view({}));
+        Ln.draw(p, view({ widthPx: 2 }));
+      });
+      A.destroy();
+      let threw = false;
+      try {
+        L.atlas([...ITEMS, ...HALO], DPR).destroy();
+      } catch {
+        threw = true;
+      }
+      return {
+        ok: lit(px) === 0 && threw,
+        detail: `${lit(px)} px lit, mixed atlas threw: ${threw}`,
+      };
+    },
+    async mem() {
+      // the 1,000 class names' 'pill' atlas at dpr 2 takes at most MEM_MAX bytes, and atlasBytes says what it takes
+      const names = await (await fetch('../data/classes.json')).json(),
+        items = names.map((text) => ({ text, style: 'pill' }));
+      const L = createLabels(device, format),
+        A = L.atlas(items, 2),
+        bytes = A.bytes;
+      A.destroy();
+      return {
+        ok: bytes <= MEM_MAX && L.atlasBytes(items, 2) === bytes,
+        detail: `${names.length} names, ${bytes} bytes (at most ${MEM_MAX}), atlasBytes ${L.atlasBytes(items, 2)}`,
+      };
+    },
+    async f() {
+      // a new device, a new createLabels: (a) again
+      device.destroy();
+      await newDevice();
+      return checkA();
+    },
+  };
+  window.runChecks = async () => {
+    await newDevice();
+    const out = [];
+    for (const [name, fn] of Object.entries(checks)) {
+      try {
+        out.push([name, ...Object.values(await fn())]);
+      } catch (e) {
+        out.push([name, false, String((e && e.stack) || e)]);
+      }
+    }
+    return out;
+  };
+  window.ready = true;
+</script>

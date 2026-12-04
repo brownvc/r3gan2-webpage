@@ -16,7 +16,7 @@ def check(cond, what):
 check.failed = 0
 
 with sync_playwright() as p:
-    b = p.chromium.launch(channel='chrome', headless=False, args=['--enable-unsafe-webgpu'])
+    b = p.chromium.launch(channel='chrome', headless=not __import__('os').environ.get('HEADED'), args=['--enable-unsafe-webgpu'])
     c = b.new_context(viewport={'width': 1200, 'height': 800}, has_touch=True)
     pg = c.new_page(); errors = []
     pg.on('console', lambda m: errors.append(m.text) if m.type == 'error' else None)
@@ -37,6 +37,9 @@ with sync_playwright() as p:
     def colours(clip):  # in a screenshot of the map area: white-ish line pixels, and pixels of the dot's / arrow's red
         im = Image.open(io.BytesIO(pg.screenshot(clip=clip))).convert('RGB'); px = list(im.get_flattened_data()) if hasattr(im, 'get_flattened_data') else list(im.getdata())
         return sum(1 for r, gg, bb in px if r > 250 and gg > 250 and bb > 250), sum(1 for r, gg, bb in px if r > 170 and gg < 30 and bb < 30)
+    def ink(pg, sel):  # the share of an element's pixels that are not black, from a screenshot of it (a WebGPU canvas has no pixels to ask for)
+        im = Image.open(io.BytesIO(pg.locator(sel).screenshot())).convert('RGB'); px = list(im.get_flattened_data()) if hasattr(im, 'get_flattened_data') else list(im.getdata())
+        return sum(1 for r, gg, bb in px if r + gg + bb > 30) / len(px)
     AREA = {'x': 240, 'y': 60, 'width': 600, 'height': 560}   # the map between the overlays
     # is the arrow (its place in the page's test hook, CSS px in the map area) clear of every overlay?
     CLEAR = """() => { const a = window.__path.arrow; if (!a) return 'no arrow'; const w = document.getElementById('wrap').getBoundingClientRect(), x = w.left + a[0], y = w.top + a[1];
@@ -54,8 +57,8 @@ with sync_playwright() as p:
         v0 = state(); pg.keyboard.press('d'); stroke(line(cx - 150, cy - 40, cx + 150, cy + 60)); s = path()
         check(s['n'] > 20 and not s['loop'] and not s['drawing'] and not turned(v0, state()) and shown('pathwin'), f"{name}: an open stroke is drawn ({s['n']} points), the view stays put, the window shows")
         w1, r1 = colours(AREA); check(w1 > w0 + 400 and r1 > r0 + 60, f'{name}: the line and its dot show ({w1 - w0} white px, {r1 - r0} red px)')
-        ink = pg.evaluate("() => { const d = document.getElementById('pathcv').getContext('2d').getImageData(0, 0, 256, 256).data; let n = 0; for (let i = 0; i < d.length; i += 4) n += d[i] + d[i + 1] + d[i + 2] > 30; return n; }")
-        check(ink > 20000, f'{name}: the window plays frames ({ink} px drawn)')
+        share = ink(pg, '#pathcv')
+        check(share > 0.3, f'{name}: the window plays frames ({100 * share:.0f}% of its pixels drawn)')
         # the playhead travels: its place along the path changes
         s1 = path()['s']; pg.wait_for_timeout(700); s2 = path()['s']; check(s1 != s2, f'{name}: the playhead moves along the path ({s1:.1f} -> {s2:.1f})')
         # right-click clears (Draw mode stays on)

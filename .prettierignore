@@ -1,0 +1,6 @@
+*.json
+*.md
+images/
+videos/
+tests/.*/
+.superpowers/
