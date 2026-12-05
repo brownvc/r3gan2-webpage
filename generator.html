@@ -460,6 +460,9 @@
         opacity: 0.4;
         cursor: default;
       } /* e.g. Class tour with the faces model */
+      .nofit {
+        opacity: 0.4;
+      } /* killed the tab last time here (caps.js); still clickable, to try again */
       .segsub {
         display: flex;
         margin-top: 4px;
@@ -649,6 +652,20 @@
       }
       #log:empty {
         display: none;
+      }
+      /* the log's Copy button, at its top right; the text keeps clear of it */
+      .logbox {
+        position: relative;
+      }
+      .logbox #log {
+        padding-right: 64px;
+      }
+      .rail .logbox button#logcopy {
+        position: absolute;
+        top: 16px;
+        right: 6px;
+        font-size: 12px;
+        padding: 2px 8px;
       }
 
       footer {
@@ -925,9 +942,12 @@
               ><span>Compare with PyTorch output</span>
               <button id="bench" class="plain">Benchmark</button><span>Time this model</span>
               <button id="report" class="plain">Speed report</button
-              ><span>Time all models, FP32 and FP16; copy result. Asks before downloading.</span>
+              ><span>Time all models, FP32 and FP16. Asks before downloading.</span>
             </div>
-            <pre id="log"></pre>
+            <div class="logbox">
+              <pre id="log"></pre>
+              <button id="logcopy" class="plain" hidden>Copy</button>
+            </div>
           </details>
         </section>
       </aside>
@@ -1060,10 +1080,11 @@
       });
     </script>
     <script type="module">
-      import { createFastGAN } from './src/fastgan.js?v=20261201a';
+      import { createFastGAN } from './src/fastgan.js?v=20261205a';
       import { DATA } from './src/config.js';
       import {
         cachedBytes as stored,
+        cachedChunks,
         savedInBrowser,
         gpuLostNotice,
         scoped,
@@ -1073,12 +1094,18 @@
         cachedJSON,
         f16Why,
         explainOff,
-      } from './src/lab.js?v=20261204c';
-      import { createFlux2Decoder } from './src/flux2dec.js?v=20261201a';
+      } from './src/lab.js?v=20261205a';
+      import { loading, loaded, noFit, tryAgain, NOFIT_WHY, WARN_WHY } from './src/caps.js?v=20261205a';
+      import { createFlux2Decoder } from './src/flux2dec.js?v=20261205a';
       import { createTiles } from './src/tiles.js?v=20261202a';
       const data = (f) => DATA + f; // weights, embeddings, test vectors, decoder
+      // A line in the log; it scrolls to the bottom unless the reader has scrolled up.
       const log = (s) => {
-        document.getElementById('log').textContent += s + '\n';
+        const el = document.getElementById('log'),
+          atEnd = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+        el.textContent += s + '\n';
+        if (atEnd) el.scrollTop = el.scrollHeight;
+        document.getElementById('logcopy').hidden = false;
         console.log(s);
       };
       let lastErr = '';
@@ -1200,10 +1227,12 @@
           });
         $('gh16').checked = true;
         $('full').checked = false; // Chrome restores checkbox state on reload; FP16 generator by default where supported
-        if (SMALL_DEVICE) {
-          $('full').disabled = true;
-          $('full').parentElement.title = 'Needs a larger device';
-        } // the 200 MB FP32 decoder
+        // The 200 MB FP32 decoder: never blocked; warned on a small device, greyed once it killed the tab (caps.js)
+        const decWhy = noFit('flux2') ? NOFIT_WHY : SMALL_DEVICE ? WARN_WHY : '';
+        if (decWhy) {
+          $('full').parentElement.title = `The full FLUX.2 decoder ${decWhy}`;
+          $('full').parentElement.classList.toggle('nofit', noFit('flux2'));
+        }
 
         // Models. Each one's files carry its prefix (made by demo/convert.py in the R3GAN2 code repo).
         const MODELS = {
@@ -1238,7 +1267,8 @@
         const status = (s) => {
           $('status').textContent = s;
         };
-        const cachedBytes = (name, what) => stored(name, status, { what, log });
+        // weights as they arrive, uploaded to the GPU as they come (never whole in memory)
+        const chunks = (name, what) => cachedChunks(name, status, { what, log });
         // a model's small files through browser storage too, so a stored model loads with no connection
         const f32 = (f) => stored(f).then((b) => new Float32Array(b));
         const names = await get('data/classes.json').then((r) => r.json());
@@ -1256,10 +1286,10 @@
         async function loadModel(code) {
           const d = MODELS[code];
           const man = await cachedJSON(data(d.wfile + '.json'));
-          const wbin = await cachedBytes(
-            data(d.wfile + '.bin'),
-            `weights (${d.label}${d.ffhq ? '' : ' + TAEF2'}, FP32)`,
-          );
+          // src(): the weights for one build; not kept, so a rebuild (another precision, or this model again after a
+          // failed switch) reads them again from browser storage
+          const src = () =>
+            chunks(data(d.wfile + '.bin'), `weights (${d.label}${d.ffhq ? '' : ' + TAEF2'}, FP32)`);
           const [embed, test] = await Promise.all([
             d.ffhq ? null : f32(data(d.pre + 'embed.bin')),
             f32(data(d.ffhq ? 'ffhq_test.bin' : d.pre + 'test.bin')),
@@ -1274,7 +1304,7 @@
           tv.n = test.subarray(o, (o += N));
           tv.l = d.ffhq ? null : test.subarray(o, (o += 32768));
           tv.i = test.subarray(o, (o += 196608));
-          return { code, ...d, man, wbin, embed, N, tv, nets: {}, tiFull: null };
+          return { code, ...d, man, src, embed, N, tv, nets: {}, tiFull: null };
         }
         const label = () =>
           Mdl.ffhq
@@ -1294,7 +1324,7 @@
             const net = await scoped(
               device,
               Mdl.label,
-              () => createFastGAN(device, Mdl.man, Mdl.wbin, { half, gHalf }),
+              () => createFastGAN(device, Mdl.man, Mdl.src(), { half, gHalf }),
               (n) => n.destroy(),
             );
             Mdl.nets[key] = { net, draw: net.attach($('cv')) };
@@ -1327,9 +1357,10 @@
                 fdecP = null; // not here, or the server couldn't be asked: the next use asks again
                 return null;
               }
+              loading('flux2'); // crash memory (caps.js): cleared after its first decode (fullRun), or an error
               const t0 = performance.now(),
                 man = await cachedJSON(at.base + 'vae_dec.json');
-              const w = await cachedBytes(at.base + 'vae_dec.bin', 'full FLUX.2 decoder (FP32)');
+              const w = chunks(at.base + 'vae_dec.bin', 'full FLUX.2 decoder (FP32)');
               fdec = await scoped(
                 device,
                 'the full FLUX.2 decoder',
@@ -1343,6 +1374,7 @@
             })
             .catch((e) => {
               fdecP = null;
+              loaded('flux2');
               throw e;
             })); // a later use tries again
         const fullRun = (go) => {
@@ -1350,9 +1382,13 @@
             fullN.decodes++;
             return go();
           });
-          fq = r.catch((e) => {
-            if (e.message === 'cancelled') fullN.cancelled++;
-          });
+          fq = r.then(
+            () => loaded('flux2'),
+            (e) => {
+              loaded('flux2');
+              if (e.message === 'cancelled') fullN.cancelled++;
+            },
+          );
           return r;
         }; // go: the decode, in its turn
         // One frame: returns when the image is on the canvas. With the full decoder: the generator, then flux2dec.js.
@@ -1463,15 +1499,25 @@
           have.add(Mdl.code);
           const need = all.filter((c) => !have.has(c)),
             nm = (c) => MODELS[c].size || 'FFHQ';
-          let todo = all;
+          // never one that killed the tab last time (caps.js); on a small device, M and L only if the reader says so
+          let todo = all.filter((c) => !noFit(c));
+          const dl = need.filter((c) => todo.includes(c)),
+            risky = todo.filter((c) => SMALL_DEVICE && (c === 'm' || c === 'l'));
           if (
-            need.length &&
+            (dl.length || risky.length) &&
             !confirm(
-              `The speed report times all four models. ${need.map((c) => `${nm(c)} (${SIZES[c]})`).join(', ')} ${need.length > 1 ? "aren't" : "isn't"} saved in this browser yet.\n\n` +
-                `OK: download ${need.reduce((a, c) => a + parseInt(SIZES[c]), 0)} MB and time all four.\nCancel: time only the models already saved.`,
+              `The speed report times ${todo.length === 4 ? 'all four models' : todo.map(nm).join(', ')}.` +
+                (dl.length
+                  ? ` ${dl.map((c) => `${nm(c)} (${SIZES[c]})`).join(', ')} ${dl.length > 1 ? "aren't" : "isn't"} saved in this browser yet.`
+                  : '') +
+                (risky.length
+                  ? ` ${risky.map(nm).join(' and ')} may not fit on this device: loading ${risky.length > 1 ? 'them' : 'it'} can close this tab.`
+                  : '') +
+                `\n\nOK: ${dl.length ? `download ${dl.reduce((a, c) => a + parseInt(SIZES[c]), 0)} MB and ` : ''}time them all.\n` +
+                `Cancel: time only ${risky.length ? 'the others' : 'the models'}${dl.length ? ' already saved' : ''}.`,
             )
           )
-            todo = all.filter((c) => have.has(c));
+            todo = todo.filter((c) => have.has(c) && !risky.includes(c));
           const was = Mdl.code,
             ids = ['th16', 'gh16', 'full'],
             keep = ids.map((id) => $(id).checked);
@@ -1483,7 +1529,7 @@
           for (const code of all) {
             const name = nm(code);
             if (!todo.includes(code)) {
-              out.push(`${name} not timed`);
+              out.push(noFit(code) ? `${name} didn’t fit last time` : `${name} not timed`);
               continue;
             }
             if (Mdl.code !== code) await switchModel(code);
@@ -1521,16 +1567,19 @@
             : navigator.userAgent;
           const line = `R3GAN2 images/s, FP32 generator: ${out.join(', ')}${out16.length ? ` | FP16 generator: ${out16.join(', ')}` : ''} | GPU ${[i.vendor, i.architecture, i.description].filter(Boolean).join(' ')} | ${browser}, ${navigator.userAgentData?.platform || navigator.platform} | TAEF2 ${hasF16 ? 'FP16' : 'FP32'}`;
           log(line);
-          try {
-            await navigator.clipboard.writeText(line);
-            $('shared').textContent = 'Speed report copied';
-          } catch (e) {
-            $('shared').textContent = 'Copy the speed report from the Developer log';
-          }
-          setTimeout(() => {
-            $('shared').textContent = '';
-          }, 4000);
         }
+        // Copy: the log's text, on the reader's click (no clipboard access otherwise)
+        $('logcopy').onclick = async () => {
+          const b = $('logcopy');
+          try {
+            await navigator.clipboard.writeText($('log').textContent);
+            b.textContent = 'Copied';
+          } catch (e) {
+            getSelection().selectAllChildren($('log')); // no clipboard here: selected, for Ctrl+C
+            b.textContent = 'Selected';
+          }
+          setTimeout(() => (b.textContent = 'Copy'), 1500);
+        };
 
         // ---- generator inputs: z (walk state), noise, classes; all independent of the model ----
         // The image uses these applied values; the sliders' thumbs are targets they move towards (see the sliders section).
@@ -1774,6 +1823,8 @@
           busy = true;
           while (inflight) await new Promise((r) => setTimeout(r, 5));
           const prev = Mdl;
+          tryAgain(code); // a model that didn't fit last time loads only on a click: this is one
+          loading(code); // crash memory (caps.js), till one frame is done
           try {
             const m = await loadModel(code);
             if (prev) for (const k in prev.nets) prev.nets[k].net.destroy(); // free the old model's GPU memory
@@ -1785,9 +1836,11 @@
             // Browsers may compile shaders on first use (Firefox: ~20 s), so finish one frame off screen before clearing the message.
             status('Compiling shaders…');
             await render(zNow(), classVec(), noise, true, false);
+            loaded(code);
             status('');
             markSaved();
           } catch (e) {
+            loaded(code); // an error, not a crash
             log('Couldn’t load the model: ' + e);
             status(`Couldn’t load the model: ${e.message || e}`);
             if (prev && Mdl !== prev) {
@@ -1827,15 +1880,18 @@
         async function markSaved() {
           const have = await savedModels();
           document.querySelectorAll('.mbtn').forEach((b) => {
+            // never blocked (caps.js): greyed but clickable once it killed the tab; M and L warned on a phone or tablet
             const saved = have.has(b.dataset.m),
-              big = SMALL_DEVICE && (b.dataset.m === 'm' || b.dataset.m === 'l'); // too much memory for a phone or tablet
-            b.disabled = big;
-            document.querySelector(`.segsub [data-m="${b.dataset.m}"]`).textContent = big
-              ? 'needs a larger device'
-              : saved
-                ? 'cached weights'
-                : `${SIZES[b.dataset.m]} download`;
-            b.title = `${{ s: 'ImageNet, small', m: 'ImageNet, medium', l: 'ImageNet, large', ffhq: 'Faces' }[b.dataset.m]}${saved ? ', cached weights' : `, ${SIZES[b.dataset.m]} download`}`;
+              nofit = noFit(b.dataset.m),
+              why = nofit
+                ? NOFIT_WHY
+                : SMALL_DEVICE && (b.dataset.m === 'm' || b.dataset.m === 'l')
+                  ? WARN_WHY
+                  : '';
+            b.classList.toggle('nofit', nofit);
+            document.querySelector(`.segsub [data-m="${b.dataset.m}"]`).textContent =
+              why || (saved ? 'cached weights' : `${SIZES[b.dataset.m]} download`);
+            b.title = `${{ s: 'ImageNet, small', m: 'ImageNet, medium', l: 'ImageNet, large', ffhq: 'Faces' }[b.dataset.m]}${saved ? ', cached weights' : `, ${SIZES[b.dataset.m]} download`}${why ? `; ${why}` : ''}`;
           });
         }
         const setModelUI = (code) => {
@@ -2025,6 +2081,10 @@
         ['th16', 'gh16', 'full'].forEach(
           (id) =>
             ($(id).onchange = () => {
+              if (id === 'full' && $(id).checked) {
+                tryAgain('flux2'); // a click is a fresh try (caps.js)
+                $(id).parentElement.classList.remove('nofit');
+              }
               dirty = true;
             }),
         );
@@ -2134,8 +2194,7 @@
 
         // ---- start: inputs from the URL, then the model ----
         let code = MODELS[Q.get('m')] ? Q.get('m') : OLD[Q.get('model')] || 's';
-        if (SMALL_DEVICE && (code === 'm' || code === 'l')) code = 's'; // M and L need a larger device
-        setModelUI(code);
+        setModelUI(code); // a link's M or L too, warned or not (caps.js)
         $('walkmode').value = 'loop'; // defaults stay on the shell where z's training samples lie
         $('speed').value = code === 'ffhq' ? 0.15 : code === 'l' ? 0.2 : 0.3; // FFHQ and L render slower here
         applyURL();
@@ -2158,12 +2217,15 @@
         const have = await savedModels(),
           fAt = await fullDecoderAt(),
           decoderCached = await savedInBrowser((fAt ? fAt.base : DATA) + 'vae_dec.bin');
-        // The full decoder for still images: fetched and used as it is needed, except on phones and tablets (never there).
-        const decoderOK = !SMALL_DEVICE && !!fAt; // and only where its files are
+        // The full decoder for still images: fetched and used as it is needed, where its files are. On a phone or tablet,
+        // or once it killed the tab here (caps.js), only after a click on FLUX.2 (decAsk): offered, not on by default.
+        const decoderOK = !!fAt,
+          decAsk = !!decWhy;
+        if (decAsk) $('refine').checked = false;
         const DECODER_MB = 199; // vae_dec.bin, fetched once the first image is still (ImageNet models; FFHQ has none)
         const totalMB = (c) =>
-          parseInt(SIZES[c]) + (MODELS[c].ffhq || decoderCached || SMALL_DEVICE ? 0 : DECODER_MB);
-        if (!have.has(code))
+          parseInt(SIZES[c]) + (MODELS[c].ffhq || decoderCached || decAsk ? 0 : DECODER_MB);
+        if (!have.has(code) || noFit(code))
           first = await new Promise((go) => {
             const b = document.createElement('button'),
               load = (c) => {
@@ -2180,7 +2242,7 @@
             b.type = 'button';
             show(code);
             $('cv').parentElement.append(b);
-            gatePick = (c) => (have.has(c) ? load(c) : show(c)); // a saved model needs no asking
+            gatePick = (c) => (have.has(c) && !noFit(c) ? load(c) : show(c)); // a saved model needs no asking
             b.onclick = () => load(first);
           });
         else await untilOnScreen(); // a saved model loads without a click, but not while the page scrolls past
@@ -2230,7 +2292,13 @@
             Array.from(zNow(), (v) => v.toFixed(5)).join(),
           ].join('|');
         // Decoding runs for every ImageNet image once it is still, whatever the tick box says, so the box can switch at once.
-        const refineOn = () => decoderOK && !refineDead && Mdl && !Mdl.ffhq && !$('full').checked;
+        const refineOn = () =>
+          decoderOK &&
+          !refineDead &&
+          (!decAsk || $('refine').checked) &&
+          Mdl &&
+          !Mdl.ffhq &&
+          !$('full').checked;
         const hideHQ = () => {
           $('hq').classList.remove('on');
           hqSig = null;
@@ -2376,6 +2444,10 @@
         document.querySelectorAll('.dbtn').forEach(
           (b) =>
             (b.onclick = () => {
+              if (b.dataset.d === 'flux2') {
+                tryAgain('flux2'); // a click is a fresh try (caps.js)
+                b.classList.remove('nofit');
+              }
               $('refine').checked = b.dataset.d === 'flux2';
               $('refine').dispatchEvent(new Event('change'));
               setDecUI();
@@ -2383,6 +2455,11 @@
             }),
         );
         setDecUI();
+        if (decWhy) {
+          const b = document.querySelector('.dbtn[data-d="flux2"]');
+          b.title += `; ${decWhy}`;
+          b.classList.toggle('nofit', noFit('flux2'));
+        }
         // The switch follows what is on screen: watch the full-decoder layer's class rather than every place that changes it.
         const syncDec = () =>
           $('decseg').classList.toggle(

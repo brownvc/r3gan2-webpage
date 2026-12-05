@@ -2,7 +2,8 @@
 // one assessment says what the machine is; every answer comes with a reason to show.
 //   createCaps(nav, adapter, device, features?, { budgetMB }?) -> caps   (lab.js: lab.caps)
 //   isSmall(navigator)  a phone or tablet, or a device reporting 4 GB of memory or less (lab.js: SMALL_DEVICE)
-//   FEATURES            what each gated feature needs: desktop (not a phone or tablet, and a hardware GPU), gpuMB (GPU
+//   loading, loaded, noFit, tryAgain   crash memory (below)
+//   FEATURES            what each gated feature needs: desktop (a hardware GPU; warned on a phone or tablet), gpuMB (GPU
 //                       memory it holds while in use); exported for the tests
 //   assess(...)         the machine: small, software, memGB, the GPU's limits; exported for the tests
 //   caps.can(name)      -> { ok, why }, without touching the GPU: for buttons, as the page opens
@@ -44,7 +45,36 @@ export async function fitBeside(tryAll, held, drop, mayDrop = () => true) {
   return { result, dropped };
 }
 
-// A small device: a phone or tablet, or one reporting 4 GB of memory or less.
+// Crash memory, for both pages: loading(item) just before a large load (a model's weights: s, m, l, ffhq; the full
+// decoder: flux2), loaded(item) once it is built and has run. A marker still there as the next page opens means that
+// load killed the tab: it is recorded as not fitting (noFit), until tryAgain(item) (a click on it). A page left normally
+// (pagehide) clears the marker. No storage (private mode): no memory, never an error.
+// ponytail: one marker for the browser; two tabs loading at once can blame each other's load.
+const LOADING = 'r3gan2-loading',
+  NOFIT = 'r3gan2-nofit-';
+const store = (f) => {
+  try {
+    return f(localStorage);
+  } catch (e) {
+    return null;
+  }
+};
+store((s) => {
+  const k = s.getItem(LOADING);
+  if (k) s.setItem(NOFIT + k, '1');
+  s.removeItem(LOADING);
+});
+if (typeof addEventListener === 'function')
+  addEventListener('pagehide', () => store((s) => s.removeItem(LOADING)));
+export const loading = (item) => store((s) => s.setItem(LOADING, item));
+export const loaded = (item) => store((s) => s.getItem(LOADING) === item && s.removeItem(LOADING));
+export const noFit = (item) => !!store((s) => s.getItem(NOFIT + item));
+export const tryAgain = (item) => store((s) => s.removeItem(NOFIT + item));
+export const NOFIT_WHY = 'didn’t fit here last time',
+  WARN_WHY = 'may not fit on this device';
+
+// A small device: a phone or tablet, or one reporting 4 GB of memory or less. Not a block: it sizes caches, and puts a
+// warning (WARN_WHY) on the large features.
 // iPadOS Safari sends a desktop Mac user agent and has no deviceMemory: a 'Mac' with a touch screen is an iPad.
 export const isSmall = (nav) =>
   /Android|iPhone|iPad|Mobile/i.test(nav.userAgent) ||
@@ -70,12 +100,14 @@ export function createCaps(nav, adapter, device, features = FEATURES, { budgetMB
     yes = { ok: true, why: '' };
   const needs = (mib) =>
     `needs about ${+(mib / 1024).toFixed(2)} GB of GPU memory that does not seem free here`;
+  // { ok, why, nofit?, warn? }: nofit, it killed the tab last time (ok false, but offered: a click tries again);
+  // warn, a small device, where it may not fit (ok true)
   function can(name) {
+    if (noFit(name)) return { ok: false, why: NOFIT_WHY, nofit: true };
     const f = features[name];
     if (!f || !f.desktop) return yes;
-    if (m.small) return { ok: false, why: 'needs a larger device' };
     if (m.software) return { ok: false, why: 'needs a GPU: this browser is drawing in software' };
-    return yes;
+    return m.small ? { ok: true, why: '', warn: WARN_WHY } : yes;
   }
   // WebGPU does not say how much memory is free, so this asks for that much, sees whether it came (an out-of-memory
   // error says no), and frees it at once.
@@ -98,7 +130,8 @@ export function createCaps(nav, adapter, device, features = FEATURES, { budgetMB
   async function check(name) {
     const c = can(name),
       mb = features[name] && features[name].gpuMB;
-    if (!c.ok || !mb || (await room(mb))) return c;
+    // no probe on a small device (lab.js: SMALL_DEVICE): one that big can lose the GPU there; crash memory covers it
+    if (!c.ok || c.warn || !mb || (await room(mb))) return c;
     return { ok: false, why: needs(mb) };
   }
   // A view's textures, made once when it is built: each try's make() runs inside out-of-memory and validation error

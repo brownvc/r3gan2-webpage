@@ -82,7 +82,7 @@ const caps = createCaps(desktop, adapter(), fakeDevice(4096), FEATS);
 assert.deepEqual(caps.can('big'), { ok: true, why: '' });
 assert.deepEqual(caps.can('never heard of it'), { ok: true, why: '' });
 const onPhone = createCaps(phone, adapter(), fakeDevice(4096), FEATS);
-assert.deepEqual(onPhone.can('big'), { ok: false, why: 'needs a larger device' });
+assert.deepEqual(onPhone.can('big'), { ok: true, why: '', warn: 'may not fit on this device' }); // warned, never blocked
 assert.equal(onPhone.can('any').ok, true); // nothing asked, nothing refused
 const soft = createCaps(desktop, adapter({ isFallbackAdapter: true }), fakeDevice(4096), FEATS);
 assert.equal(soft.can('dec').ok, false);
@@ -112,7 +112,7 @@ assert.deepEqual(await c3.check('dec'), {
 });
 assert.deepEqual(await c3.check('big'), { ok: true, why: '' }); // no memory figure: nothing probed
 const before = tight.log.made;
-assert.equal((await onPhone.check('dec')).why, 'needs a larger device');
+assert.equal((await onPhone.check('dec')).ok, true);
 assert.equal(tight.log.made, before);
 const pd = fakeDevice(4096);
 await createCaps(phone, adapter(), pd, FEATS).check('dec');
@@ -267,9 +267,34 @@ assert.equal(c400.needs(604), 'needs about 0.59 GB of GPU memory that does not s
   assert.equal(r.result.index, 0);
   assert.deepEqual(r.dropped, []);
 }
-// the globe's level 8 is not offered on a phone or tablet
-assert.equal(createCaps(phone, adapter(), fakeDevice(4096)).can('glevel8').ok, false);
+// the globe's level 8 is offered on a phone or tablet too, with a warning
+assert.equal(createCaps(phone, adapter(), fakeDevice(4096)).can('glevel8').warn, 'may not fit on this device');
 assert.equal(FEATURES.glevel8.label, 'globe level 8');
 assert.equal(createCaps(desktop, adapter(), fakeDevice(4096)).can('glevel8').ok, true);
+
+// crash memory: a marker left by a load that killed the tab is, on the next page start, a record that it didn't fit
+{
+  const mem = new Map([['r3gan2-loading', 'l']]);
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k) => mem.get(k) ?? null,
+      setItem: (k, v) => mem.set(k, String(v)),
+      removeItem: (k) => mem.delete(k),
+    },
+  });
+  const C = await import('../src/caps.js?crash'); // a fresh module: its start reads the marker
+  assert.equal(mem.has('r3gan2-loading'), false);
+  assert.equal(C.noFit('l'), true);
+  const c = C.createCaps(desktop, adapter(), fakeDevice(4096));
+  assert.deepEqual(c.can('l'), { ok: false, why: 'didn’t fit here last time', nofit: true });
+  C.loading('m');
+  C.loaded('m');
+  assert.equal(mem.has('r3gan2-loading'), false); // loaded: no record
+  C.tryAgain('l');
+  assert.equal(C.noFit('l'), false);
+  delete globalThis.localStorage;
+  assert.equal(C.noFit('l'), false); // no storage: no memory, no error
+}
 
 console.log('caps.js: all checks passed');

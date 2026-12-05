@@ -2,7 +2,8 @@
 // vae_dec.json / vae_dec.bin, made by flux2dec_convert.py in the R3GAN2 code repo. Activations are channels-last
 // ([pixels, channels]) FP32, in three registers; every kernel works on a band of rows given in a uniform, so a decode
 // is a flat list of dispatches that can be submitted a few at a time (see run()).
-//   createFlux2Decoder(device, manifest, weights, { tune, onStage, sliceMs }) -> a decoder (self, at the end of build):
+//   createFlux2Decoder(device, manifest, weights, { tune, onStage, sliceMs }) -> a decoder (self, at the end of build);
+//   weights: an ArrayBuffer, or chunks as they download (fastgan.js: feedTensors):
 //     run()                         one decode on the GPU, self.latent -> self.image, a slice at a time; the page's way
 //     pause(), resume(), cancel()   hold, carry on with, or drop the decode in flight
 //     sliceMs, onSlice, fence, queue  how run() slices, times and queues its work (settable at any time)
@@ -10,6 +11,8 @@
 //     decode(latent) -> image       numbers to numbers, for the tests and the generator page: latent Float32Array
 //                                   NCHW [32, 32, 32]; image Float32Array NCHW [3, 256, 256] in [0, 1]
 //     ms, busy, paused, gpuMB, ops, destroy()
+
+import { feedTensors } from './fastgan.js?v=20261205a';
 
 const U = (n, f) => Array.from({ length: n }, (_, i) => f(i)).join('\n'); // unrolled code, named variables (see fastgan.js)
 const HEAD = `struct P { row0: u32, rows: u32, oy: i32, ox: i32, wofs: u32, py: u32, px: u32, pad: u32 }
@@ -233,15 +236,9 @@ export async function createFlux2Decoder(device, man, weights, opts = {}) {
   }
 }
 async function build(device, man, weights, opts, made) {
-  if (!(weights.byteLength >= man.bytes)) throw new Error('the decoder file is incomplete');
   const tune = { ...TUNE, ...opts.tune },
     { PX, CV, wg: WG } = tune;
-  let f32 = new Float32Array(weights);
-  const B = GPUBufferUsage; // f32 is let go once the weights are on the GPU
-  const T = (name) => {
-    const t = man.tensors[name];
-    return f32.subarray(t.off, t.off + t.shape.reduce((a, b) => a * b, 1));
-  };
+  const B = GPUBufferUsage;
   let bytes = 0;
   const buffer = (size, usage = B.STORAGE) => {
     size = Math.ceil(size / 16) * 16;
@@ -250,14 +247,29 @@ async function build(device, man, weights, opts, made) {
     bytes += size;
     return b;
   };
-  const upload = (arr) => {
-    const b = buffer(arr.byteLength, B.STORAGE | B.COPY_DST);
-    device.queue.writeBuffer(b, 0, arr.buffer, arr.byteOffset, arr.byteLength);
-    return b;
-  };
+  // A buffer of len floats for tensor name, filled with make(its values) as the weights arrive (feedTensors, after the
+  // steps are laid out), so the file is never whole in memory.
+  const wants = [],
+    put = (name, len, make) => {
+      const t = man.tensors[name],
+        b = buffer(len * 4, B.STORAGE | B.COPY_DST);
+      wants.push({
+        off: t.off,
+        n: t.shape.reduce((a, b) => a * b, 1),
+        use: async (w) => {
+          const a = await make(w);
+          device.queue.writeBuffer(b, 0, a.buffer, a.byteOffset, a.byteLength);
+        },
+      });
+      return b;
+    };
   const tensor = new Map(),
     up = (name) => {
-      if (!tensor.has(name)) tensor.set(name, upload(T(name)));
+      if (!tensor.has(name))
+        tensor.set(
+          name,
+          put(name, man.tensors[name].shape.reduce((a, b) => a * b, 1), (w) => w),
+        );
       return tensor.get(name);
     };
   // channels of each step's output (add and attn keep their input's)
@@ -359,7 +371,7 @@ async function build(device, man, weights, opts, made) {
     const src = reg[s.src],
       dst = s.dst === 'image' ? image : reg[s.dst];
     if (s.op === 'conv1')
-      conv(k, src, dst, upload(convWeights(T(s.w), 1, s.cin, s.cout)), up(s.b), {
+      conv(k, src, dst, put(s.w, s.cin * s.cout, (w) => convWeights(w, 1, s.cin, s.cout)), up(s.b), {
         K: 1,
         Cin: s.cin,
         Cout: s.cout,
@@ -367,13 +379,16 @@ async function build(device, man, weights, opts, made) {
       });
     else if (s.op === 'conv3' && s.up) {
       // a phase at a time, with a break after each: together they would hold the page too long
-      const n = 4 * s.cin * s.cout,
-        o = new Float32Array(4 * n);
-      for (let ph = 0; ph < 4; ph++) {
-        o.set(convWeights(upWeights(T(s.w), s.cin, s.cout, ph), 4, s.cin, s.cout), ph * n);
-        await new Promise((r) => setTimeout(r));
-      }
-      conv(k, src, dst, upload(o), up(s.b), {
+      const n = 4 * s.cin * s.cout;
+      const w4 = put(s.w, 4 * n, async (w) => {
+        const o = new Float32Array(4 * n);
+        for (let ph = 0; ph < 4; ph++) {
+          o.set(convWeights(upWeights(w, s.cin, s.cout, ph), 4, s.cin, s.cout), ph * n);
+          await new Promise((r) => setTimeout(r));
+        }
+        return o;
+      });
+      conv(k, src, dst, w4, up(s.b), {
         K: 3,
         Cin: s.cin,
         Cout: s.cout,
@@ -381,7 +396,7 @@ async function build(device, man, weights, opts, made) {
         upc: true,
       });
     } else if (s.op === 'conv3')
-      conv(k, src, dst, upload(convWeights(T(s.w), 9, s.cin, s.cout)), up(s.b), {
+      conv(k, src, dst, put(s.w, 9 * s.cin * s.cout, (w) => convWeights(w, 9, s.cin, s.cout)), up(s.b), {
         K: 3,
         Cin: s.cin,
         Cout: s.cout,
@@ -398,12 +413,15 @@ async function build(device, man, weights, opts, made) {
         s.size * chan[k],
       );
     else if (s.op === 'rgb') {
-      const b = new Float32Array(4);
-      b.set(T(s.b));
+      const bias = (w) => {
+        const b = new Float32Array(4);
+        b.set(w);
+        return b;
+      };
       op(
         k,
         rgbCode({ Cin: s.cin, H: s.size, W: s.size }),
-        [src, upload(rgbWeights(T(s.w), s.cin)), upload(b), dst],
+        [src, put(s.w, 9 * s.cin * 3, (w) => rgbWeights(w, s.cin)), put(s.b, 4, bias), dst],
         s.size,
         (r) => [Math.ceil(s.size / 64), r, 1],
         s.size * 27 * s.cin,
@@ -417,7 +435,7 @@ async function build(device, man, weights, opts, made) {
         o = { C, N };
       norm(k, src, h, s.norm, s.size, false);
       for (const a of 'qkv')
-        conv(k, h, tb(a), upload(convWeights(T(s[a].w), 1, C, C)), up(s[a].b), {
+        conv(k, h, tb(a), put(s[a].w, C * C, (w) => convWeights(w, 1, C, C)), up(s[a].b), {
           K: 1,
           Cin: C,
           Cout: C,
@@ -426,7 +444,7 @@ async function build(device, man, weights, opts, made) {
       op(k, scoreCode(o), [tb('q'), tb('k'), S], N, (r) => [N / 64, r, 1], N * C);
       op(k, softmaxCode(o), [S], N, (r) => [1, r, 1], N * 3);
       op(k, mixCode(o), [S, tb('v'), tb('o')], N, (r) => [C / 256, r, 1], N * C);
-      conv(k, tb('o'), dst, upload(convWeights(T(s.o.w), 1, C, C)), up(s.o.b), {
+      conv(k, tb('o'), dst, put(s.o.w, C * C, (w) => convWeights(w, 1, C, C)), up(s.o.b), {
         K: 1,
         Cin: C,
         Cout: C,
@@ -446,11 +464,11 @@ async function build(device, man, weights, opts, made) {
       tY = performance.now();
     }
   }
-  f32 = null;
   const stage = opts.onStage || (() => {}); // what the build is doing, for the page to show
   stage('compiling its shaders');
-  await Promise.all(
-    ops.map(async (o) => {
+  await Promise.all([
+    feedTensors(device, weights, wants), // while the shaders compile
+    ...ops.map(async (o) => {
       o.pipe = await pipe(o.code, o.bufs.length - 1);
       o.makeGroup = (params) =>
         device.createBindGroup({
@@ -461,7 +479,7 @@ async function build(device, man, weights, opts, made) {
           ],
         });
     }),
-  );
+  ]);
 
   // The decode as dispatches: each op cut into bands of rows, one dispatch per band and parameter set, each with an
   // estimate of its time (ms). Their parameters sit in one uniform buffer, 256 bytes apart.

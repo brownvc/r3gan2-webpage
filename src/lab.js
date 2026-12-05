@@ -1,7 +1,7 @@
 // The map's WebGPU engine (map.html), and helpers that generator.html and globeview.js share with it.
 //   createLab() -> lab   the device, model and decoder loading, generation sliced onto the GPU's queue (sched.js), kept
 //                        latents and GPU timing; its members are listed above createLab
-//   MODELS, weightsFile, cachedBytes, cachedJSON, savedInBrowser, fileExists, fullDecoderAt, fetchRetry   the weights
+//   MODELS, weightsFile, cachedChunks, cachedBytes, cachedJSON, savedInBrowser, fileExists, fullDecoderAt, fetchRetry   the weights
 //                        and the full FLUX.2 decoder's files, the copies kept in this browser (Cache Storage, shared with
 //                        generator.html), and small startup files tried twice
 //   f16Why, explainOff   why FP16 can't run here, and that reason on a greyed-out control
@@ -10,10 +10,10 @@
 //   rng, gauss, hash2    seeded random numbers and hashing, so every tile is reproducible
 //   Z, PRESENT_MS, DATA, fmt   the generator's z size, the views' frame pacing, where the weights are downloaded from
 //                        (config.js), a number formatter
-import { createFastGAN } from './fastgan.js?v=20261201a';
+import { createFastGAN } from './fastgan.js?v=20261205a';
 import { DATA } from './config.js';
-import { createCaps, isSmall } from './caps.js?v=20261201a';
-import { createFlux2Decoder } from './flux2dec.js?v=20261201a';
+import { createCaps, isSmall, loading, loaded } from './caps.js?v=20261205a';
+import { createFlux2Decoder } from './flux2dec.js?v=20261205a';
 import { createSched, planSlices, GPUQ } from './sched.js?v=20261201a';
 import { createRates, stampsToMs } from './timing.js?v=20261201a';
 import { createTiles, decodeDepth } from './tiles.js?v=20261202a';
@@ -150,105 +150,92 @@ export function hash2(i, j, salt) {
 // so a file saved by one loads in the others ----
 const get = (f) =>
   fetch(f).then((r) => (r.ok ? r : Promise.reject(new Error(`${f}: ${r.status}`))));
-// Reads a download to the end, reporting progress.
-// Into one buffer of the announced size, so a 528 MB model never needs twice that in memory; chunks only when the size
-// is unknown or wrong. Fewer bytes than announced throws (a connection dropped mid-download); more is allowed, as a
-// compressed body announces its compressed size.
-async function readAll(body, total, onStatus, what, name) {
-  const reader = body.getReader();
-  let out = total ? new Uint8Array(total) : null,
-    chunks = total ? null : [],
-    got = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (out && got + value.byteLength <= out.length) out.set(value, got);
-    else {
-      if (out) {
-        chunks = [out.slice(0, got)];
-        out = null;
-      }
-      chunks.push(value);
+// A stream's chunks; a reader left early cancels it (a stored copy's read, or our half of a download's tee: the half
+// going into storage carries on).
+async function* chunksOf(body) {
+  const r = body.getReader();
+  let done = false;
+  try {
+    for (;;) {
+      const x = await r.read();
+      if ((done = x.done)) return;
+      yield x.value;
     }
-    got += value.byteLength;
-    onStatus(
-      `Downloading ${what}: ${(got / 1e6).toFixed(0)}${total ? ` / ${(total / 1e6).toFixed(0)} MB` : ' MB'}`,
-    );
+  } finally {
+    if (!done) r.cancel().catch(() => {});
   }
-  if (total && got < total)
-    throw new Error(`${name.split('/').pop()}: download incomplete (${got} of ${total} bytes)`);
-  if (out) return got === out.length ? out.buffer : out.slice(0, got).buffer;
-  const all = new Uint8Array(got);
-  let o = 0;
-  for (const c of chunks) {
-    all.set(c, o);
-    o += c.byteLength;
-  }
-  return all.buffer;
 }
-// Keyed by the server's ETag (or Last-Modified + size), so a re-upload is fetched again; any failure falls back to a
-// download. onStatus: short progress messages; what: the file as messages name it; log: a fuller record.
-export async function cachedBytes(
+// A file through browser storage, as its chunks (Uint8Array) arrive, so a large file is never whole in memory (fastgan.js:
+// feedTensors uploads it a tensor at a time). Keyed by the server's ETag (or Last-Modified + size), so a re-upload is
+// fetched again; a stored copy that ends short (say, a browser crash while saving) or can't be read is dropped and the
+// rest comes from a download. A download is split in two as it arrives: one half for the caller, one streamed straight
+// into storage (storing a finished buffer instead makes Chrome fail on the 528 MB L model with "Unexpected internal
+// error"); fewer bytes than announced throws (a connection dropped mid-download) and nothing is kept. More is allowed,
+// as a compressed body announces its compressed size. onStatus: short progress messages; what: the file as messages name
+// it; log: a fuller record.
+export async function* cachedChunks(
   name,
   onStatus = () => {},
   { what = 'the model', log = () => {} } = {},
 ) {
   const url = new URL(name, location.href).href;
   let cache = null,
-    key = null;
+    key = null,
+    got = 0, // bytes given from a stored copy: a download after it skips them
+    size = 0;
+  const stored = async function* (res, k) {
+    try {
+      for await (const c of chunksOf(res.body)) {
+        got += c.byteLength;
+        yield c;
+      }
+    } catch (e) {
+      log(`${name}: stored copy unreadable (${e.message}), downloading the rest`);
+      await (cache || (await caches.open('r3gan2-weights'))).delete(k).catch(() => {});
+    }
+  };
   try {
     const h = await fetch(name, { method: 'HEAD', cache: 'no-store' });
     if (!h.ok) throw new Error(`HEAD ${h.status}`);
     key = `${url}?v=${encodeURIComponent(h.headers.get('etag') || `${h.headers.get('last-modified')}|${h.headers.get('content-length')}`)}`;
     cache = await caches.open('r3gan2-weights');
-    const hit = await cache.match(key),
-      size = +h.headers.get('content-length') || 0;
-    if (hit) {
-      onStatus(`Loading ${what} from this browser…`);
-      let b = null;
-      try {
-        b = await hit.arrayBuffer();
-      } catch (e) {
-        log(`${name}: stored copy unreadable (${e.message}), downloading again`);
-      }
-      if (!b) {
-        await cache.delete(key).catch(() => {});
-        b = new ArrayBuffer(0);
-      }
-      // A stored copy cut short (say, by a browser crash while saving) is replaced, not trusted.
-      if (b.byteLength && (!size || b.byteLength === size)) {
-        log(`${name}: loaded from browser storage`);
-        return b;
-      }
-      if (b.byteLength) {
-        log(
-          `${name}: stored copy incomplete (${b.byteLength} of ${size} bytes), downloading again`,
-        );
-        await cache.delete(key);
-      }
-    }
+    size = +h.headers.get('content-length') || 0;
   } catch (e) {
     // Offline, or the server refused the check: a stored copy is used as it is (its size cannot be checked here).
+    let k = null;
     try {
       const c = await caches.open('r3gan2-weights');
-      for (const k of await c.keys())
-        if (k.url.startsWith(url + '?v=')) {
-          const b = await (await c.match(k)).arrayBuffer();
-          if (b.byteLength) {
-            log(`${name}: could not check the server (${e.message}); loaded from browser storage`);
-            return b;
-          }
+      k = (await c.keys()).find((k) => k.url.startsWith(url + '?v='));
+      if (k) {
+        yield* stored(await c.match(k), k);
+        if (got) {
+          log(`${name}: could not check the server (${e.message}); loaded from browser storage`);
+          return;
         }
+      }
     } catch {
       /* no storage: download */
     }
     log(`${name}: browser storage unavailable (${e.message}), downloading`);
     cache = null;
   }
+  if (cache) {
+    const hit = await cache.match(key).catch(() => null);
+    if (hit) {
+      onStatus(`Loading ${what} from this browser…`);
+      yield* stored(hit, key);
+      if (got && (!size || got >= size)) {
+        log(`${name}: loaded from browser storage`);
+        return;
+      }
+      if (got) {
+        log(`${name}: stored copy incomplete (${got} of ${size} bytes), downloading the rest`);
+        await cache.delete(key).catch(() => {});
+      }
+    }
+  }
   const r = await get(name),
     total = +r.headers.get('content-length') || 0;
-  // The download is split in two as it arrives: one copy for the page, one streamed straight into browser storage.
-  // (Storing the finished buffer instead makes Chrome fail on the 528 MB L model with "Unexpected internal error".)
   const notSaved = (e) => {
     log(
       `${name}: not saved in this browser (${e.name}: ${e.message}), so it downloads again next time`,
@@ -270,17 +257,41 @@ export async function cachedBytes(
       notSaved(e);
     }
   }
-  let buf;
+  let n = 0;
   try {
-    buf = await readAll(body, total, onStatus, what, name);
+    for await (const c of chunksOf(body)) {
+      const from = n;
+      n += c.byteLength;
+      onStatus(
+        `Downloading ${what}: ${(n / 1e6).toFixed(0)}${total ? ` / ${(total / 1e6).toFixed(0)} MB` : ' MB'}`,
+      );
+      if (n > got) yield from >= got ? c : c.subarray(got - from); // past what a stored copy gave
+    }
+    if (total && n < total)
+      throw new Error(`${name.split('/').pop()}: download incomplete (${n} of ${total} bytes)`);
   } catch (e) {
     // the copy streamed into storage is as short: it is not kept
     if (saving && (await saving) !== false) await cache.delete(key).catch(() => {});
     throw e;
   }
-  const stored = saving ? (await saving) !== false : false; // stored before the caller asks whether it is
-  log(`${name}: downloaded${stored ? ' and stored for next time' : ''}`);
-  return buf;
+  const kept = saving ? (await saving) !== false : false; // stored before the caller asks whether it is
+  log(`${name}: downloaded${kept ? ' and stored for next time' : ''}`);
+}
+// A small file whole, through browser storage (see cachedChunks).
+export async function cachedBytes(name, onStatus, opts) {
+  const parts = [];
+  let n = 0;
+  for await (const c of cachedChunks(name, onStatus, opts)) {
+    parts.push(c);
+    n += c.byteLength;
+  }
+  const all = new Uint8Array(n);
+  n = 0;
+  for (const c of parts) {
+    all.set(c, n);
+    n += c.byteLength;
+  }
+  return all.buffer;
 }
 
 // Latent preview, no decoder: each latent pixel's K x K neighbourhood (32 channels each, zeros past the tile's edge) ->
@@ -599,7 +610,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
         256,
       ]
     : [256];
-  let model = null; // { code, man, wbin, embed }
+  let model = null; // { code, man, src, embed }: src() streams the weights (fetchModel)
   const nets = new Map(); // `${half}${gHalf}` -> { net, prevBG }, for the current model
   const opts = { half: hasF16, gHalf: hasF16, decoder: 'taef2' };
   async function buildNet() {
@@ -613,7 +624,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
         device,
         MODELS[model.code].label,
         () =>
-          createFastGAN(device, model.man, model.wbin, {
+          createFastGAN(device, model.man, model.src(), {
             half: opts.half && hasF16,
             gHalf: opts.gHalf && hasF16,
             heads: stageHeads,
@@ -885,16 +896,18 @@ export async function createLab({ onStatus = () => {} } = {}) {
     return run;
   }
   async function fetchModel(code) {
-    // every file the model needs, before anything is freed
     const pre = `imagenet_${code}_`,
       what = `${MODELS[code].label} (${MODELS[code].mb} MB)`;
     // all through browser storage, so a stored model loads with no connection
     const man = await cachedJSON(DATA + pre + 'weights.json');
-    const wbin = await cachedBytes(DATA + pre + 'weights.bin', (s) =>
-      onStatus(s.replace('the model', what)),
-    );
     const embed = new Float32Array(await cachedBytes(DATA + pre + 'embed.bin'));
-    return { code, man, wbin, embed };
+    // src(): the weights as they arrive, for one build (fastgan.js uploads them as they come). Not kept in memory: a
+    // rebuild (another precision, or this model again after a failed switch) reads them again, from browser storage.
+    const src = async function* () {
+      yield* cachedChunks(DATA + pre + 'weights.bin', (s) => onStatus(s.replace('the model', what)));
+      onStatus('Building the network…');
+    };
+    return { code, man, src, embed };
   }
   async function useModel(m) {
     model = m;
@@ -902,9 +915,9 @@ export async function createLab({ onStatus = () => {} } = {}) {
     await buildNet();
     onStatus('');
   }
-  // The networks (GPU memory) go before the new model arrives, but the old model's files stay until the new one's are
-  // all here: if they can't be fetched (offline) or the new network can't be built (say, not enough GPU memory), the old
-  // network is built again from them, with no download, and the error goes to the caller.
+  // The networks (GPU memory) go before the new model arrives, whose weights go to the GPU as they download. If they
+  // can't be fetched (offline) or the new network can't be built (say, not enough GPU memory), the old network is built
+  // again from browser storage (a download only if it was never stored), and the error goes to the caller.
   const setModel = (code) =>
     reconfigure(async () => {
       if (model && model.code === code) return;
@@ -912,9 +925,12 @@ export async function createLab({ onStatus = () => {} } = {}) {
       const old = model;
       for (const n of nets.values()) n.net.destroy();
       nets.clear();
+      loading(code); // crash memory (caps.js); buildNet runs it once (opTimes)
       try {
         await useModel(await fetchModel(code));
+        loaded(code);
       } catch (e) {
+        loaded(code); // an error, not a crash
         for (const n of nets.values()) n.net.destroy();
         nets.clear();
         model = null;
@@ -968,19 +984,22 @@ export async function createLab({ onStatus = () => {} } = {}) {
     return (fdecReady ??= fullDecoderAt()
       .then((at) => {
         if (!at) throw new Error('the full FLUX.2 decoder is not available here');
+        loading('flux2'); // crash memory (caps.js); cleared once built and timed, or on an error
         return (async () => {
           const man = await cachedJSON(at.base + 'vae_dec.json');
-          const w = await cachedBytes(
-            at.base + 'vae_dec.bin',
-            (s) => {
-              fullStage = s.startsWith('Downloading') ? 'dloading' : 'loading';
-              say(s);
-            },
-            { what: 'the FLUX.2 decoder (200 MB)' },
-          );
-          say('Starting the FLUX.2 decoder…');
-          fullStage = 'loading';
-          await new Promise((r) => setTimeout(r, 30)); // let that be shown: the copy holds the page for a moment
+          // its weights as they arrive, uploaded as they come (flux2dec.js)
+          const w = (async function* () {
+            yield* cachedChunks(
+              at.base + 'vae_dec.bin',
+              (s) => {
+                fullStage = s.startsWith('Downloading') ? 'dloading' : 'loading';
+                say(s);
+              },
+              { what: 'the FLUX.2 decoder (200 MB)' },
+            );
+            say('Starting the FLUX.2 decoder…');
+            fullStage = 'loading';
+          })();
           const d = await scoped(
             device,
             'the full FLUX.2 decoder',
@@ -1001,6 +1020,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
       })
       .finally(() => {
         fullStage = '';
+        loaded('flux2');
       })
       .catch((e) => {
         fdecReady = null;

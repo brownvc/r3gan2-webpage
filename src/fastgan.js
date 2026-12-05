@@ -3,7 +3,9 @@
 // dump_wgsl.py in the R3GAN2 code repo, so every kernel is plain conv/GEMM arithmetic with a fused epilogue. One
 // command buffer per frame.
 //   createFastGAN(device, manifest, weights, { half, gHalf, heads }) -> { ops, nG, lat, img, setInputs, stage, run,
-//     encodeOps, attach, tiling, tuned, read, destroy } (each described in finish, at the end of the file).
+//     encodeOps, attach, tiling, tuned, read, destroy } (each described in finish, at the end of the file). weights:
+//     an ArrayBuffer, or chunks as they download (see feedTensors), uploaded as they come.
+//   feedTensors(device, weights, wants)   the weights to their GPU buffers a tensor at a time (also flux2dec.js)
 // What it runs:
 //  - The generator. A latent model (ImageNet) writes a FLUX.2 latent (32 x 32 x 32, lat), which TAEF2 decodes to a
 //    256 x 256 image (img); a pixel-space model (FFHQ) writes its image directly and has no decoder.
@@ -872,6 +874,54 @@ const gconvSave = (key, v) => {
     /* storage off */
   }
 };
+// Hands weight tensors to their users in file order as the bytes arrive, so a weights file is never whole in memory
+// (one tensor at a time): src an ArrayBuffer or an async iterable of Uint8Array chunks (lab.js: cachedChunks); wants
+// [{ off, n, use(Float32Array) }], offset and length in floats. Every ~32 MB the uploads so far are flushed and waited
+// for, so the GPU's staging copies do not pile up either. Throws if the bytes end before the last wanted tensor.
+// Also used by flux2dec.js.
+export async function feedTensors(device, src, wants) {
+  wants = [...wants].sort((a, b) => a.off - b.off);
+  if (src instanceof ArrayBuffer) src = [new Uint8Array(src)];
+  // one scratch buffer for every tensor (a use must not keep it): a new one each would be garbage as large as the file
+  const scratch = new ArrayBuffer(4 * Math.max(0, ...wants.map((w) => w.n)));
+  let i = 0,
+    pos = 0, // bytes of src before the current chunk
+    t = null, // the bytes of wants[i]'s tensor, as they come
+    fill = 0,
+    sent = 0,
+    tY = performance.now();
+  for await (const c of src) {
+    const end = pos + c.byteLength;
+    while (i < wants.length) {
+      const a = wants[i].off * 4,
+        len = wants[i].n * 4;
+      if (a >= end) break;
+      t ??= new Uint8Array(scratch, 0, len);
+      const from = Math.max(a + fill, pos),
+        to = Math.min(a + len, end);
+      if (from < to) {
+        t.set(c.subarray(from - pos, to - pos), from - a);
+        fill = to - a;
+      }
+      if (fill < len) break;
+      const f = new Float32Array(scratch, 0, len / 4);
+      for (; i < wants.length && wants[i].off * 4 === a; i++) await wants[i].use(f);
+      t = null;
+      fill = 0;
+      if ((sent += len) > 32e6) {
+        sent = 0;
+        device.queue.submit([]);
+        await device.queue.onSubmittedWorkDone();
+      }
+      if (performance.now() - tY > 8) {
+        await new Promise((r) => setTimeout(r)); // breaks for the page's own work
+        tY = performance.now();
+      }
+    }
+    pos = end;
+  }
+  if (i < wants.length) throw new Error(`the weights file is incomplete (${pos} bytes)`);
+}
 export async function createFastGAN(
   device,
   man,
@@ -888,28 +938,44 @@ export async function createFastGAN(
   };
   const buf = (n, bytes = 4) =>
     own(device.createBuffer({ size: Math.max(16, Math.ceil((n * bytes) / 16) * 16), usage: USE })); // bytes: per element (FP16 weights: 2)
-  const wcache = {};
-  // Weight buffer for a manifest tensor, optionally transformed (convUpWeights, convWinoWeights); h: upload as FP16
-  // (Float16Array: Chrome 135+).
+  const wcache = {},
+    wants = []; // filled from the weights as they arrive (feedTensors), once the network is laid out
+  let h16 = null; // FP16 scratch for the uploads
+  // Weight buffer for a manifest tensor, optionally transformed (convUpWeights, convWinoWeights: 3 x 3 taps -> 16);
+  // h: upload as FP16 (Float16Array: Chrome 135+).
   const W = (name, h = false, transform = null) => {
     const key = name + (transform ? ':' + transform.name : '') + (h ? ':h' : '');
     if (!wcache[key]) {
       if (!T[name]) throw new Error('missing weight ' + name);
       const [o, n] = T[name];
-      const src = transform
-        ? transform(new Float32Array(wbin, o * 4, n))
-        : new Float32Array(wbin, o * 4, n);
-      const b = buf(src.length, h ? 2 : 4);
-      if (h) {
-        const a = new Float16Array(src.length + (src.length & 1));
-        a.set(src);
-        device.queue.writeBuffer(b, 0, a);
-      } // writes are 4-byte multiples
-      else device.queue.writeBuffer(b, 0, src);
+      const b = buf(transform ? (n / 9) * 16 : n, h ? 2 : 4);
+      wants.push({
+        off: o,
+        n,
+        use: (w) => {
+          const src = transform ? transform(w) : w;
+          if (h) {
+            const len = src.length + (src.length & 1); // writes are 4-byte multiples
+            if (!(h16?.length >= len)) h16 = new Float16Array(len); // reused: writeBuffer copies at once
+            const a = h16.subarray(0, len);
+            a.set(src);
+            if (len > src.length) a[len - 1] = 0;
+            device.queue.writeBuffer(b, 0, a);
+          }
+          else device.queue.writeBuffer(b, 0, src);
+        },
+      });
       wcache[key] = b;
     }
     return wcache[key];
   };
+  // the pipelines, and the weights streamed into their buffers; a failure (say, a download cut short) frees them all
+  const ready = () =>
+    Promise.all([...pending, feedTensors(device, wbin, wants)]).catch((e) => {
+      for (const b of owned) b.destroy();
+      owned.length = 0;
+      throw e;
+    });
   const pipes = {};
   // Pipelines compile asynchronously and in parallel (a browser may use several threads), so a cold build (no shader
   // cache) is shorter than with createComputePipeline one at a time. Bind groups are made once each pipeline is ready.
@@ -1167,7 +1233,7 @@ export async function createFastGAN(
       { bias: true, clamp: true },
       { bias: 'agg.b' },
     );
-    await Promise.all(pending);
+    await ready();
     return finish({ nG: ops.length, lat: null, img, setInputs });
   }
   const lat = buf(1024 * 32),
@@ -1307,7 +1373,7 @@ export async function createFastGAN(
     stages[r] = { end: e.end, img: out, op: o };
   }
 
-  await Promise.all(pending);
+  await ready();
   return finish({ nG, lat, img, setInputs, stages });
 
   // Runs in the background once the network is returned; until it finishes, grouped convs use the default tiling.

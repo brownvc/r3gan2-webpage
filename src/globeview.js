@@ -2,7 +2,7 @@
 // and the settings; this view reads them live through env.sh and is told when they change (settings, remake, unrefine,
 // loadModel). The page makes one view per level chosen and keeps them (a level visited keeps its tiles): they share
 // the canvases, and only the one showing draws and listens.
-import { gauss, Z, SMALL_DEVICE, PRESENT_MS } from './lab.js?v=20261204c';
+import { gauss, Z, SMALL_DEVICE, PRESENT_MS } from './lab.js?v=20261205a';
 import {
   classMix,
   cellMix,

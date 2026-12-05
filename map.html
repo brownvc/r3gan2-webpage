@@ -665,6 +665,9 @@
         content: '✓ ';
         content: '✓ ' / '';
       } /* empty alt text: not read as part of the name (aria-pressed says it) */
+      .nofit {
+        opacity: 0.4;
+      } /* killed the tab last time here (caps.js); still clickable, to try again */
       .seg.tog button[aria-pressed='true'][data-pending] {
         background: var(--bg);
         color: var(--accent);
@@ -1410,14 +1413,15 @@
         fetchRetry,
         explainOff,
         PRESENT_MS,
-      } from './src/lab.js?v=20261204c';
+      } from './src/lab.js?v=20261205a';
+      import { tryAgain } from './src/caps.js?v=20261205a';
       import { Path, Playhead } from './src/path.js?v=20261201a';
       import {
         createGlobeView,
         anchorLevelAt,
         globeFiles,
         createNamer,
-      } from './src/globeview.js?v=20261204c';
+      } from './src/globeview.js?v=20261205a';
       import {
         globeSizes,
         flatSizes,
@@ -1434,7 +1438,7 @@
         STALE,
         STALE_OLD,
       } from './src/tiles.js?v=20261202a';
-      import { createNoiseGlobe } from './src/noiseglobe.js?v=20261204c';
+      import { createNoiseGlobe } from './src/noiseglobe.js?v=20261205a';
       import { createLabels } from './src/labels.js?v=20261204b';
       const $ = (id) => document.getElementById(id);
 
@@ -1526,13 +1530,19 @@
             avail.flux2 = !!at;
           }),
         ]);
-        const whyNot = {}; // a model or decoder that is here but not offered on this machine, and why (caps.js)
-        for (const k of Object.keys(G.caps.features)) {
+        // whyNot: a model or decoder that is here but not offered on this machine, and why; nofit: offered, greyed, as it
+        // killed the tab last time (a click tries again); warn: may not fit on this device (caps.js)
+        const whyNot = {},
+          nofit = {},
+          warn = {};
+        for (const k of [...Object.keys(MODELS), 'flux2']) {
           const c = G.caps.can(k);
-          if (avail[k] && !c.ok) {
+          if (c.nofit) nofit[k] = c.why;
+          else if (avail[k] && !c.ok) {
             avail[k] = false;
             whyNot[k] = c.why;
           }
+          if (c.warn) warn[k] = c.warn;
         }
         // The Globe layout needs each model's globe files (class layout, noise directions): in data/, or in the
         // folder ?data= names. The globe has one view per level of its tiling (globeview.js), each built the first time its
@@ -1655,10 +1665,11 @@
           addEventListener(ev, input, { passive: true, capture: true });
         document.addEventListener('visibilitychange', input);
         let zg = null; // the zoom's goal on the flat maps while it glides there: { s, mx, my } (see zoomGoal)
+        const startable = (c) => avail[c] && !nofit[c]; // one that killed the tab last time loads only on a click
         let first =
-          MODELS[Q.get('m')] && avail[Q.get('m')]
+          MODELS[Q.get('m')] && startable(Q.get('m'))
             ? Q.get('m')
-            : Object.keys(MODELS).find((c) => avail[c]);
+            : Object.keys(MODELS).find(startable) || Object.keys(MODELS).find((c) => avail[c]);
         if (!first) throw new Error('The models aren’t available here.');
         // The model's weights download and its networks build (seconds) while the page sets up the rest beside them, the
         // names among it (namesStep); awaited (ready) before the tiles' stores, which are made beside the model in GPU memory,
@@ -1668,7 +1679,7 @@
           const start = {
             half: G.hasF16 && Q.get('h16') !== '0',
             gHalf: G.hasF16 && Q.get('g16') !== '0',
-            decoder: avail.flux2 && Q.get('dec') === 'flux2' ? 'flux2' : 'taef2',
+            decoder: avail.flux2 && !nofit.flux2 && Q.get('dec') === 'flux2' ? 'flux2' : 'taef2',
           };
           try {
             await G.setOptions(start);
@@ -3558,7 +3569,8 @@
         // them through its map, off shows them raw (latRaw). TAEF2 is the lab's decoder; FLUX.2 (refineOn) refines TAEF2's
         // tiles in view at close zoom (a link's dec=flux2 makes it the decoder instead, for every tile). TAEF2 off
         // (convOnly): the latents are all there is, and FLUX.2, if on, is idle.
-        let refineOn = Q.get('flux') !== '0',
+        // FLUX.2 refining: on unless the link says flux=0; where it may not fit (warn, nofit: caps.js) only on a click or flux=1
+        let refineOn = Q.get('flux') === '1' || (Q.get('flux') !== '0' && !warn.flux2 && !nofit.flux2),
           convOnly = !!G.preview && Q.get('dec') === 'none' && latFirst;
         // Latents first: a decode waits until the latents have reached LEAD further from the view's centre, as a fraction of
         // the view's half-diagonal (lead=; 'inf': every latent in view first). 0, the default: each tile is decoded right
@@ -3765,11 +3777,12 @@
           document.querySelectorAll('.mbtn').forEach((b) => {
             b.setAttribute('aria-pressed', String(b.dataset.m === G.model));
             b.disabled = !avail[b.dataset.m] || switching || (globeOn && !gAvail[b.dataset.m]);
+            b.classList.toggle('nofit', !!nofit[b.dataset.m]);
             b.title = !avail[b.dataset.m]
               ? `${MODELS[b.dataset.m].label}: ${whyNot[b.dataset.m] || 'not available here'}`
               : globeOn && !gAvail[b.dataset.m]
                 ? `${MODELS[b.dataset.m].label}: its globe isn’t available here`
-                : `${MODELS[b.dataset.m].label}, ${MODELS[b.dataset.m].params} params`;
+                : `${MODELS[b.dataset.m].label}, ${MODELS[b.dataset.m].params} params${nofit[b.dataset.m] || warn[b.dataset.m] ? `; ${nofit[b.dataset.m] || warn[b.dataset.m]}` : ''}`;
           });
           const on = decoders();
           document.querySelectorAll('.dtog').forEach((b) => {
@@ -3779,6 +3792,7 @@
             b.disabled =
               switching || (d === 'conv' && !G.preview) || (d === 'flux2' && !avail.flux2);
             if (d === 'flux2') {
+              b.classList.toggle('nofit', !!nofit.flux2);
               // on, but its decoder not loaded yet: pending, not ticked (aria-pressed stays the choice), busy while it loads
               const pend = on.flux2 && !G.full.wgsl;
               b.toggleAttribute('data-pending', pend);
@@ -3798,7 +3812,9 @@
           });
           $('dechelp').textContent = !avail.flux2
             ? `The full FLUX.2 decoder ${whyNot.flux2 || 'isn’t available here'}.`
-            : '';
+            : nofit.flux2 || warn.flux2
+              ? `The full FLUX.2 decoder ${nofit.flux2 || warn.flux2}.`
+              : '';
           $('th16').checked = o.half && G.hasF16;
           $('th16').disabled = !G.hasF16 || o.decoder === 'flux2' || switching;
           $('gh16').checked = o.gHalf && G.hasF16;
@@ -3847,7 +3863,9 @@
             const el = document.querySelector(`.segsub [data-m="${c}"]`);
             el.textContent = !avail[c]
               ? whyNot[c] || 'not available'
-              : (await savedInBrowser(weightsFile(c)))
+              : nofit[c] || warn[c]
+                ? nofit[c] || warn[c]
+                : (await savedInBrowser(weightsFile(c)))
                 ? 'cached weights'
                 : `${MODELS[c].mb} MB download`;
           }
@@ -3894,7 +3912,7 @@
           }
           $('size').title = !globeOn
             ? SIZETITLE
-            : `The globe’s level: each has four times the tiles of the one before, so each class gets more of them.${c8.ok ? '' : ` Level 8 ${c8.why}.`}`;
+            : `The globe’s level: each has four times the tiles of the one before, so each class gets more of them.${c8.ok ? (c8.warn ? ` Level 8 ${c8.warn}.` : '') : ` Level 8 ${c8.why}.`}`;
           $('sizenote').textContent = globeOn ? (cap ? cap.why : '') : SIZENOTE;
           $('sizenote').hidden = globeOn ? !cap : LC !== 37;
           $('soft').value = look.soft;
@@ -4480,6 +4498,8 @@
           (b) =>
             (b.onclick = () => {
               const m = b.dataset.m;
+              tryAgain(m); // a click is a fresh try (caps.js)
+              delete nofit[m];
               if (m !== G.model)
                 configure(async () => {
                   await G.setModel(m);
@@ -4519,6 +4539,8 @@
               if (b.dataset.d === 'flux2') {
                 fullOff = false;
                 fits = null;
+                tryAgain('flux2'); // caps.js
+                delete nofit.flux2;
               } // pressed again after a failure: a fresh try
               const dec = on.taef2 ? 'taef2' : G.options.decoder;
               if (dec !== G.options.decoder) configure(() => G.setOptions({ decoder: dec }), true);
