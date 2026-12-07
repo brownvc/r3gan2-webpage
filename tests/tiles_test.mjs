@@ -433,50 +433,61 @@ for (const [W, H] of [
   ]) {
     const z = globeSizes({ level, W, H });
     assert.equal(z.cells, cellsAt(level));
-    assert.deepEqual(names(z), [small, '64', '128', '256', 'r' + small]);
+    assert.deepEqual(names(z), [small, '32', '64', '128', '256', 'r' + small, 'r32']);
+    const s32 = Math.min(14400, cellsAt(level));
     assert.deepEqual(
       slots(z),
-      [n, 7688, W > 2000 ? 6528 : 1331, W > 2000 ? 512 : 367, Math.min(25992, n)],
+      [
+        n,
+        s32,
+        W > 2000 ? 7688 : 5065,
+        W > 2000 ? 6528 : 1331,
+        W > 2000 ? 512 : 367,
+        Math.min(25992, n),
+        s32,
+      ],
       `level ${level} at ${W}`,
-    ); // the last: the previews' other colouring
+    ); // the last two: the previews' raw colouring (smallest and 32 px)
     assert.deepEqual(
       z.tiers.map((t) => t.px),
-      [+small, 64, 128, 256, +small],
+      [+small, 32, 64, 128, 256, +small, 32],
     );
   }
 }
-// with the tile table: 32 bytes a cell (5 MiB at level 7)
+// with the tile table: 36 bytes a cell (tableRec(7) * 4)
 for (const [level, mib] of [
-  [5, 339.8],
-  [6, 415.6],
-  [7, 580.8],
-  [8, 691.3],
+  [5, 403.1],
+  [6, 510.8],
+  [7, 676.5],
+  [8, 788.9],
 ])
   near(globeSizes({ level, W: 1600, H: 1000 }).mib, mib, 0.1, `globe level ${level} MiB`);
-// 64 px holds the cells in view at the smallest size's px a cell, 128 px those at 64 and 256 px those at 128 (where each
-// is first drawn)
-assert.deepEqual(slots(globeSizes({ level: 7, W: 800, H: 600 })).slice(1, 4), [6047, 432, 127]);
+// 32 px holds the cells in view at the smallest size's px a cell, 64 px those at 32, 128 at 64, 256 at 128
 assert.deepEqual(
-  slots(globeSizes({ level: 7, W: 800, H: 600, screens: 1 })).slice(1, 4),
-  [3024, 216, 64],
+  slots(globeSizes({ level: 7, W: 800, H: 600 })).slice(1, 5),
+  [6047, 1582, 432, 127],
 );
 assert.deepEqual(
-  slots(globeSizes({ level: 8, W: 800, H: 600, screens: 1 })).slice(1, 4),
-  [3844, 216, 64],
-); // level 8: 64 px from 8 px a cell
+  slots(globeSizes({ level: 7, W: 800, H: 600, screens: 1 })).slice(1, 5),
+  [3024, 791, 216, 64],
+);
+assert.deepEqual(
+  slots(globeSizes({ level: 8, W: 800, H: 600, screens: 1 })).slice(1, 5),
+  [7200, 791, 216, 64],
+); // level 8: 32 px from 8 px a cell
 // the fixed ceilings scale with the screenfuls, so that where they bind (a 1600 x 1000 window already) one screenful still
 // asks for less than two: the memory fit's fallback (map.html: tries 2, then 1) is a real one
 {
   const one = globeSizes({ level: 7, W: 1600, H: 1000, screens: 1 }),
     two = globeSizes({ level: 7, W: 1600, H: 1000 });
-  assert.deepEqual(slots(one).slice(1, 4), [3844, 666, 184]);
-  assert.deepEqual(slots(two).slice(1, 4), [7688, 1331, 367]);
+  assert.deepEqual(slots(one).slice(1, 5), [7200, 2533, 666, 184]);
+  assert.deepEqual(slots(two).slice(1, 5), [14400, 5065, 1331, 367]);
   assert.ok(one.mib < two.mib - 100, `one screenful ${one.mib} MiB, two ${two.mib}`);
-  near(one.mib, 424.6, 0.1, 'globe level 7, one screenful');
+  near(one.mib, 472.8, 0.1, 'globe level 7, one screenful');
 }
 assert.deepEqual(
-  slots(globeSizes({ level: 7, W: 1600, H: 1000, small: true })).slice(1, 4),
-  [1922, 1331, 128],
+  slots(globeSizes({ level: 7, W: 1600, H: 1000, small: true })).slice(1, 5),
+  [7200, 1922, 1331, 128],
 );
 assert.ok(
   globeSizes({ level: 7, W: 1170, H: 2532, small: true, screens: 1 }).tiers.every((t) =>
@@ -542,8 +553,8 @@ for (const [W, H, small, was] of [
 // stores, the flat map's with its table (map.html: flatAt; 512 x 512 records of tableRec words), at two screenfuls and at
 // one (ac5a01b: flat 617.65 and 1,019.02 MiB, the globe 526.23 at level 7 in both), and one screenful less than two.
 for (const [r, two, one, gtwo, gone] of [
-  [1, 528.67, 292.53, 580.76, 424.61],
-  [2, 1237.6, 638.68, 845.35, 556.91],
+  [1, 528.67, 292.53, 660.48, 472.77],
+  [2, 1237.6, 638.68, 972.97, 621.03],
 ]) {
   const W = 1600 * r,
     H = 947 * r,
@@ -1196,6 +1207,173 @@ for (const withIndex of [false, true]) {
   assert.equal(S.table.slotOf(k, 6), q);
   S.syncTable();
   assert.deepEqual(writes, [[(e >> 9) * 512 * 36, (e >> 9) * 512 * 9, 512 * 9]]);
+  // (k) a killed tier after resize() cannot commit dead slots into the live table
+  const deadTier = S.tiers[6];
+  S.resize(
+    Array.from({ length: 7 }, (_, t) => ({ name: 't' + t, px: 16, slots: t === 6 ? 100 : 4 })),
+  );
+  assert.equal(deadTier.dead, true);
+  const ds = deadTier.take(k);
+  assert.equal(deadTier.owns(ds, deadTier.gen(ds)), false);
+  assert.equal(deadTier.commit(k, ds, deadTier.gen(ds)), false);
+  assert.equal(S.table.slotOf(k, 6), undefined);
+}
+// (l) take() updates slot state before invoking onEvict, and createPyrIndex skips on-screen blocks to evict stale ones
+{
+  let seenKeys = null;
+  const slots = createSlots(
+    1,
+    (evicted) => {
+      seenKeys = [...slots.keys()];
+      assert.equal(slots.drop(evicted, 0), false, 're-entrant drop does not free newly taken slot');
+    },
+    () => 10,
+  );
+  const s0 = slots.take('a');
+  slots.commit('a', s0, slots.gen(s0));
+  const s1 = slots.take('b');
+  assert.deepEqual(seenKeys, []);
+  assert.equal(slots.commit('b', s1, slots.gen(s1)), true);
+  assert.equal(slots.size, 1);
+
+  // pyramid eviction scans past an on-screen block at the head of blocks to evict a stale block behind it
+  const P = createPyrIndex({ pages: 8, blk: 64, levels: [8, 4, 2, 1] });
+  P.cells(0, 0, 1, 1);
+  P.mark(0, 0, 1);
+  P.quads(1, 0, 63, 0, 63, 100); // block A drawn at frame 100
+  P.cells(64, 0, 1, 1);
+  P.mark(64, 0, 1); // block X never drawn (stale), sitting behind block A in Map order
+  const cB = P.cells(128, 0, 1, 101); // frame 101: block A is on-screen (101 - 100 < 4), block X is stale
+  assert.ok(cB && cB.length === 4, 'evicted stale block X behind on-screen block A');
+  assert.ok(P.blocks.has(P.blockAt(0, 0).k), 'on-screen block A kept');
+  assert.equal(P.blockAt(64, 0), undefined, 'stale block X evicted');
+}
+// (m) tiles.batch coalesces many sinks into one pass per layer in strictly descending px order (tiers before pyramid)
+{
+  const passes = [],
+    writes = [];
+  let pipeId = 0;
+  const dev = {
+    createShaderModule: (d) => ({ code: d.code }),
+    createRenderPipeline: (d) => ({
+      id: ++pipeId,
+      entry: d.vertex?.entryPoint,
+      isDown: d.fragment?.module?.code?.includes('textureLoad') || false,
+      getBindGroupLayout: () => ({}),
+    }),
+    createBuffer: (d) => ({ ...d, destroy() {} }),
+    createBindGroup: (d) => ({ entries: d.entries }),
+    createTexture: (d) => ({
+      ...d,
+      createView: (vd) => ({ tex: d, ...vd }),
+      destroy() {},
+    }),
+    createCommandEncoder: () => ({
+      beginRenderPass(desc) {
+        const p = {
+          view: desc.colorAttachments[0].view,
+          ts: desc.timestampWrites,
+          draws: [],
+          pipe: null,
+          bg: null,
+        };
+        passes.push(p);
+        return {
+          setPipeline(pl) {
+            p.pipe = pl;
+          },
+          setBindGroup(_i, bg) {
+            p.bg = bg;
+          },
+          setViewport() {},
+          setScissorRect() {},
+          draw(v, inst = 1, _fv = 0, firstInst = 0) {
+            p.draws.push({ v, inst, firstInst, pipe: p.pipe, bg: p.bg });
+          },
+          end() {},
+        };
+      },
+      finish: () => ({}),
+    }),
+    queue: {
+      writeBuffer(buf, off, data, dOff = 0, len) {
+        const slice = ArrayBuffer.isView(data) ? data.slice(dOff, len != null ? dOff + len : undefined) : data;
+        writes.push({ buf, off, data: slice });
+      },
+      submit() {},
+    },
+  };
+  const T = createTiles(dev);
+  const S = T.store([
+    { name: 't16', px: 16, slots: 64 },
+    { name: 't32', px: 32, slots: 64 },
+  ]);
+  const P = T.pyramid({ pages: 8 }); // 8, 4, 2, 1 px pyramid levels on shared pyramid layer
+  const enc = dev.createCommandEncoder(),
+    srcBuf = { id: 'img' },
+    stamp = { querySet: 'qs', begin: 4, end: 5 };
+  let stampCalls = 0;
+  const sinks = Array.from({ length: 16 }, (_, i) => {
+    const s16 = S.tiers[0].take(i),
+      s32 = S.tiers[1].take(i),
+      t16 = S.tiers[0].target(s16, 0),
+      t32 = S.tiers[1].target(s32, 0),
+      pTargets = P.targets(P.index.cells(i, 0, 1, 1), t16);
+    return T.sink([t16, t32, ...pTargets]);
+  });
+  passes.length = 0; // exclude one-time fresh-page clear passes before batch
+  writes.length = 0;
+  let committed = 0;
+  const any = T.batch(
+    enc,
+    () => {
+      for (let i = 0; i < sinks.length; i++) {
+        assert.equal(sinks[i].encode(enc, [{ buffer: srcBuf, w: 32, off: i * 3072 }]), true);
+        T.defer(() => committed++);
+      }
+    },
+    () => {
+      stampCalls++;
+      return stamp;
+    },
+  );
+  assert.equal(any, true);
+  assert.equal(stampCalls, 1, 'lazy stamp callback invoked once');
+  assert.equal(committed, 16, 'deferred commits run once batch passes encode');
+  // 16 tiles x (t32 + t16 + 4 pyramid levels) -> 3 passes in strictly descending order (t32 -> t16 -> pyramid)
+  assert.equal(passes.length, 3, `16 tiles x (2 tiers + 4 pyramid levels) coalesced into 3 passes (got ${passes.length})`);
+  assert.equal(passes[0].view, S.tiers[1].layer(0), 'pass 0 writes largest tier (t32)');
+  assert.equal(passes[0].draws.length, 1);
+  assert.equal(passes[0].draws[0].inst, 16);
+  assert.equal(passes[0].draws[0].firstInst, 0);
+  assert.equal(passes[0].draws[0].pipe.isDown, false, 'pass 0 uses buffer-to-texture store pipeline');
+  assert.equal(passes[1].view, S.tiers[0].layer(0), 'pass 1 writes t16 cascaded from t32');
+  assert.equal(passes[1].draws.length, 1);
+  assert.equal(passes[1].draws[0].inst, 16);
+  assert.equal(passes[1].draws[0].firstInst, 16);
+  assert.equal(passes[1].draws[0].pipe.isDown, true, 'pass 1 uses texture-to-texture mip-cascade pipeline');
+  assert.equal(passes[2].draws.length, 1);
+  assert.equal(passes[2].draws[0].inst, 64, 'pass 2 coalesces all 16 x 4 pyramid cells into 1 instanced draw');
+  assert.equal(passes[2].draws[0].firstInst, 32);
+  assert.equal(passes[2].draws[0].pipe.isDown, true, 'pass 2 writes pyramid cascaded from t16');
+  assert.equal(passes[0].ts.beginningOfPassWriteIndex, 4);
+  assert.equal(passes[0].ts.endOfPassWriteIndex, undefined);
+  assert.equal(passes[1].ts, undefined, 'middle pass has no timestamp writes');
+  assert.equal(passes[2].ts.beginningOfPassWriteIndex, undefined);
+  assert.equal(passes[2].ts.endOfPassWriteIndex, 5);
+  assert.equal(writes.length, 1, 'single uniform write for the whole batch');
+  assert.equal(writes[0].data.length, 96 * 8, '96 uniform structs (16 t32 + 16 t16 + 64 pyramid) uploaded');
+  assert.equal(writes[0].data[4], 0, 'tile 0 src offset = 0');
+  assert.equal(writes[0].data[8 + 4], 3072, 'tile 1 src offset = 3072');
+  // Atomicity: throwing mid-batch must NOT run earlier deferred commits
+  let badCommits = 0;
+  assert.throws(() => {
+    T.batch(dev.createCommandEncoder(), () => {
+      T.defer(() => badCommits++);
+      throw new Error('boom');
+    });
+  }, /boom/);
+  assert.equal(badCommits, 0, 'failed batch skips deferred commits');
 }
 
 console.log('tiles.js: all checks passed');

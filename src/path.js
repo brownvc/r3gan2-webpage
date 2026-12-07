@@ -32,6 +32,7 @@ export class Path {
     this.drawing = false;
     this.f = null;
     this.start = 0;
+    this.stroke = 0;
     this.epoch = (this.epoch || 0) + 1;
   }
   get tip() {
@@ -71,6 +72,7 @@ export class Path {
     this.loop = null; // a new stroke: the playhead follows it, not an old loop
     if (this.points.length && dist(this.point(this.tip), { x, y }) > (step * this.maxPoints) / 4)
       this.clear(); // far away (a teleport): a new path
+    this.stroke++;
     this.step = step;
     this.drawing = true;
     this.f = { x, y };
@@ -125,6 +127,7 @@ export class Playhead {
   constructor(path) {
     this.path = path;
     this.epoch = path.epoch;
+    this.stroke = path.stroke;
     this.s = path.base;
     this.dir = 1;
     this.arrived = false;
@@ -146,12 +149,14 @@ export class Playhead {
     if (tip < P.base) return null;
     if (this.epoch !== P.epoch) {
       this.epoch = P.epoch;
+      this.stroke = P.stroke;
       this.s = P.base;
       this.dir = 1;
       this.arrived = false;
     } // a new path
     if (this.s < P.base) this.s = P.base;
-    if (P.drawing) {
+    if (P.drawing || this.stroke !== P.stroke) {
+      this.stroke = P.stroke;
       this.arrived = false;
       this.dir = 1;
     }
@@ -165,16 +170,24 @@ export class Playhead {
       }
     } else if (P.loop) {
       const { a, b } = P.loop;
-      this.s = Math.max(this.s, a) + speed;
+      this.s = Math.min(Math.max(this.s, a), b) + speed;
       if (this.s > b) this.s = a + ((this.s - b) % Math.max(1e-9, b - a));
     } else {
-      this.s += this.dir * speed;
-      if (this.s >= tip) {
-        this.s = Math.max(P.base, 2 * tip - this.s);
-        this.dir = -1;
-      } else if (this.s <= P.base) {
-        this.s = Math.min(tip, 2 * P.base - this.s);
-        this.dir = 1;
+      const L = tip - P.base;
+      if (L <= 0) {
+        this.s = P.base;
+      } else {
+        const period = 2 * L,
+          cur = Math.max(P.base, Math.min(tip, this.s));
+        let p = this.dir > 0 ? cur - P.base : period - (cur - P.base);
+        p = (((p + speed) % period) + period) % period;
+        if (p < L) {
+          this.s = P.base + p;
+          this.dir = 1;
+        } else {
+          this.s = P.base + period - p;
+          this.dir = -1;
+        }
       }
     }
     return this.at();

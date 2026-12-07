@@ -13,6 +13,9 @@
 //   sched.frame(t)        a frame of the page was drawn at time t (for the frame times)
 //   sched.run(kind, fn)   work that starts now whatever the limits, counted like the rest (a path's frame)
 //   sched.hold(why) / release(why)    held for any reason, nothing starts and a refine under way is held
+//   sched.setFastMove(on) enables fast-GPU smooth moving mode on desktop GPUs (off -> strict lowPower laptop pacing)
+//   sched.noteBatch(b)    records peak batch size submitted in the current window for frame-drop backoff
+//   sched.batchCeil       live power-of-two batch cap (1..32), halved on sustained frame drops and restored smoothly
 //   sched.state           'moving' (the view changed in the last MOVE_MS) | 'touched' (input in the last IDLE_MS) | 'still'
 //   sched.work(w, ctx)    GPU work for the queue (below): w = { peek() -> ms of its next submit, or null when it has no
 //                         more; step() -> submits that, and returns a promise of when the GPU has done it; fail?(e) }
@@ -31,7 +34,7 @@
 // of about GPUQ.slice ms of GPU time (planSlices), and only a budget of them is submitted and not yet done (by the
 // estimate described at drainAt, below): GPUQ.still when the page is left alone, GPUQ.touched after input, and while
 // the view moves GPUQ.moving x level, where level (0 to 1) follows the frames: a quarter-second with two or more frames
-// over 1.5 display intervals halves it, two clean ones in a row add 0.15; a movement starts at half the level the last
+// over max(interval + 4, 1.35 * interval) halves it, two clean ones in a row add 0.15; a movement starts at half the level the last
 // one ended at (the first at 0: one submit at a time). A submit goes when it fits, or alone when nothing is queued.
 // A path frame (run(): priority 0) waiting on the queue lets it hold at least GPUQ.still, for the work begun ahead of
 // it as well, so that a movement's small budget does not hold the frame up.
@@ -50,7 +53,7 @@
 //                  little enough that each frame's own submit reaches the GPU soon.
 //   GPUQ.deep      the ceiling (ms) on one acknowledgement's lateness in stats.late.
 export const CEIL = { image: 16, preview: 16, mini: 8, slice: 1 };
-export const GPUQ = { slice: 6, still: 32, touched: 12, moving: 16, deep: 48 };
+export const GPUQ = { slice: 5, still: 14, touched: 9, moving: 14, deep: 48 };
 
 // Ops [from, upTo) cut into consecutive slices of at most target ms (ms[k]: op k's time), each taking as many ops as
 // fit; an op over target is a slice of its own. No ops: one empty slice. -> [[from, b], [b, c], ..., [y, upTo]]
@@ -76,6 +79,7 @@ export function createSched({
   timer = (fn, ms) => setTimeout(fn, ms),
   MOVE_MS = 300,
   IDLE_MS = 1500,
+  smoothMove = false,
 } = {}) {
   const sources = [],
     inflight = { image: 0, preview: 0, mini: 0, slice: 0 },
@@ -83,16 +87,27 @@ export function createSched({
     refines = new Set();
   let lastMove = -1e9,
     lastTouch = -1e9,
-    level = 0,
+    fastMove = !!smoothMove,
+    level = fastMove ? 0.8 : 0,
+    hadSlowMove = false,
     context = null;
+  // lowPower: a desktop/laptop browser whose active GPU did not meet fastGPU (<12 ms/tile). Uses strict moving queue
+  // ceilings and zero delay()-padded backlog while moving so compute never starves compositor frames on laptop GPUs.
+  const lowPower = () => !!smoothMove && !fastMove;
   // frame times: idle gaps give the display's interval; while moving, quarter-second windows drive the level
   const idle = [];
   let interval = 1000 / 60,
-    lastFrame = 0,
-    winStart = 0,
+    lastFrame = null,
+    winStart = null,
     winSlow = 0,
     clean = 0,
-    slowFrames = 0;
+    slowFrames = 0,
+    batchCeil = 32,
+    peakBatch = 1,
+    bWinStart = null,
+    bWinSlow = 0,
+    bCleanMs = 0,
+    moveClean = 0;
   const state = () => {
     const t = now();
     return t - lastMove < MOVE_MS ? 'moving' : t - lastTouch < IDLE_MS ? 'touched' : 'still';
@@ -115,27 +130,32 @@ export function createSched({
   // corrections so far). Never earlier: an acknowledgement says only that the work is done.
   // The reporting delay is the least lateness of the last 3 submits made with nothing unacknowledged (the GPU had done
   // all it was given, so their lateness is the browser's reporting, not work ahead of them), of those acknowledged in the
-  // last second: such a submit can still wait behind other GPU work (the first one, behind the page's start-up). With no
-  // such submit in the last second it counts as 0, and the next time the queue is full it is let empty (probing: nothing
-  // goes until every acknowledgement is in), so that the next submit measures it: about one acknowledgement's wait a
-  // second while work is waiting.
+  // last PROBE_MS (2 s): such a submit can still wait behind other GPU work (the first one, behind the page's start-up).
+  // With no fresh probe in the last 2 s it reuses lastDelay until the next time the queue is full and probes (letting
+  // queued drain to 0 so the next submit refreshes it).
   // ACK_CAP (ms): unacknowledged work (queued: submitted, not yet acknowledged) is also capped at the reporting delay
   // plus the budget and one slice, and at most ACK_CAP, against estimates far too low. The delay comes only from
   // submits made with nothing unacknowledged: measured from every acknowledgement it would include the backlog itself,
   // the cap would rise with it, and the queue would run far ahead of the frames.
   let drainAt = 0,
     shift = 0,
-    armed2 = false,
-    probing = false;
+    armed2At = Infinity,
+    probing = false,
+    lastDelay = 0;
   const ACK_CAP = 250,
+    PROBE_MS = 2000,
     lates = [];
   const delay = () => {
     const t = now();
     let d = Infinity;
-    for (const [at, l] of lates) if (t - at < 1000) d = Math.min(d, l);
-    return d === Infinity ? 0 : d;
+    for (const [at, l] of lates) if (t - at < PROBE_MS) d = Math.min(d, l);
+    if (d !== Infinity) {
+      lastDelay = d;
+      return d;
+    }
+    return lastDelay;
   };
-  const fresh = () => lates.some(([at]) => now() - at < 1000),
+  const fresh = () => lates.some(([at]) => now() - at < PROBE_MS),
     full = () => {
       if (!fresh()) probing = true;
     }; // the queue is full: probe if the delay is not measured
@@ -144,7 +164,14 @@ export function createSched({
   // (late, how late acknowledgements come, is kept for the stats only: the queue goes by its estimate, see drainAt)
   const budget = () => {
     const st = state();
-    return st === 'still' ? GPUQ.still : st === 'touched' ? GPUQ.touched : GPUQ.moving * level;
+    if (st === 'still') return lowPower() ? Math.min(GPUQ.still, 8) : GPUQ.still;
+    if (st === 'touched') return lowPower() ? Math.min(GPUQ.touched, 4.5) : GPUQ.touched;
+    const cap = fastMove
+      ? Math.min(GPUQ.moving, Math.max(6.2, 0.92 * interval))
+      : lowPower()
+        ? Math.min(4.5, Math.max(2.5, 0.32 * interval))
+        : GPUQ.moving;
+    return cap * level;
   };
   function can() {
     if (holds.size) return null;
@@ -235,19 +262,36 @@ export function createSched({
         if (a > 0 && a + ms > limit) {
           full(); // full: look again when enough of it is estimated done (no acknowledgement needed)
           // when it fits (a + ms <= limit), or, for a submit larger than the budget, when nothing is ahead (a = 0)
-          if (!armed2) {
-            armed2 = true;
-            timer(
-              () => {
-                armed2 = false;
-                feed();
-              },
-              Math.max(1, ms <= limit ? a + ms - limit : a),
-            );
+          const wait = Math.max(1, ms <= limit ? a + ms - limit : a),
+            at = now() + wait;
+          if (at < armed2At) {
+            armed2At = at;
+            timer(() => {
+              if (armed2At <= at) armed2At = Infinity;
+              feed();
+            }, wait);
           }
           break;
         }
-        if (queued > 0 && queued + ms > Math.min(ACK_CAP, delay() + limit + GPUQ.slice)) {
+        const mv = state() === 'moving';
+        // On slower/laptop GPUs while moving at level ~0, allow strictly one short unacknowledged slice in flight so
+        // reporting delay never stacks multiple compute slices ahead of the browser's draw frame.
+        if (lowPower() && mv && level < 0.1 && !frameWaits && queued > 0) {
+          full();
+          break;
+        }
+        const ackCap =
+          lowPower() && mv
+            ? Math.min(ACK_CAP, limit + Math.min(GPUQ.slice, 3.0))
+            : fastMove && mv
+              ? Math.min(
+                  ACK_CAP,
+                  Math.min(delay(), Math.max(8, 1.5 * interval)) +
+                    limit +
+                    Math.min(GPUQ.slice, Math.max(2.5, 0.45 * interval)),
+                )
+              : Math.min(ACK_CAP, delay() + limit + GPUQ.slice);
+        if (queued > 0 && queued + ms > ackCap) {
           full();
           break;
         } // acknowledgements behind: wait for them
@@ -269,17 +313,21 @@ export function createSched({
             // a failed submit is its work's to report
             const l = Math.max(0, now() - t - a - ms);
             late += 0.1 * (Math.min(GPUQ.deep, l) - late);
+            if (idle) {
+              lates.push([now(), l]);
+              if (lates.length > 3) lates.shift();
+            }
             const err = now() - delay() - (mark + shift);
             if (err > 0) {
               drainAt += err;
               shift += err;
             } // done later than estimated
-            if (idle) {
-              lates.push([now(), l]);
-              if (lates.length > 3) lates.shift();
-            }
             queued = Math.max(0, queued - ms);
-            if (queued < 1e-6) queued = 0;
+            if (queued < 1e-6) {
+              queued = 0;
+              const tn = now();
+              if (drainAt > tn) drainAt = tn;
+            }
             feed();
           });
       }
@@ -373,8 +421,8 @@ export function createSched({
     },
     moved() {
       if (state() !== 'moving') {
-        level /= 2;
-        winStart = 0;
+        level = fastMove && !hadSlowMove ? Math.max(0.8, Math.min(level, 0.95)) : level / 2;
+        winStart = null;
         winSlow = 0;
         clean = 0;
       } // a new movement
@@ -382,13 +430,32 @@ export function createSched({
       arm();
       settle();
     },
+    setFastMove(on) {
+      const next = !!smoothMove && !!on;
+      if (next === fastMove) return;
+      fastMove = next;
+      if (!fastMove && state() !== 'moving' && level > 0.25) level = 0;
+      else if (fastMove && !hadSlowMove && state() !== 'moving' && level < 0.8) level = 0.8;
+    },
     frame(t) {
+      if (lastFrame === null) {
+        lastFrame = t;
+        return;
+      }
       const gap = t - lastFrame;
       lastFrame = t;
       if (!(gap > 0 && gap < 1000)) return;
+      const gpuBusy = queued > 0 || works.length > 0;
+      const backoffBatch = () => {
+        const ref = peakBatch > 1 ? Math.min(batchCeil, peakBatch) : batchCeil;
+        const p2 = 1 << (31 - Math.clz32(Math.max(1, ref)));
+        batchCeil = Math.max(1, p2 >> 1);
+        bCleanMs = 0;
+      };
       if (state() !== 'moving') {
-        // the display's interval: the median of recent frames with nothing moving
-        if (gap < 100) {
+        // the display's interval: the median of recent GPU-idle frames only (never let busy startup fill frames
+        // poison a 60/120 Hz screen down to 30 Hz and blind the slow-frame detector).
+        if (gap < 100 && !gpuBusy) {
           idle.push(gap);
           if (idle.length > 60) idle.shift();
           if (idle.length >= 10)
@@ -397,24 +464,59 @@ export function createSched({
               Math.max(4, idle.slice().sort((a, b) => a - b)[idle.length >> 1]),
             );
         }
+        // Live frame-drop backoff for adaptive batching while GPU work is active (only once display interval is
+        // calibrated, ignoring startup spikes): halves smoothly on 3+ real stutter frames (>36 ms and >2.5x display
+        // interval) in 500 ms, and recovers after 1 s of accumulated clean active frames.
+        if (gpuBusy && idle.length >= 10) {
+          if (bWinStart === null) bWinStart = t - gap;
+          const slow = gap > Math.max(36, 2.5 * interval);
+          if (slow) {
+            bWinSlow++;
+            bCleanMs = 0;
+          } else {
+            bCleanMs += gap;
+          }
+          if (t - bWinStart >= 500) {
+            if (bWinSlow >= 3) backoffBatch();
+            bWinStart = t;
+            bWinSlow = 0;
+            peakBatch = 1;
+          }
+          if (bCleanMs >= 1000 && batchCeil < 32) {
+            batchCeil = Math.min(32, batchCeil << 1);
+            bCleanMs = 0;
+          }
+        } else {
+          bWinStart = null;
+          bWinSlow = 0;
+        }
         return;
       }
-      if (!winStart) winStart = t - gap;
-      if (gap > 1.5 * interval) {
+      if (winStart === null) winStart = t - gap;
+      if (gap > Math.max(interval + 4, 1.35 * interval)) {
         winSlow++;
         slowFrames++;
       }
       if (t - winStart < 250) return;
       if (winSlow >= 2) {
+        hadSlowMove = true;
         level = level < 0.1 ? 0 : level / 2;
+        if (smoothMove && level <= 0.4 && gpuBusy) backoffBatch();
         clean = 0;
-      } else if (++clean >= 2) {
-        level = Math.min(1, level + 0.15);
+        moveClean = 0;
+      } else if (++clean >= (fastMove ? 1 : 2)) {
+        level = Math.min(1, level + (fastMove ? 0.2 : 0.15));
+        if (level >= 0.6) hadSlowMove = false;
         clean = 0;
+        if (smoothMove && level >= 0.8 && batchCeil < 32 && ++moveClean >= 4) {
+          batchCeil = Math.min(32, batchCeil << 1);
+          moveClean = 0;
+        }
         feed();
       }
       winStart = t;
       winSlow = 0;
+      peakBatch = 1;
     },
     hold(why) {
       if (!holds.has(why)) {
@@ -433,6 +535,12 @@ export function createSched({
     },
     get level() {
       return level;
+    },
+    noteBatch(b) {
+      if (b > peakBatch) peakBatch = b;
+    },
+    get batchCeil() {
+      return batchCeil;
     },
     get held() {
       return holds.size > 0;

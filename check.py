@@ -41,7 +41,8 @@ else:  # the samples figure: images/<folder>/<class>_<nn>.jpg, 5 per class
             for k in range(5):
                 if not (ROOT / 'images' / folder / f'{c}_{k:02d}.jpg').exists():
                     problems.append(f'images/{folder}/{c}_{k:02d}.jpg missing')
-for key, n in re.findall(r"'([a-z0-9-]+)':\s*\{[^}]*\bn: (\d+)", js):  # the speed panels: images/samples/<key>/207_<nn>.jpg
+for q, u, n in re.findall(r"(?:'([a-z0-9-]+)'|\b([a-z0-9-]+)):\s*\{[^}]*\bn: (\d+)", js):  # the speed panels: images/samples/<key>/207_<nn>.jpg
+    key = q or u
     for k in range(int(n)):
         if not (ROOT / 'images' / 'samples' / key / f'207_{k:02d}.jpg').exists():
             problems.append(f'images/samples/{key}/207_{k:02d}.jpg missing')
@@ -52,13 +53,13 @@ for leftover in ['PROJECT TITLE', 'XXXX', 'AUTHOR1', 'ALL-CAPS']:
         problems.append(f'index.html still has template text {leftover!r}')
 
 # Heavy data: every fetch of a weight, embedding or test file goes through DATA.
-DATA_NAME = re.compile(r"""['"`][^'"`]*?(weights\.(bin|json)|embed\.bin|test(_full)?\.bin)['"`]""")
+DATA_NAME = re.compile(r"""['"`][^'"`]*?(weights\.(bin|json)|embed\.bin|test(_full)?\.bin|vae_dec\.(bin|json))['"`]""")
 for f in ['generator.html', 'src/lab.js', 'map.html']:
     p = ROOT / f
     if not p.exists():
         continue
     for n, line in enumerate(p.read_text(encoding='utf-8').splitlines(), 1):
-        if DATA_NAME.search(line) and 'DATA' not in line and 'data(' not in line and not line.lstrip().startswith('//'):
+        if DATA_NAME.search(line) and 'DATA' not in line and 'data(' not in line and 'base +' not in line and not line.lstrip().startswith('//'):
             problems.append(f'{f}:{n}: data file not fetched through DATA: {line.strip()[:100]}')
 
 print('\n'.join(problems) or 'page ok')

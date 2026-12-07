@@ -22,7 +22,7 @@
 export const FEATURES = {
   m: { label: 'R3GAN2-M', desktop: true },
   l: { label: 'R3GAN2-L', desktop: true },
-  flux2: { label: 'the full FLUX.2 decoder', desktop: true, gpuMB: 448 }, // flux2dec.js holds 412 MB: weights, three registers of activations
+  flux2: { label: 'the full FLUX.2 decoder', desktop: true, gpuMB: 400 }, // flux2dec.js holds 366 MB: weights, peak-sized registers with aliased attention
   glevel8: { label: 'globe level 8', desktop: true }, // 655,362 tiles; offered wherever its build then fits (fitBeside)
 };
 
@@ -114,14 +114,20 @@ export function createCaps(nav, adapter, device, features = FEATURES, { budgetMB
   // Limitation: a system that lends the GPU its main memory (Windows does) can say yes and then run slowly; scoped()
   // and the GPU-lost notice cover what this misses. A timed test after the allocation would catch it.
   async function room(mb) {
+    let left = Math.ceil(mb * 2 ** 20);
+    if (!(left > 0)) return true;
     const chunk = Math.min(256 * 2 ** 20, m.limits.buffer),
       bufs = [];
     device.pushErrorScope('out-of-memory');
-    for (let left = mb * 2 ** 20; left > 0; left -= chunk)
-      bufs.push(device.createBuffer({ size: Math.min(chunk, left), usage: 0x80 })); // 0x80: GPUBufferUsage.STORAGE
-    const err = await device.popErrorScope();
-    for (const b of bufs) b.destroy();
-    return !err;
+    let pop;
+    try {
+      for (; left > 0; left -= chunk)
+        bufs.push(device.createBuffer({ size: Math.min(chunk, left), usage: 0x80 })); // 0x80: GPUBufferUsage.STORAGE
+    } finally {
+      pop = device.popErrorScope();
+      for (const b of bufs) b.destroy();
+    }
+    return !(await pop);
   }
   // Whether mib could be had once `freed` MiB now held is let go, asked while it is still held: room() for what
   // would still be missing; under a budget, by its sums (heldMiB: all that is held now, the part to free included).
@@ -144,14 +150,19 @@ export function createCaps(nav, adapter, device, features = FEATURES, { budgetMB
       device.pushErrorScope('out-of-memory');
       device.pushErrorScope('validation');
       let value = null,
-        err = null;
+        err = null,
+        vp,
+        op;
       try {
-        value = await t.make();
+        const res = t.make();
+        value = res && typeof res.then === 'function' ? await res : res;
       } catch (e) {
         err = e;
+      } finally {
+        vp = device.popErrorScope();
+        op = device.popErrorScope();
       }
-      const v = await device.popErrorScope(),
-        oom = await device.popErrorScope();
+      const [v, oom] = await Promise.all([vp, op]);
       if (!(v || oom || err)) return { value, index };
       if (value)
         try {

@@ -2,9 +2,13 @@
 // channels]), FP32 or FP16. Weights come pre-folded (gains, LReLU gains, alphas, weight normalization), made by
 // dump_wgsl.py in the R3GAN2 code repo, so every kernel is plain conv/GEMM arithmetic with a fused epilogue. One
 // command buffer per frame.
-//   createFastGAN(device, manifest, weights, { half, gHalf, heads }) -> { ops, nG, lat, img, setInputs, stage, run,
-//     encodeOps, attach, tiling, tuned, read, destroy } (each described in finish, at the end of the file). weights:
-//     an ArrayBuffer, or chunks as they download (see feedTensors), uploaded as they come.
+//   createFastGAN(device, manifest, weights, { half, gHalf, heads, maxBatch, maxMidBatch, maxFullBatch }) ->
+//     { ops, nG, lat, img, maxBatch, maxMidBatch, maxFullBatch, setInputs, setInputsBatch, stage, run, encodeOps,
+//     attach, tiling, tuned, read, destroy } (each described in finish, at the end of the file). weights: an
+//     ArrayBuffer, or chunks as they download (see feedTensors), uploaded as they come. Three-tier depth-split batch
+//     caps (1..32): maxBatch for generator and <=64 px TAEF2, maxMidBatch for 128 px TAEF2, maxFullBatch for 256 px
+//     TAEF2 (32 x 64² = 16 MB <= 16 x 128² = 4 x 256² = 32 MB in FP16, sharing one TAEF2 buffer size).
+//   fastganBatchInfo(device, manifest, { half, gHalf })   3-tier depth-split activation memory and hardware-limit checks
 //   feedTensors(device, weights, wants)   the weights to their GPU buffers a tensor at a time (also flux2dec.js)
 // What it runs:
 //  - The generator. A latent model (ImageNet) writes a FLUX.2 latent (32 x 32 x 32, lat), which TAEF2 decodes to a
@@ -19,7 +23,7 @@
 const lrelu = 'select(0.2 * v, v, v >= 0.0)';
 
 // Y[P,N] = X[P,K] W[K,N] (+bias) (+noise[p]*s[n]) (lrelu) (+Y, i.e. residual in place) (relu)
-function gemmCode(f) {
+function gemmCode(f, noiseP = 0) {
   return `
 @group(0) @binding(0) var<storage, read> X: array<f32>;
 @group(0) @binding(1) var<storage, read> Wt: array<f32>;
@@ -56,10 +60,9 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) l: vec3u
     if (m < P && n < N) {
       var v = acc[i * 4u + j];
       ${f.bias ? 'v += Bv[n];' : ''}
-      ${f.noise ? 'v += f32(NZ[d.w + m]) * Sv[n];' : ''}
+      ${f.noise ? `v += f32(NZ[d.w + (m % ${noiseP}u)]) * Sv[n];` : ''}
       ${f.lrelu ? `v = ${lrelu};` : ''}
       ${f.resid ? 'v += Y[m * N + n];' : ''}
-      ${f.relu ? 'v = max(v, 0.0);' : ''}
       ${f.clamp ? 'v = clamp(v, 0.0, 1.0);' : ''}
       Y[m * N + n] = v;
     }
@@ -67,11 +70,41 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) l: vec3u
 }`;
 }
 
-// gemmCode with vec4 loads/stores; needs P and N multiples of 64, K of 16. Thread = 4 rows x one vec4 of columns.
-// A tile kept row-major as vec4 over k; per 4 k: 4 + 4 vec4 loads feed 16 vec4 FMAs.
-// FP16 (th): products in f16, summed in fp32 per 16 k (summing all of K in f16 makes the FP16 generator's latent
-// about 4x less accurate); the epilogue runs in fp32.
-function gemmVCode(f) {
+// Generator 1x1 convs (vec4): 64 x 64 output tile with 256 threads (workgroup_size(16, 16), 4 rows x 1 vec4 col per
+// thread -> ~32 regs/thread for high occupancy across desktops, laptops, integrated GPUs & phones), zero dynamically-
+// indexed local arrays (safe on Intel/Apple/mobile compilers), bank-conflict-free padded As, and kStep = 32 in FP16
+// (8.7 KB LDS, halving barriers and coalescing 64B X reads) / kStep = 16 in FP32 (9.2 KB LDS).
+// FP16 (th): products in f16, flushed to fp32 every 16 k so latent accuracy matches PyTorch; epilogue runs in fp32.
+// Guards m < d.x on loads/stores so head.w3 (P = 16 * batch) can also use gemmVCode at every batch size B >= 1.
+function gemmVCode(f, noiseP = 0) {
+  const KS = f.half ? 32 : 16,
+    K4S = KS / 4,
+    AS = K4S + 1, // odd stride (9 in FP16, 5 in FP32): zero shared-memory bank conflicts
+    NLOAD_A = 64 * K4S,
+    NLOAD_B = KS * 16;
+  const kBlock = (kqOff) =>
+    '      {\n' +
+    (f.half ? U(4, (i) => `        var p${i} = vec4f(0.0);`) : '') +
+    '\n' +
+    U(
+      4,
+      (kq) => `        {
+${U(4, (i) => `          let a${i} = wget(As[(l.y * 4u + ${i}u) * ${AS}u + ${kqOff + kq}u]);`)}
+${U(
+  4,
+  (kk) => `          {
+            let b = wget(Bs[${(kqOff + kq) * 4 + kk}u * 16u + l.x]);
+${U(
+  4,
+  (i) =>
+    `            ${f.half ? `p${i}` : `acc${i}`} = fma(vec4f(a${i}.${XYZW[kk]}), b, ${f.half ? `p${i}` : `acc${i}`});`,
+)}
+          }`,
+)}
+        }`,
+    ) +
+    (f.half ? '\n' + U(4, (i) => `        acc${i} += vec4<fp32>(p${i});`) : '') +
+    '\n      }';
   return `
 @group(0) @binding(0) var<storage, read> X: array<vec4f>;
 @group(0) @binding(1) var<storage, read> Wt: array<vec4f>;
@@ -79,36 +112,44 @@ function gemmVCode(f) {
 @group(0) @binding(3) var<uniform> d: vec4u;  // P, N, K, noise offset
 ${f.bias ? '@group(0) @binding(4) var<storage, read> Bv: array<vec4f>;' : ''}
 ${f.noise ? '@group(0) @binding(5) var<storage, read> Sv: array<vec4f>;\n@group(0) @binding(6) var<storage, read> NZ: array<fp32>;' : ''}
-var<workgroup> As: array<wv4, 256>;  // 64 rows x 4 vec4 (16 k)
-var<workgroup> Bs: array<wv4, 256>;  // 16 k x 16 vec4 (64 n)
+var<workgroup> As: array<wv4, ${64 * AS}>;  // 64 rows x ${K4S} vec4 (+1 pad)
+var<workgroup> Bs: array<wv4, ${NLOAD_B}>;  // ${KS} k x 16 vec4 (64 n)
 @compute @workgroup_size(16, 16)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) l: vec3u, @builtin(local_invocation_index) li: u32) {
   let N4 = d.y / 4u; let K4 = d.z / 4u;
   let m0 = wg.y * 64u; let n04 = wg.x * 16u;
-  var acc: array<vec4<fp32>, 4>;
-  for (var k0 = 0u; k0 < d.z; k0 += 16u) {
-    As[li] = wput(X[(m0 + li / 4u) * K4 + k0 / 4u + li % 4u]);
-    Bs[li] = wput(Wt[(k0 + li / 16u) * N4 + n04 + li % 16u]);
-    workgroupBarrier();
-    var part: array<vec4f, 4>;
-    for (var kq = 0u; kq < 4u; kq++) {
-      var a: array<vec4f, 4>; var b: array<vec4f, 4>;
-      for (var i = 0u; i < 4u; i++) { a[i] = wget(As[(l.y * 4u + i) * 4u + kq]); b[i] = wget(Bs[(kq * 4u + i) * 16u + l.x]); }
-      for (var i = 0u; i < 4u; i++) { for (var kk = 0u; kk < 4u; kk++) { part[i] = fma(vec4f(a[i][kk]), b[kk], part[i]); } }
+${U(4, (i) => `  var acc${i} = vec4<fp32>(0.0);`)}
+  for (var k0 = 0u; k0 < d.z; k0 += ${KS}u) {
+    let k04 = k0 / 4u;
+    for (var e = li; e < ${NLOAD_A}u; e += 256u) {
+      let r = e / ${K4S}u; let c = e % ${K4S}u;
+      let mr = min(m0 + r, d.x - 1u);
+      As[r * ${AS}u + c] = wput(X[mr * K4 + k04 + c]);
     }
-    for (var i = 0u; i < 4u; i++) { acc[i] += vec4<fp32>(part[i]); }
+    for (var e = li; e < ${NLOAD_B}u; e += 256u) {
+      Bs[e] = wput(Wt[(k0 + (e >> 4u)) * N4 + n04 + (e & 15u)]);
+    }
+    workgroupBarrier();
+${kBlock(0)}
+${f.half ? kBlock(4) : ''}
     workgroupBarrier();
   }
-  for (var i = 0u; i < 4u; i++) {
-    let m = m0 + l.y * 4u + i; let n4 = n04 + l.x; let o = m * N4 + n4;
-    var v = acc[i];
-    ${f.bias ? 'v += vec4<fp32>(Bv[n4]);' : ''}
-    ${f.noise ? 'v += NZ[d.w + m] * vec4<fp32>(Sv[n4]);' : ''}
-    ${f.lrelu ? 'v = select(0.2 * v, v, v >= vec4<fp32>(0.0));' : ''}
-    ${f.resid ? 'v += vec4<fp32>(Y[o]);' : ''}
-    ${f.relu ? 'v = max(v, vec4<fp32>(0.0));' : ''}
-    Y[o] = vec4f(v);
-  }
+  let n4 = n04 + l.x;
+${U(
+  4,
+  (i) => `  {
+    let m = m0 + l.y * 4u + ${i}u;
+    if (m < d.x) {
+      let o = m * N4 + n4;
+      var v = acc${i};
+      ${f.bias ? 'v += vec4<fp32>(Bv[n4]);' : ''}
+      ${f.noise ? `v += NZ[d.w + (m % ${noiseP}u)] * vec4<fp32>(Sv[n4]);` : ''}
+      ${f.lrelu ? 'v = select(0.2 * v, v, v >= vec4<fp32>(0.0));' : ''}
+      ${f.resid ? 'v += vec4<fp32>(Y[o]);' : ''}
+      Y[o] = vec4f(v);
+    }
+  }`,
+)}
 }`;
 }
 
@@ -118,15 +159,16 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) l: vec3u
 // and applies the epilogue. FP32 only: in FP16 it does not beat gemmVCode over the whole generator. Tile sizes from a
 // sweep (32-128 tiles, 2-8 x 1-4 per thread, k 8-32, split 1-8): the best varied by shape, this was near the top on
 // all. Needs P % 32, N % 64 and K % (8 S) == 0.
-function gemmTCode(P, N, K, S, f) {
+function gemmTCode(P, N, K, S, f, maxBatch = 1) {
   const N4 = N / 4,
     K4 = K / 4,
-    ks = K / S;
+    ks = K / S,
+    Pmax = P * maxBatch;
   const epi = (i, j) =>
     S > 1
-      ? `Part[(wg.z * ${P}u + mr${i}) * ${N4}u + nc${j}] = acc${i}${j};`
+      ? `Part[(wg.z * ${Pmax}u + mr${i}) * ${N4}u + nc${j}] = acc${i}${j};`
       : `{ var v = acc${i}${j}; let o = mr${i} * ${N4}u + nc${j};
-    ${gemmTEpi(f, `nc${j}`, `mr${i}`)} }`;
+    ${gemmTEpi(f, `nc${j}`, `mr${i}`, P)} }`;
   return `
 @group(0) @binding(0) var<storage, read> X: array<vec4f>;
 @group(0) @binding(1) var<storage, read> Wt: array<vec4f>;
@@ -165,49 +207,70 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u
 const gemmTBinds = (f) => `@group(0) @binding(2) var<storage, read_write> Y: array<vec4f>;
 ${f.bias ? '@group(0) @binding(4) var<storage, read> Bv: array<vec4f>;' : ''}
 ${f.noise ? '@group(0) @binding(3) var<uniform> d: vec4u;  // noise offset in d.w\n@group(0) @binding(5) var<storage, read> Sv: array<vec4f>;\n@group(0) @binding(6) var<storage, read> NZ: array<fp32>;' : ''}`;
-const gemmTEpi = (f, n, m) => `${f.bias ? `v += vec4<fp32>(Bv[${n}]);` : ''}
-    ${f.noise ? `v += NZ[d.w + ${m}] * vec4<fp32>(Sv[${n}]);` : ''}
+const gemmTEpi = (f, n, m, noiseP = 0) => `${f.bias ? `v += vec4<fp32>(Bv[${n}]);` : ''}
+    ${f.noise ? `v += NZ[d.w + (${m} % ${noiseP}u)] * vec4<fp32>(Sv[${n}]);` : ''}
     ${f.lrelu ? 'v = select(0.2 * v, v, v >= vec4<fp32>(0.0));' : ''}
     ${f.resid ? 'v += vec4<fp32>(Y[o]);' : ''}
     Y[o] = vec4f(v);`;
 // Adds gemmTCode's S partial sums and applies the epilogue; a thread per output vec4 (P * N / 4 is a multiple of 64).
-const gemmTReduce = (P, N, S, f) => `
+const gemmTReduce = (P, N, S, f, maxBatch = 1) => `
 ${gemmTBinds(f)}
 @group(0) @binding(7) var<storage, read_write> Part: array<vec4<fp32>>;
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let o = gid.x; let m = o / ${N / 4}u; let n = o % ${N / 4}u;
   var v = Part[o];
-  for (var s = 1u; s < ${S}u; s++) { v += Part[s * ${(P * N) / 4}u + o]; }
-  ${gemmTEpi(f, 'n', 'm')}
+  for (var s = 1u; s < ${S}u; s++) { v += Part[s * ${(P * maxBatch * N) / 4}u + o]; }
+  ${gemmTEpi(f, 'n', 'm', P)}
 }`;
 
-// The generator's last layer, Y[P, 32] = X[P, K] W[K, 32]. gemmCode's 64 x 64 tiles leave half of each tile idle at
-// N = 32 and give only P / 64 = 16 workgroups for the whole GPU.
-// Here: a workgroup per 8 pixels (128), thread = (output, pixel), the 8 rows of X staged 128 k at a time.
-// Needs P % 8 == 0 and K % 128 == 0 (S, M, L: K = 512, 1024, 1536).
-const head32Code = `
-@group(0) @binding(0) var<storage, read> X: array<f32>;
-@group(0) @binding(1) var<storage, read> Wt: array<f32>;
-@group(0) @binding(2) var<storage, read_write> Y: array<f32>;
+// The generator's last layer, Y[P, 32] = X[P, K] W[K, 32], vectorized to vec4 with BOTH X and Wt staged in workgroup
+// memory (eliminating 8x redundant global Wt reads; 5 KB LDS FP16 / 10 KB FP32). When dualOut is true (gHalf), writes
+// both FP16 lat16 (Y) and FP32 lat (Y32) in one pass, removing the separate expandOp pass during generation.
+// Needs P % 8 == 0 and K % 64 == 0 (S, M, L: K = 512, 1024, 1536).
+function head32Code(dualOut = false) {
+  return `
+@group(0) @binding(0) var<storage, read> X: array<vec4f>;
+@group(0) @binding(1) var<storage, read> Wt: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> Y: array<vec4f>;
 @group(0) @binding(3) var<uniform> d: vec4u;  // P, 32, K
-var<workgroup> Xs: array<f32, 1024>;  // 8 rows x 128 k
-@compute @workgroup_size(32, 8)
+${dualOut ? '@group(0) @binding(4) var<storage, read_write> Y32: array<vec4<fp32>>;' : ''}
+var<workgroup> Xs: array<wv4, 136>;  // 8 rows x 16 vec4 (+1 pad: 64 k)
+var<workgroup> Ws: array<wv4, 512>;  // 64 k x 8 vec4 (32 out)
+@compute @workgroup_size(8, 8)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) l: vec3u, @builtin(local_invocation_index) li: u32) {
-  let K = d.z; let m0 = wg.x * 8u;
-  var acc = fp32(0.0);  // FP16: sums of 16 terms in f16, added up in fp32
-  for (var k0 = 0u; k0 < K; k0 += 128u) {
-    for (var e = li; e < 1024u; e += 256u) { Xs[e] = X[(m0 + e / 128u) * K + k0 + e % 128u]; }
+  let K4 = d.z / 4u; let m0 = wg.x * 8u;
+  var acc = vec4<fp32>(0.0);
+  for (var k0 = 0u; k0 < d.z; k0 += 64u) {
+    let k04 = k0 / 4u;
+    for (var e = li; e < 128u; e += 64u) {
+      let r = e >> 4u; let c = e & 15u;
+      Xs[r * 17u + c] = wput(X[(m0 + r) * K4 + k04 + c]);
+    }
+    for (var e = li; e < 512u; e += 64u) {
+      Ws[e] = wput(Wt[(k0 + (e >> 3u)) * 8u + (e & 7u)]);
+    }
     workgroupBarrier();
-    for (var k1 = 0u; k1 < 128u; k1 += 16u) {
-      var part = f32(0.0);
-      for (var k = k1; k < k1 + 16u; k++) { part = fma(Xs[l.y * 128u + k], Wt[(k0 + k) * 32u + l.x], part); }
-      acc += fp32(part);
+    for (var k1 = 0u; k1 < 16u; k1 += 4u) {
+      var part = vec4f(0.0);
+      for (var kq = 0u; kq < 4u; kq++) {
+        let a = wget(Xs[l.y * 17u + k1 + kq]);
+        let wb = (k1 + kq) * 32u + l.x;
+        part = fma(vec4f(a.x), wget(Ws[wb]), part);
+        part = fma(vec4f(a.y), wget(Ws[wb + 8u]), part);
+        part = fma(vec4f(a.z), wget(Ws[wb + 16u]), part);
+        part = fma(vec4f(a.w), wget(Ws[wb + 24u]), part);
+      }
+      acc += vec4<fp32>(part);
     }
     workgroupBarrier();
   }
-  Y[(m0 + l.y) * 32u + l.x] = f32(acc);
+  let o = (m0 + l.y) * 8u + l.x;
+  let vh = vec4f(acc);
+  Y[o] = vh;
+  ${dualOut ? 'Y32[o] = vec4<fp32>(vh);' : ''}
 }`;
+}
 
 // Grouped 3x3 conv, 32 channels per group, LReLU. Workgroup: one group x an 8x8 pixel tile; thread = (co, row).
 const gconvCode = `
@@ -218,13 +281,13 @@ const gconvCode = `
 var<workgroup> T: array<f32, 3200>;                        // 10 x 10 x 32
 @compute @workgroup_size(32, 8)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) l: vec3u, @builtin(local_invocation_index) li: u32) {
-  let H = d.x; let Wd = d.y; let Ct = d.z; let g = wg.y;
+  let H = d.x; let Wd = d.y; let Ct = d.z; let g = wg.y; let bo = wg.z * H * Wd * Ct;
   let tilesX = Wd / 8u; let ty0 = (wg.x / tilesX) * 8u; let tx0 = (wg.x % tilesX) * 8u;
   for (var e = li; e < 3200u; e += 256u) {
     let c = e % 32u; let p = e / 32u;
     let yy = i32(ty0) + i32(p / 10u) - 1; let xx = i32(tx0) + i32(p % 10u) - 1;
     var v = f32(0.0);
-    if (yy >= 0 && yy < i32(H) && xx >= 0 && xx < i32(Wd)) { v = X[(u32(yy) * Wd + u32(xx)) * Ct + g * 32u + c]; }
+    if (yy >= 0 && yy < i32(H) && xx >= 0 && xx < i32(Wd)) { v = X[bo + (u32(yy) * Wd + u32(xx)) * Ct + g * 32u + c]; }
     T[e] = v;
   }
   workgroupBarrier();
@@ -237,7 +300,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) l: vec3u
       for (var x = 0u; x < 8u; x++) { acc[x] = fma(T[((ry + ky) * 10u + x + kx) * 32u + ci], w, acc[x]); }
     }
   }
-  for (var x = 0u; x < 8u; x++) { let v = acc[x]; Y[((ty0 + ry) * Wd + tx0 + x) * Ct + g * 32u + co] = ${lrelu}; }
+  for (var x = 0u; x < 8u; x++) { let v = acc[x]; Y[bo + ((ty0 + ry) * Wd + tx0 + x) * Ct + g * 32u + co] = ${lrelu}; }
 }`;
 
 // Grouped 3x3 conv, vec4 version: workgroup = one 32-channel group x a TW x TH pixel tile; thread = PX pixels of a row
@@ -264,17 +327,17 @@ function gconvVCode({ TW, TH, PX }, half) {
 @group(0) @binding(1) var<storage, read> Wt: array<vec4f>;  // [g, tap, ci, co/4]
 @group(0) @binding(2) var<storage, read_write> Y: array<vec4f>;
 @group(0) @binding(3) var<uniform> d: vec4u;                // H, W, channels
-var<workgroup> T: array<wv4, ${NP * 8}>;                    // ${TH + 2} x ${HW} pixels x 8 vec4 (32 channels)
+var<workgroup> T: array<wv4, ${NP * 8}>;                    // [8 vec4][NP pixels]: 0 bank conflicts across all 4 tilings
 @compute @workgroup_size(${NT})
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
-  let H = d.x; let Wd = d.y; let C4 = d.z / 4u; let g = wg.y;
+  let H = d.x; let Wd = d.y; let C4 = d.z / 4u; let g = wg.y; let bo = wg.z * H * Wd * C4;
   let tilesX = Wd / ${TW}u; let ty0 = (wg.x / tilesX) * ${TH}u; let tx0 = (wg.x % tilesX) * ${TW}u;
   for (var e = li; e < ${NP * 8}u; e += ${NT}u) {
     let q = e % 8u; let p = e / 8u;
     let yy = i32(ty0) + i32(p / ${HW}u) - 1; let xx = i32(tx0) + i32(p % ${HW}u) - 1;
     var v = vec4f(0.0);
-    if (yy >= 0 && yy < i32(H) && xx >= 0 && xx < i32(Wd)) { v = X[(u32(yy) * Wd + u32(xx)) * C4 + g * 8u + q]; }
-    T[e] = wput(v);
+    if (yy >= 0 && yy < i32(H) && xx >= 0 && xx < i32(Wd)) { v = X[bo + (u32(yy) * Wd + u32(xx)) * C4 + g * 8u + q]; }
+    T[q * ${NP}u + p] = wput(v);
   }
   workgroupBarrier();
   let cq = li % 8u; let row = li / ${8 * XS}u; let x0 = ((li / 8u) % ${XS}u) * ${PX}u;
@@ -285,15 +348,16 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u
     ${half ? U(PX, (x) => `var p${x} = vec4f(0.0);`) : ''}
     for (var q = 0u; q < 8u; q++) {
       let wb = ((g * 9u + tap) * 32u + q * 4u) * 8u + cq;
+      let qb = q * ${NP}u + rb;
       let w0 = Wt[wb]; let w1 = Wt[wb + 8u]; let w2 = Wt[wb + 16u]; let w3 = Wt[wb + 24u];
       ${U(PX, (x) => {
         const s = half ? `p${x}` : `acc${x}`;
-        return `{ let a = wget(T[(rb + ${x}u) * 8u + q]); ${s} = fma(vec4f(a.x), w0, ${s}); ${s} = fma(vec4f(a.y), w1, ${s}); ${s} = fma(vec4f(a.z), w2, ${s}); ${s} = fma(vec4f(a.w), w3, ${s}); }`;
+        return `{ let a = wget(T[qb + ${x}u]); ${s} = fma(vec4f(a.x), w0, ${s}); ${s} = fma(vec4f(a.y), w1, ${s}); ${s} = fma(vec4f(a.z), w2, ${s}); ${s} = fma(vec4f(a.w), w3, ${s}); }`;
       })}
     }
     ${half ? U(PX, (x) => `acc${x} += vec4<fp32>(p${x});`) : ''}
   }
-  let ob = ((ty0 + row) * Wd + tx0 + x0) * C4 + g * 8u + cq;
+  let ob = bo + ((ty0 + row) * Wd + tx0 + x0) * C4 + g * 8u + cq;
   ${U(PX, (x) => `{ let v = vec4f(acc${x}); Y[ob + ${x}u * C4] = select(0.2 * v, v, v >= vec4f(0.0)); }`)}
 }`;
 }
@@ -304,10 +368,10 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u
 const U = (n, f) => Array.from({ length: n }, (_, i) => f(i)).join('\n');
 const XYZW = 'xyzw';
 
-// Final TAEF2 layer, 64 -> RGB 3x3 conv with bias and clamp to [0,1].
-// Workgroup: 8x8 output pixels, one thread per pixel with three FP32 sums; the input tile and the weights of one
-// 16-channel chunk sit in shared memory. The sums and the image stay FP32 also when inputs and weights are FP16
-// (vec3f is untouched by th()), which keeps the FP16 decoder's image closer to PyTorch's.
+// Final TAEF2 layer, 64 -> RGB KxK conv with bias and clamp to [0,1].
+// Workgroup: 8x8 output pixels, one thread per pixel with three FP32 sums; the input tile is loaded as vec4 (4x fewer
+// global & shared-memory loads) and the weights of one 16-channel chunk sit in shared memory. The sums and the image
+// stay FP32 also when inputs and weights are FP16 (vec3f is untouched by th()), keeping FP16 close to PyTorch.
 // K: the kernel's size (3; the stage heads' 5). WT: the weights' type, 'f32' (FP16 with the decoder, as its other
 // weights) or 'fp32' (FP32 always: the stage heads, whose weights are fitted, not trained in FP16).
 function convRGBCode(K = 3, WT = 'f32') {
@@ -315,39 +379,46 @@ function convRGBCode(K = 3, WT = 'f32') {
     R = K >> 1,
     w3 = (a) => (WT === 'fp32' ? `vec3f(${a})` : `vec3f(vec3<f32>(${a}))`);
   return `
-@group(0) @binding(0) var<storage, read> X: array<f32>;
+@group(0) @binding(0) var<storage, read> X: array<vec4f>;
 @group(0) @binding(1) var<storage, read> Wt: array<${WT}>;   // [tap, ci, 3]
 @group(0) @binding(2) var<storage, read_write> Y: array<fp32>;  // the image stays FP32
 @group(0) @binding(3) var<uniform> d: vec4u;               // output H, W, Cin
 @group(0) @binding(4) var<storage, read> Bv: array<${WT}>;
-var<workgroup> T: array<f32, ${S * S * 16}>;                        // S x S x 16
+var<workgroup> T: array<wv4, ${S * S * 4}>;                        // [4 vec4][S x S pixels]: conflict-free reads
 var<workgroup> Ws: array<${WT}, ${K * K * 48}>;                        // K x K taps x 16 ci x 3
 @compute @workgroup_size(8, 8)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) l: vec3u, @builtin(local_invocation_index) li: u32) {
-  let H = d.x; let Wd = d.y; let Cin = d.z;
+  let H = d.x; let Wd = d.y; let Cin = d.z; let C4 = Cin / 4u;
+  let bx = wg.z * H * Wd * C4; let by = wg.z * H * Wd * 3u;
   let tilesX = Wd / 8u; let ty0 = (wg.x / tilesX) * 8u; let tx0 = (wg.x % tilesX) * 8u;
   var acc = vec3f(0.0);
   for (var c0 = 0u; c0 < Cin; c0 += 16u) {
-    for (var e = li; e < ${S * S * 16}u; e += 64u) {
-      let p = e / 16u;
+    let c4 = c0 / 4u;
+    for (var e = li; e < ${S * S * 4}u; e += 64u) {
+      let q = e & 3u; let p = e >> 2u;
       let yy = i32(ty0) + i32(p / ${S}u) - ${R}; let xx = i32(tx0) + i32(p % ${S}u) - ${R};
-      var v = f32(0.0);
-      if (yy >= 0 && yy < i32(H) && xx >= 0 && xx < i32(Wd)) { v = X[(u32(yy) * Wd + u32(xx)) * Cin + c0 + e % 16u]; }
-      T[e] = v;
+      var v = vec4f(0.0);
+      if (yy >= 0 && yy < i32(H) && xx >= 0 && xx < i32(Wd)) { v = X[bx + (u32(yy) * Wd + u32(xx)) * C4 + c4 + q]; }
+      T[q * ${S * S}u + p] = wput(v);
     }
     for (var e = li; e < ${K * K * 48}u; e += 64u) { Ws[e] = Wt[((e / 48u) * Cin + c0 + (e % 48u) / 3u) * 3u + e % 3u]; }
     workgroupBarrier();
     for (var tap = 0u; tap < ${K * K}u; tap++) {
-      for (var ci = 0u; ci < 16u; ci++) {
-        let a = T[((l.y + tap / ${K}u) * ${S}u + l.x + tap % ${K}u) * 16u + ci];
-        let wi = (tap * 16u + ci) * 3u;
-        acc = fma(vec3f(vec3<f32>(a)), ${w3('Ws[wi], Ws[wi + 1u], Ws[wi + 2u]')}, acc);
+      let tp = (l.y + tap / ${K}u) * ${S}u + l.x + tap % ${K}u;
+      let wb = tap * 48u;
+      for (var q = 0u; q < 4u; q++) {
+        let a = vec4<fp32>(wget(T[q * ${S * S}u + tp]));
+        let w0 = wb + q * 12u;
+        acc = fma(vec3f(a.x), ${w3('Ws[w0], Ws[w0 + 1u], Ws[w0 + 2u]')}, acc);
+        acc = fma(vec3f(a.y), ${w3('Ws[w0 + 3u], Ws[w0 + 4u], Ws[w0 + 5u]')}, acc);
+        acc = fma(vec3f(a.z), ${w3('Ws[w0 + 6u], Ws[w0 + 7u], Ws[w0 + 8u]')}, acc);
+        acc = fma(vec3f(a.w), ${w3('Ws[w0 + 9u], Ws[w0 + 10u], Ws[w0 + 11u]')}, acc);
       }
     }
     workgroupBarrier();
   }
   acc = clamp(acc + ${w3('Bv[0], Bv[1], Bv[2]')}, vec3f(0.0), vec3f(1.0));
-  let o = ((ty0 + l.y) * Wd + tx0 + l.x) * 3u;
+  let o = by + ((ty0 + l.y) * Wd + tx0 + l.x) * 3u;
   Y[o] = acc.x; Y[o + 1u] = acc.y; Y[o + 2u] = acc.z;
 }`;
 }
@@ -369,7 +440,8 @@ var<workgroup> Ws: array<f32, 1024>;                       // 16 ci x 64 co
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) l: vec3u, @builtin(local_invocation_index) li: u32) {
   let H = d.x; let Wd = d.y; let Cin = d.z;
   let tilesX = Wd / 8u; let ty0 = (wg.x / tilesX) * 8u; let tx0 = (wg.x % tilesX) * 8u;
-  let Win = ${f.ups ? 'Wd / 2u' : 'Wd'};
+  let Hin = ${f.ups ? 'H / 2u' : 'H'}; let Win = ${f.ups ? 'Wd / 2u' : 'Wd'};
+  let bx = wg.z * Hin * Win * Cin; let by = wg.z * H * Wd * 64u;
   let ty = l.y; let cb = l.x * 8u;
   var acc: array<f32, 64>;
   for (var c0 = 0u; c0 < Cin; c0 += 16u) {
@@ -379,7 +451,7 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) l: vec3u
       var v = f32(0.0);
       if (yy >= 0 && yy < i32(H) && xx >= 0 && xx < i32(Wd)) {
         let sy = ${f.ups ? 'u32(yy) / 2u' : 'u32(yy)'}; let sx = ${f.ups ? 'u32(xx) / 2u' : 'u32(xx)'};
-        v = X[(sy * Win + sx) * Cin + c0 + c];
+        v = X[bx + (sy * Win + sx) * Cin + c0 + c];
       }
       T[e] = v;
     }
@@ -398,12 +470,11 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) l: vec3u
     workgroupBarrier();
   }
   for (var x = 0u; x < 8u; x++) { for (var j = 0u; j < 8u; j++) {
-    let co = cb + j; let idx = ((ty0 + ty) * Wd + tx0 + x) * 64u + co;
+    let co = cb + j; let idx = by + ((ty0 + ty) * Wd + tx0 + x) * 64u + co;
     var v = acc[x * 8u + j];
     ${f.bias ? 'v += Bv[co];' : ''}
     ${f.resid ? 'v += Y[idx];' : ''}
     ${f.relu ? 'v = max(v, 0.0);' : ''}
-    ${f.clamp ? 'v = clamp(v, 0.0, 1.0);' : ''}
     Y[idx] = v;
   } }
 }`;
@@ -423,7 +494,8 @@ var<workgroup> Ws: array<wv4, 256>;                       // 16 ci x 16 vec4 (64
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) l: vec3u, @builtin(local_invocation_index) li: u32) {
   let H = d.x; let Wd = d.y; let Cin = d.z; let C4 = Cin / 4u;
   let tilesX = Wd / 8u; let ty0 = (wg.x / tilesX) * 8u; let tx0 = (wg.x % tilesX) * 8u;
-  let Win = ${f.ups ? 'Wd / 2u' : 'Wd'};
+  let Hin = ${f.ups ? 'H / 2u' : 'H'}; let Win = ${f.ups ? 'Wd / 2u' : 'Wd'};
+  let bx = wg.z * Hin * Win * C4; let by = wg.z * H * Wd * 16u;
   let ty = l.y; let cb4 = l.x * 2u;
 ${U(8, (x) => `  var A${x} = vec4f(0.0); var B${x} = vec4f(0.0);`)}
   for (var c0 = 0u; c0 < Cin; c0 += 16u) {
@@ -433,7 +505,7 @@ ${U(8, (x) => `  var A${x} = vec4f(0.0); var B${x} = vec4f(0.0);`)}
       var v = vec4f(0.0);
       if (yy >= 0 && yy < i32(H) && xx >= 0 && xx < i32(Wd)) {
         let sy = ${f.ups ? 'u32(yy) / 2u' : 'u32(yy)'}; let sx = ${f.ups ? 'u32(xx) / 2u' : 'u32(xx)'};
-        v = X[(sy * Win + sx) * C4 + c0 / 4u + q];
+        v = X[bx + (sy * Win + sx) * C4 + c0 / 4u + q];
       }
       T[e] = wput(v);
     }
@@ -460,20 +532,20 @@ ${U(16, (i) => {
   const x = i >> 1,
     hh = i & 1;
   return `  {
-    let o = ((ty0 + ty) * Wd + tx0 + ${x}u) * 16u + cb4 + ${hh}u;
+    let o = by + ((ty0 + ty) * Wd + tx0 + ${x}u) * 16u + cb4 + ${hh}u;
     var v = ${hh ? 'B' : 'A'}${x};
     ${f.bias ? `v += Bv[cb4 + ${hh}u];` : ''}
     ${f.resid ? 'v += Y[o];' : ''}
     ${f.relu ? 'v = max(v, vec4f(0.0));' : ''}
-    ${f.clamp ? 'v = clamp(v, vec4f(0.0), vec4f(1.0));' : ''}
     Y[o] = v;
   }`;
 })}
 }`;
 }
 
-// FP16-only TAEF2 conv (Cout = 64), larger tile: 16x8 pixels x 64 co per workgroup of 128 threads, thread = 8 pixels
-// x 8 co. Per 8-channel chunk, the input tile and all 9 taps of weights are staged at once (12 KB as vec4h).
+// FP16-only TAEF2 conv (Cout = 64): 16x8 pixels x 64 co per 128-thread workgroup, staging 16 input channels at a time
+// (2x better X cache-line utilization vs 8 ch; T laid out [4][180] for 0 bank conflicts) and 3 taps (one kernel row)
+// of Ws at a time (11.9 KB LDS total, fitting <= 12 KB for high occupancy across desktops, laptops, and mobile GPUs).
 function conv3wCode(f) {
   return `
 @group(0) @binding(0) var<storage, read> X: array<vec4f>;
@@ -481,53 +553,57 @@ function conv3wCode(f) {
 @group(0) @binding(2) var<storage, read_write> Y: array<vec4f>;
 @group(0) @binding(3) var<uniform> d: vec4u;                // output H, W, Cin
 ${f.bias ? '@group(0) @binding(4) var<storage, read> Bv: array<vec4f>;' : ''}
-var<workgroup> T: array<wv4, 360>;                        // 10 rows x 18 cols x 2 vec4 (8 channels)
-var<workgroup> Ws: array<wv4, 1152>;                      // 9 taps x 8 ci x 16 vec4 (64 co)
+var<workgroup> T: array<wv4, 720>;                        // [4 vec4][10 x 18 pixels] (16 channels, 0 bank conflicts)
+var<workgroup> Ws: array<wv4, 768>;                       // 3 taps x 16 ci x 16 vec4 (64 co)
 @compute @workgroup_size(8, 16)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) l: vec3u, @builtin(local_invocation_index) li: u32) {
   let H = d.x; let Wd = d.y; let Cin = d.z; let C4 = Cin / 4u;
   let tilesX = Wd / 16u; let ty0 = (wg.x / tilesX) * 8u; let tx0 = (wg.x % tilesX) * 16u;
-  let Win = ${f.ups ? 'Wd / 2u' : 'Wd'};
+  let Hin = ${f.ups ? 'H / 2u' : 'H'}; let Win = ${f.ups ? 'Wd / 2u' : 'Wd'};
+  let bx = wg.z * Hin * Win * C4; let by = wg.z * H * Wd * 16u;
   let row = l.y / 2u; let xs = (l.y % 2u) * 8u; let cb4 = l.x * 2u;
 ${U(8, (x) => `  var A${x} = vec4f(0.0); var B${x} = vec4f(0.0);`)}
-  for (var c0 = 0u; c0 < Cin; c0 += 8u) {
-    for (var e = li; e < 360u; e += 128u) {
-      let q = e % 2u; let p = e / 2u;
+  for (var c0 = 0u; c0 < Cin; c0 += 16u) {
+    let c4 = c0 / 4u;
+    for (var e = li; e < 720u; e += 128u) {
+      let q = e & 3u; let p = e >> 2u;
       let yy = i32(ty0) + i32(p / 18u) - 1; let xx = i32(tx0) + i32(p % 18u) - 1;
       var v = vec4f(0.0);
       if (yy >= 0 && yy < i32(H) && xx >= 0 && xx < i32(Wd)) {
         let sy = ${f.ups ? 'u32(yy) / 2u' : 'u32(yy)'}; let sx = ${f.ups ? 'u32(xx) / 2u' : 'u32(xx)'};
-        v = X[(sy * Win + sx) * C4 + c0 / 4u + q];
+        v = X[bx + (sy * Win + sx) * C4 + c4 + q];
       }
-      T[e] = wput(v);
+      T[q * 180u + p] = wput(v);
     }
-    for (var e = li; e < 1152u; e += 128u) {
-      let tap = e / 128u; let r = e % 128u;
-      Ws[e] = wput(Wt[(tap * Cin + c0 + r / 16u) * 16u + r % 16u]);
-    }
-    workgroupBarrier();
-    for (var tap = 0u; tap < 9u; tap++) {
-      let ky = tap / 3u; let kx = tap % 3u;
-      for (var q = 0u; q < 2u; q++) {
-        let t0 = ((row + ky) * 18u + xs + kx) * 2u + q;
-${U(8, (x) => `        let a${x} = wget(T[t0 + ${2 * x}u]);`)}
+    for (var ky = 0u; ky < 3u; ky++) {
+      for (var e = li; e < 768u; e += 128u) {
+        let kx = e >> 8u; let r = e & 255u;
+        Ws[e] = wput(Wt[((ky * 3u + kx) * Cin + c0 + (r >> 4u)) * 16u + (r & 15u)]);
+      }
+      workgroupBarrier();
+      for (var kx = 0u; kx < 3u; kx++) {
+        let rp = (row + ky) * 18u + xs + kx;
+        for (var q = 0u; q < 4u; q++) {
+          let t0 = q * 180u + rp;
+${U(8, (x) => `          let a${x} = wget(T[t0 + ${x}u]);`)}
 ${U(
   4,
-  (cc) => `        {
-          let wi = (tap * 8u + q * 4u + ${cc}u) * 16u + cb4;
-          let b0 = wget(Ws[wi]); let b1 = wget(Ws[wi + 1u]);
-${U(8, (x) => `          A${x} = fma(vec4f(a${x}.${XYZW[cc]}), b0, A${x}); B${x} = fma(vec4f(a${x}.${XYZW[cc]}), b1, B${x});`)}
-        }`,
+  (cc) => `          {
+            let wi = (kx * 16u + q * 4u + ${cc}u) * 16u + cb4;
+            let b0 = wget(Ws[wi]); let b1 = wget(Ws[wi + 1u]);
+${U(8, (x) => `            A${x} = fma(vec4f(a${x}.${XYZW[cc]}), b0, A${x}); B${x} = fma(vec4f(a${x}.${XYZW[cc]}), b1, B${x});`)}
+          }`,
 )}
+        }
       }
+      workgroupBarrier();
     }
-    workgroupBarrier();
   }
 ${U(16, (i) => {
   const x = i >> 1,
     hh = i & 1;
   return `  {
-    let o = ((ty0 + row) * Wd + tx0 + xs + ${x}u) * 16u + cb4 + ${hh}u;
+    let o = by + ((ty0 + row) * Wd + tx0 + xs + ${x}u) * 16u + cb4 + ${hh}u;
     var v = ${hh ? 'B' : 'A'}${x};
     ${f.bias ? `v += Bv[cb4 + ${hh}u];` : ''}
     ${f.resid ? 'v += Y[o];' : ''}
@@ -539,43 +615,52 @@ ${U(16, (i) => {
 }
 
 // TAEF2 upsample conv (nearest 2x, then 3x3, Cout = 64, no epilogue) as four 2x2 convs on the input, one per output
-// phase (py, px), with phase-summed weights (convUpWeights): 4 taps instead of 9, exact. One phase per workgroup
-// (wg.y), else conv3wCode's structure: 8 x 16 input pixels x 64 co, thread = 8 pixels x 8 co, an 8-channel chunk of
-// the input tile and this phase's 4 taps of weights in shared memory. Sizes are constants. Faster than conv3w(ups),
-// most at the smaller sizes, and closer to an FP64 reference (fewer terms summed).
-function convUpCode(Hi, Wi) {
-  const Wo = 2 * Wi;
+// phase (py, px), with phase-summed weights (convUpWeights): 4 taps instead of 9, exact. Loads only the exact 9x17
+// halo each phase reads (153 px vs 180 px, 15% fewer global reads) and stages 16 channels at a time ([4][153] T:
+// 0 bank conflicts in FP16, 2x better X cache-line utilization, 13.1 KB total LDS in FP16 and in FP32 with c0+=8).
+function convUpCode(Hi, Wi, half = true) {
+  const Wo = 2 * Wi,
+    CS = half ? 16 : 8,
+    Q = CS / 4,
+    NT_LOAD = 153 * Q,
+    NW_LOAD = 4 * CS * 16;
   return `
 @group(0) @binding(0) var<storage, read> X: array<vec4f>;   // [Hi*Wi][16]
 @group(0) @binding(1) var<storage, read> Wp: array<vec4f>;  // [phase 4][tap 4][ci 64][16]
 @group(0) @binding(2) var<storage, read_write> Y: array<vec4f>;
-var<workgroup> T: array<wv4, 360>;    // 10 rows x 18 cols x 2 vec4 (8 channels)
-var<workgroup> Ws: array<wv4, 512>;   // 4 taps x 8 ci x 16 vec4 (64 co)
+var<workgroup> T: array<wv4, ${NT_LOAD}>;    // [${Q} vec4][9 x 17 pixels]
+var<workgroup> Ws: array<wv4, ${NW_LOAD}>;   // 4 taps x ${CS} ci x 16 vec4 (64 co)
 @compute @workgroup_size(8, 16)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) l: vec3u, @builtin(local_invocation_index) li: u32) {
   let ix0 = (wg.x % ${Wi / 16}u) * 16u; let iy0 = (wg.x / ${Wi / 16}u) * 8u;
-  let ph = wg.y; let py = ph / 2u; let px = ph % 2u;
+  let ph = wg.y; let py = ph >> 1u; let px = ph & 1u;
+  let bx = wg.z * ${Hi * Wi * 16}u; let by = wg.z * ${4 * Hi * Wi * 16}u;
   let row = l.y / 2u; let xs = (l.y % 2u) * 8u; let cb4 = l.x * 2u;
 ${U(8, (x) => `  var A${x} = vec4f(0.0); var B${x} = vec4f(0.0);`)}
-  for (var c0 = 0u; c0 < 64u; c0 += 8u) {
-    for (var e = li; e < 360u; e += 128u) {
-      let q = e % 2u; let p = e / 2u;
-      let yy = i32(iy0) + i32(p / 18u) - 1; let xx = i32(ix0) + i32(p % 18u) - 1;
+  for (var c0 = 0u; c0 < 64u; c0 += ${CS}u) {
+    let c4 = c0 / 4u;
+    for (var e = li; e < ${NT_LOAD}u; e += 128u) {
+      let q = e % ${Q}u; let p = e / ${Q}u;
+      let yy = i32(iy0) + i32(py) + i32(p / 17u) - 1; let xx = i32(ix0) + i32(px) + i32(p % 17u) - 1;
       var v = vec4f(0.0);
-      if (yy >= 0 && yy < ${Hi} && xx >= 0 && xx < ${Wi}) { v = X[(u32(yy) * ${Wi}u + u32(xx)) * 16u + c0 / 4u + q]; }
-      T[e] = wput(v);
+      if (yy >= 0 && yy < ${Hi} && xx >= 0 && xx < ${Wi}) { v = X[bx + (u32(yy) * ${Wi}u + u32(xx)) * 16u + c4 + q]; }
+      T[q * 153u + p] = wput(v);
     }
-    for (var e = li; e < 512u; e += 128u) { Ws[e] = wput(Wp[((ph * 4u + e / 128u) * 64u + c0 + (e / 16u) % 8u) * 16u + e % 16u]); }
+    for (var e = li; e < ${NW_LOAD}u; e += 128u) {
+      let tap = e / ${CS * 16}u; let r = e % ${CS * 16}u;
+      Ws[e] = wput(Wp[((ph * 4u + tap) * 64u + c0 + (r >> 4u)) * 16u + (r & 15u)]);
+    }
     workgroupBarrier();
     for (var tap = 0u; tap < 4u; tap++) {
-      let a = tap / 2u; let b = tap % 2u;
-      for (var q = 0u; q < 2u; q++) {
-        let t0 = ((row + py + a) * 18u + xs + px + b) * 2u + q;
-${U(8, (x) => `        let a${x} = wget(T[t0 + ${2 * x}u]);`)}
+      let a = tap >> 1u; let b = tap & 1u;
+      let rp = (row + a) * 17u + xs + b;
+      for (var q = 0u; q < ${Q}u; q++) {
+        let t0 = q * 153u + rp;
+${U(8, (x) => `        let a${x} = wget(T[t0 + ${x}u]);`)}
 ${U(
   4,
   (cc) => `        {
-          let wi = (tap * 8u + q * 4u + ${cc}u) * 16u + cb4;
+          let wi = (tap * ${CS}u + q * 4u + ${cc}u) * 16u + cb4;
           let b0 = wget(Ws[wi]); let b1 = wget(Ws[wi + 1u]);
 ${U(8, (x) => `          A${x} = fma(vec4f(a${x}.${XYZW[cc]}), b0, A${x}); B${x} = fma(vec4f(a${x}.${XYZW[cc]}), b1, B${x});`)}
         }`,
@@ -584,7 +669,7 @@ ${U(8, (x) => `          A${x} = fma(vec4f(a${x}.${XYZW[cc]}), b0, A${x}); B${x}
     }
     workgroupBarrier();
   }
-${U(8, (x) => `  { let o = ((2u * (iy0 + row) + py) * ${Wo}u + 2u * (ix0 + xs + ${x}u) + px) * 16u + cb4; Y[o] = A${x}; Y[o + 1u] = B${x}; }`)}
+${U(8, (x) => `  { let o = by + ((2u * (iy0 + row) + py) * ${Wo}u + 2u * (ix0 + xs + ${x}u) + px) * 16u + cb4; Y[o] = A${x}; Y[o + 1u] = B${x}; }`)}
 }`;
 }
 // [tap][ci][co] 3x3 weights -> [phase][tap][ci][co]: rows {0} | {1, 2} for py = 0, {0, 1} | {2} for py = 1; columns alike.
@@ -622,11 +707,12 @@ function convWinoCode(H, W, f) {
 @group(0) @binding(2) var<storage, read_write> Y: array<vec4f>;
 ${f.bias ? '@group(0) @binding(3) var<storage, read> Bv: array<vec4f>;' : ''}
 var<workgroup> Pt: array<vec4f, 240>;   // 6 rows x 10 cols x 4 vec4 (16 channels)
-var<workgroup> Vs: array<f32, 2048>;    // [component][ci 16][tile 8]
-var<workgroup> Ms: array<wv4, 1024>;    // [component][tile 8][8 vec4]: half of co at a time
+var<workgroup> Vs: array<f32, 2304>;    // [component][ci 16][tile 8 + 1 pad]: 0 bank conflicts
+var<workgroup> Ms: array<wv4, 1152>;    // [component][tile 8][8 vec4 + 1 pad]: 0 bank conflicts (15.7 KB total <= 16 KB)
 @compute @workgroup_size(128)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
   let ox0 = (wg.x % ${W / 8}u) * 8u; let oy0 = (wg.x / ${W / 8}u) * 4u;
+  let bo = wg.z * ${H * W * 16}u;
   let xi = li / 8u; let cob = li % 8u;
 ${U(8, (t) => `  var A${t} = vec4f(0.0); var B${t} = vec4f(0.0);`)}
   for (var c0 = 0u; c0 < 64u; c0 += 16u) {
@@ -634,7 +720,7 @@ ${U(8, (t) => `  var A${t} = vec4f(0.0); var B${t} = vec4f(0.0);`)}
       let q = e % 4u; let p = e / 4u;
       let yy = i32(oy0) + i32(p / 10u) - 1; let xx = i32(ox0) + i32(p % 10u) - 1;
       var v = vec4f(0.0);
-      if (yy >= 0 && yy < ${H} && xx >= 0 && xx < ${W}) { v = X[(u32(yy) * ${W}u + u32(xx)) * 16u + c0 / 4u + q]; }
+      if (yy >= 0 && yy < ${H} && xx >= 0 && xx < ${W}) { v = X[bo + (u32(yy) * ${W}u + u32(xx)) * 16u + c0 / 4u + q]; }
       Pt[e] = v;
     }
     workgroupBarrier();
@@ -646,13 +732,13 @@ ${U(
   4,
   (
     i,
-  ) => `      Vs[(${i * 4}u * 16u + ci) * 8u + t] = t${i}0 - t${i}2; Vs[(${i * 4 + 1}u * 16u + ci) * 8u + t] = t${i}1 + t${i}2;
-      Vs[(${i * 4 + 2}u * 16u + ci) * 8u + t] = t${i}2 - t${i}1; Vs[(${i * 4 + 3}u * 16u + ci) * 8u + t] = t${i}1 - t${i}3;`,
+  ) => `      Vs[(${i * 4}u * 16u + ci) * 9u + t] = t${i}0 - t${i}2; Vs[(${i * 4 + 1}u * 16u + ci) * 9u + t] = t${i}1 + t${i}2;
+      Vs[(${i * 4 + 2}u * 16u + ci) * 9u + t] = t${i}2 - t${i}1; Vs[(${i * 4 + 3}u * 16u + ci) * 9u + t] = t${i}1 - t${i}3;`,
 )}
     }
     workgroupBarrier();
     for (var ci = 0u; ci < 16u; ci++) {
-      let base = (xi * 16u + ci) * 8u;
+      let base = (xi * 16u + ci) * 9u;
       let wi = (xi * 64u + c0 + ci) * 16u + cob * 2u;
       let b0 = Uw[wi]; let b1 = Uw[wi + 1u];
 ${U(8, (t) => `      { let a = vec4f(Vs[base + ${t}u]); A${t} = fma(a, b0, A${t}); B${t} = fma(a, b1, B${t}); }`)}
@@ -662,17 +748,17 @@ ${U(8, (t) => `      { let a = vec4f(Vs[base + ${t}u]); A${t} = fma(a, b0, A${t}
   for (var h = 0u; h < 2u; h++) {
     if (cob / 4u == h) {
       let c = (cob % 4u) * 2u;
-${U(8, (t) => `      Ms[(xi * 8u + ${t}u) * 8u + c] = wput(A${t}); Ms[(xi * 8u + ${t}u) * 8u + c + 1u] = wput(B${t});`)}
+${U(8, (t) => `      Ms[(xi * 8u + ${t}u) * 9u + c] = wput(A${t}); Ms[(xi * 8u + ${t}u) * 9u + c + 1u] = wput(B${t});`)}
     }
     workgroupBarrier();
     if (li < 64u) {  // Y = A^T M A, A^T = [1 1 1 0; 0 1 -1 -1]
       let t = li / 8u; let cl = li % 8u; let c4 = h * 8u + cl; let tx = t % 4u; let ty = t / 4u;
-${U(4, (i) => U(4, (j) => `      let m${i}${j} = wget(Ms[(${i * 4 + j}u * 8u + t) * 8u + cl]);`))}
+${U(4, (i) => U(4, (j) => `      let m${i}${j} = wget(Ms[(${i * 4 + j}u * 8u + t) * 9u + cl]);`))}
 ${U(4, (j) => `      let s0${j} = m0${j} + m1${j} + m2${j}; let s1${j} = m1${j} - m2${j} - m3${j};`)}
 ${U(
   4,
   (k) => `      {
-        let o = ((oy0 + ty * 2u + ${k >> 1}u) * ${W}u + ox0 + tx * 2u + ${k & 1}u) * 16u + c4;
+        let o = bo + ((oy0 + ty * 2u + ${k >> 1}u) * ${W}u + ox0 + tx * 2u + ${k & 1}u) * 16u + c4;
         var v = ${['s00 + s01 + s02', 's01 - s02 - s03', 's10 + s11 + s12', 's11 - s12 - s13'][k]};
         ${f.bias ? 'v += Bv[c4];' : ''}
         ${f.resid ? 'v += Y[o];' : ''}
@@ -707,37 +793,37 @@ function convWinoWeights(w, Cin = 64, Cout = 64) {
   return u;
 }
 
+// Vectorized element cast (d.x = number of vec4 elements per batch item; all callers pass multiples of 4).
 const castCode = (from, to) => `${from === 'f16' || to === 'f16' ? 'enable f16;' : ''}
-@group(0) @binding(0) var<storage, read> X: array<${from}>;
-@group(0) @binding(2) var<storage, read_write> Y: array<${to}>;
+@group(0) @binding(0) var<storage, read> X: array<vec4<${from}>>;
+@group(0) @binding(2) var<storage, read_write> Y: array<vec4<${to}>>;
 @group(0) @binding(3) var<uniform> d: vec4u;
 @compute @workgroup_size(256)
-fn main(@builtin(global_invocation_id) gid: vec3u) { let i = gid.x; if (i < d.x) { Y[i] = ${to}(X[i]); } }`;
+fn main(@builtin(global_invocation_id) gid: vec3u) { let i = gid.x; if (i < d.x) { let o = gid.y * d.x + i; Y[o] = vec4<${to}>(X[o]); } }`;
 
 // R3GAN2 InterpolativeUpsampler: transposed conv, stride 2, separable taps [1,3,3,1]/4, optional per-channel gain.
+// Vectorized branchless 2x2 vec4 gather (replaces 16-tap branchy scalar loop; d.z = C/4, d.w = output vec4 count).
 function upCode(gain) {
   return `
-@group(0) @binding(0) var<storage, read> X: array<f32>;
-@group(0) @binding(2) var<storage, read_write> Y: array<f32>;
-@group(0) @binding(3) var<uniform> d: vec4u;               // input h, w, C, output count
-${gain ? '@group(0) @binding(4) var<storage, read> Gv: array<f32>;' : ''}
+@group(0) @binding(0) var<storage, read> X: array<vec4f>;
+@group(0) @binding(2) var<storage, read_write> Y: array<vec4f>;
+@group(0) @binding(3) var<uniform> d: vec4u;               // input h, w, C/4, output vec4 count
+${gain ? '@group(0) @binding(4) var<storage, read> Gv: array<vec4f>;' : ''}
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x; if (i >= d.w) { return; }
-  var K = array<f32, 4>(0.25, 0.75, 0.75, 0.25);
-  let C = d.z; let w2 = d.y * 2u; let c = i % C; let p = i / C;
-  let ox = i32(p % w2); let oy = i32(p / w2);
-  var acc = f32(0.0);
-  for (var ky = 0; ky < 4; ky++) {
-    let t = oy + 1 - ky; if (t < 0 || (t & 1) != 0) { continue; }
-    let iy = t / 2; if (iy >= i32(d.x)) { continue; }
-    for (var kx = 0; kx < 4; kx++) {
-      let u = ox + 1 - kx; if (u < 0 || (u & 1) != 0) { continue; }
-      let ix = u / 2; if (ix >= i32(d.y)) { continue; }
-      acc += K[ky] * K[kx] * X[(u32(iy) * d.y + u32(ix)) * C + c];
-    }
-  }
-  Y[i] = acc${gain ? ' * Gv[c]' : ''};
+  let C4 = d.z; let bx = gid.y * d.x * d.y * C4; let by = gid.y * d.w;
+  let w2 = d.y * 2u; let c4 = i % C4; let p = i / C4;
+  let ox = p % w2; let oy = p / w2;
+  let ny = oy >> 1u; let nx = ox >> 1u;
+  let fy = select(i32(ny) - 1, i32(ny) + 1, (oy & 1u) != 0u);
+  let fx = select(i32(nx) - 1, i32(nx) + 1, (ox & 1u) != 0u);
+  let vy = fy >= 0 && fy < i32(d.x); let vx = fx >= 0 && fx < i32(d.y);
+  var acc = vec4f(0.5625) * X[bx + (ny * d.y + nx) * C4 + c4];
+  if (vx) { acc = fma(vec4f(0.1875), X[bx + (ny * d.y + u32(fx)) * C4 + c4], acc); }
+  if (vy) { acc = fma(vec4f(0.1875), X[bx + (u32(fy) * d.y + nx) * C4 + c4], acc); }
+  if (vy && vx) { acc = fma(vec4f(0.0625), X[bx + (u32(fy) * d.y + u32(fx)) * C4 + c4], acc); }
+  Y[by + i] = acc${gain ? ' * Gv[c4]' : ''};
 }`;
 }
 
@@ -749,10 +835,11 @@ const basisCode = (hidden) => `
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x; if (i >= ${16 * hidden}u) { return; }
+  let bx = gid.y * ${hidden}u; let by = gid.y * ${16 * hidden}u;
   let o = i % 32u; let g = (i / 32u) % ${hidden / 32}u; let t = i / ${hidden}u;
   var v = 0.0;
-  for (var c = 0u; c < 32u; c++) { v = fma(X[g * 32u + c], Wt[((g * 16u + t) * 32u + c) * 32u + o], v); }
-  Y[i] = ${lrelu};
+  for (var c = 0u; c < 32u; c++) { v = fma(X[bx + g * 32u + c], Wt[((g * 16u + t) * 32u + c) * 32u + o], v); }
+  Y[by + i] = ${lrelu};
 }`;
 
 // R3GAN2 PolyphaseUpsampler, channel ratio 2 (Cin -> Cin/2): pre-filter U[c](Y, X) = gain * x[Y/2, X/2, 2c + s] with
@@ -766,30 +853,32 @@ const upP2Code = `
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x; if (i >= d.w) { return; }
   var K = array<f32, 3>(0.25, 0.5, 0.25);
+  let bx = gid.y * d.x * d.y * d.z; let by = gid.y * d.w;
   let Co = d.z / 2u; let H2 = i32(d.x * 2u); let W2 = i32(d.y * 2u);
   let c = i % Co; let p = i / Co; let ox = i32(p % u32(W2)); let oy = i32(p / u32(W2));
-  var acc = 0.0;
+  var acc = f32(0.0);
   for (var ky = 0; ky < 3; ky++) {
     let yy = oy + ky - 1; if (yy < 0 || yy >= H2) { continue; }
     for (var kx = 0; kx < 3; kx++) {
       let xx = ox + kx - 1; if (xx < 0 || xx >= W2) { continue; }
       let s = select(u32(yy & 1), u32(xx & 1), c % 2u == 0u); let src = 2u * c + s;
-      acc += K[ky] * K[kx] * X[(u32(yy / 2) * d.y + u32(xx / 2)) * d.z + src] * Gv[src];
+      acc += K[ky] * K[kx] * X[bx + (u32(yy / 2) * d.y + u32(xx / 2)) * d.z + src] * Gv[src];
     }
   }
-  Y[i] = acc;
+  Y[by + i] = acc;
 }`;
 
-// TAEF2 input: latent -> FLUX.2 BN-normalized latent (A, B) -> TAESD soft clamp tanh(x/3)*3.
+// TAEF2 input: latent -> FLUX.2 BN-normalized latent (A, B) -> TAESD soft clamp tanh(x/3)*3 (vec4 vectorized).
 const preCode = `
-@group(0) @binding(0) var<storage, read> X: array<fp32>;
-@group(0) @binding(1) var<storage, read> Av: array<fp32>;
-@group(0) @binding(2) var<storage, read_write> Y: array<f32>;
-@group(0) @binding(4) var<storage, read> Bv: array<fp32>;
+@group(0) @binding(0) var<storage, read> X: array<vec4<fp32>>;
+@group(0) @binding(1) var<storage, read> Av: array<vec4<fp32>>;
+@group(0) @binding(2) var<storage, read_write> Y: array<vec4f>;
+@group(0) @binding(4) var<storage, read> Bv: array<vec4<fp32>>;
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
-  let i = gid.x; if (i >= 32768u) { return; }
-  Y[i] = f32(tanh(clamp((X[i] * Av[i] + Bv[i]) / 3.0, -15.0, 15.0)) * 3.0);
+  let i = gid.x; if (i >= 8192u) { return; }
+  let bo = gid.y * 8192u;
+  Y[bo + i] = vec4f(tanh(clamp((X[bo + i] * Av[i] + Bv[i]) / 3.0, vec4<fp32>(-15.0), vec4<fp32>(15.0))) * 3.0);
 }`;
 
 // GroupNorm(4 groups, 256 channels) statistics over all pixels: one workgroup per group.
@@ -801,13 +890,13 @@ var<workgroup> s1: array<fp32, 256>;
 var<workgroup> s2: array<fp32, 256>;
 @compute @workgroup_size(256)
 fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32) {
-  let g = wg.x; let n = d.x * 64u;
+  let g = wg.x; let n = d.x * 64u; let bx = wg.y * d.x * 256u; let by = wg.y * 8u;
   var a: fp32 = 0.0; var b: fp32 = 0.0;
-  for (var e = li; e < n; e += 256u) { let v = fp32(X[(e / 64u) * 256u + g * 64u + e % 64u]); a += v; b += v * v; }
+  for (var e = li; e < n; e += 256u) { let v = fp32(X[bx + (e / 64u) * 256u + g * 64u + e % 64u]); a += v; b += v * v; }
   s1[li] = a; s2[li] = b;
   workgroupBarrier();
   for (var s = 128u; s > 0u; s >>= 1u) { if (li < s) { s1[li] += s1[li + s]; s2[li] += s2[li + s]; } workgroupBarrier(); }
-  if (li == 0u) { let m = s1[0] / fp32(n); Y[2u * g] = m; Y[2u * g + 1u] = inverseSqrt(max(s2[0] / fp32(n) - m * m, 0.0) + 1e-5); }
+  if (li == 0u) { let m = s1[0] / fp32(n); Y[by + 2u * g] = m; Y[by + 2u * g + 1u] = inverseSqrt(max(s2[0] / fp32(n) - m * m, 0.0) + 1e-5); }
 }`;
 const gnNormCode = `
 @group(0) @binding(0) var<storage, read> St: array<fp32>;
@@ -818,8 +907,8 @@ const gnNormCode = `
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x; if (i >= d.x) { return; }
-  let c = i % 256u; let g = c / 64u;
-  Y[i] = f32(max((fp32(Y[i]) - St[2u * g]) * St[2u * g + 1u] * Gw[c] + Gb[c], 0.0));
+  let c = i % 256u; let g = c / 64u; let bs = gid.y * 8u; let bo = gid.y * d.x + i;
+  Y[bo] = f32(max((fp32(Y[bo]) - St[bs + 2u * g]) * St[bs + 2u * g + 1u] * Gw[c] + Gb[c], 0.0));
 }`;
 // TAEF2 kernels are written for f32 with 'fp32' where FP32 must stay; th() turns them into FP16 when HALF.
 // Shared-memory vec4 arrays are declared array<wv4, N>, written as wput(v) and read as wget(x). In FP16 they hold
@@ -831,32 +920,32 @@ const BITCAST =
   'alias wv4 = vec2u;\nfn wput(v: vec4h) -> vec2u { return bitcast<vec2u>(v); }\nfn wget(v: vec2u) -> vec4h { return bitcast<vec4h>(v); }\n';
 const PLAIN = (v) =>
   `alias wv4 = ${v};\nfn wput(v: ${v}) -> ${v} { return v; }\nfn wget(v: ${v}) -> ${v} { return v; }\n`;
-let WV2U = false; // set by createFastGAN
-const th = (code, half) =>
-  half
-    ? 'enable f16;\nalias fp32 = f32;\n' +
-      (WV2U ? BITCAST : PLAIN('vec4h')) +
-      code.replaceAll('f32', 'f16').replaceAll('vec4f', 'vec4h')
-    : 'alias fp32 = f32;\n' + PLAIN('vec4f') + code;
-async function bitcastOK(device) {
-  device.pushErrorScope('validation');
-  const m = device.createShaderModule({
-    code: `enable f16;\n${BITCAST}@compute @workgroup_size(1) fn main() { _ = wget(wput(vec4h(1.0))); }`,
-  });
-  const info = await m.getCompilationInfo();
-  const err = await device.popErrorScope();
-  return !err && !info.messages.some((x) => x.type === 'error');
+const bitcastCache = new WeakMap();
+export async function bitcastOK(device) {
+  let p = bitcastCache.get(device);
+  if (!p) {
+    p = (async () => {
+      device.pushErrorScope('validation');
+      const m = device.createShaderModule({
+        code: `enable f16;\n${BITCAST}@compute @workgroup_size(1) fn main() { _ = wget(wput(vec4h(1.0))); }`,
+      });
+      const [err, info] = await Promise.all([device.popErrorScope(), m.getCompilationInfo()]);
+      return !err && !info.messages.some((x) => x.type === 'error');
+    })();
+    bitcastCache.set(device, p);
+  }
+  return p;
 }
 
 const VEC4 = !globalThis.location?.search?.includes('novec4');
 const POLY = !globalThis.location?.search?.includes('nopoly'); // TAEF2 upsample convs as 4 phase convs
 const GEMMT = !globalThis.location?.search?.includes('nogemmt'); // FP32 generator 1x1 convs: gemmTCode, not gemmVCode
 const WINO = !globalThis.location?.search?.includes('nowino'); // TAEF2 32² convs as Winograd F(2x2, 3x3) (FP16)
-// Grouped-conv tilings picked by timing (gconvTune), per GPU and precision: { [map size]: index into gconvCands }.
+// Grouped-conv tilings picked by timing (gconvTune), per GPU, precision, and batch tier: { [map size]: index into gconvCands }.
 // Saved in localStorage when there is one (not in workers); ?retune times them again.
-const gconvKey = (device, h) => {
+const gconvKey = (device, h, batched = false) => {
   const i = device.adapterInfo || {};
-  return `r3gan2-gconv-1|${i.vendor}|${i.architecture}|${i.description}|${h ? 16 : 32}`;
+  return `r3gan2-gconv-2|${i.vendor}|${i.architecture}|${i.description}|${h ? 16 : 32}|${batched ? 'b' : '1'}`;
 };
 const gconvLoad = (key) => {
   try {
@@ -922,13 +1011,106 @@ export async function feedTensors(device, src, wants) {
   }
   if (i < wants.length) throw new Error(`the weights file is incomplete (${pos} bytes)`);
 }
+// Exact 3-slot activation scratch planner shared by fastganBatchInfo() and createFastGAN():
+// Generator stages ping-pong inside 3 shared buffers S[0..2] and TAEF2 reuses those exact same 3 buffers once the
+// generator finishes, while all RGB decode outputs (32/64/128/256 px) share one output buffer. Cuts batch scratch
+// VRAM roughly in half (~80-180 MB saved at B=32) with zero overlap between live tensors.
+function scratchPlan(man, B, BM, BF, { half = false, gHalf = false } = {}) {
+  const widths = man.widths,
+    hidden = man.head_hidden || 1024,
+    inDim = man.in_dim || 129,
+    rgb = man.output === 'rgb';
+  const gh = gHalf && !rgb,
+    h = half && !rgb,
+    gB = gh ? 2 : 4,
+    tB = h ? 2 : 4;
+  const slots = [0, 0, 0];
+  const use = (s, elems, bpe) => {
+    const n = elems * bpe;
+    if (n > slots[s]) slots[s] = n;
+  };
+  use(0, B * hidden, 4); // h1
+  use(1, B * 16 * hidden, 4); // hb
+  use(2, B * 16 * widths[0], 4); // h3
+  use(0, B * 64 * widths[0], 4); // up(4->8) FP32
+  let xs = 0,
+    y1s = 1,
+    y2s = 2;
+  if (gh) {
+    use(2, B * 64 * widths[0], gB); // cast f32->f16 into S[2]
+    xs = 2;
+    y1s = 0;
+    y2s = 1;
+  }
+  let res = 8;
+  for (let s = 0; s < widths.length; s++) {
+    const C = widths[s],
+      P = res * res;
+    use(xs, B * P * C, gB);
+    use(y1s, B * P * 2 * C, gB);
+    use(y2s, B * P * 2 * C, gB);
+    if (s < widths.length - 1) {
+      use(y1s, B * 4 * P * widths[s + 1], gB);
+      [xs, y1s] = [y1s, xs];
+      res *= 2;
+    }
+  }
+  if (!rgb) {
+    const bigElems = Math.max(BF * 256 * 256 * 64, BM * 128 * 128 * 64, B * 64 * 64 * 64);
+    use(0, bigElems, tB); // cur
+    use(1, bigElems, tB); // t1 / t0 / pbuf
+    use(2, bigElems, tB); // t2
+  }
+  const imgBytes = rgb
+    ? B * res * res * 3 * 4
+    : Math.max(BF * 256 * 256, BM * 128 * 128, B * 64 * 64) * 3 * 4;
+  const fixedPerTile =
+    inDim * 4 +
+    (!gh && GEMMT ? (1 << 18) * 4 : 0) +
+    (rgb ? 0 : 1024 * 32 * 4 + (gh ? 1024 * 32 * 2 : 0) + 8 * 4);
+  const totalBytes = slots[0] + slots[1] + slots[2] + imgBytes + B * fixedPerTile;
+  const maxSingleBytes = Math.max(slots[0], slots[1], slots[2], imgBytes);
+  return { slots, imgBytes, totalBytes, maxSingleBytes };
+}
+export function fastganBatchInfo(device, man, { half = false, gHalf = false } = {}) {
+  const opts = { half, gHalf },
+    planOf = (b, bMid = b, bFull = bMid) => scratchPlan(man, b, bMid, bFull, opts);
+  const lim =
+    device && device.limits
+      ? Math.min(device.limits.maxBufferSize, device.limits.maxStorageBufferBindingSize)
+      : 128 * 2 ** 20;
+  const baseBytes = planOf(1, 1, 1).totalBytes;
+  const fitsLimits = (b, bMid = b, bFull = bMid) => planOf(b, bMid, bFull).maxSingleBytes <= lim;
+  const extraMiB = (b, bMid = b, bFull = bMid) =>
+    Math.max(0, planOf(b, bMid, bFull).totalBytes - baseBytes) / 2 ** 20;
+  return {
+    fitsLimits,
+    extraMiB,
+  };
+}
 export async function createFastGAN(
   device,
   man,
   wbin,
-  { half = false, gHalf = false, heads = null } = {},
+  {
+    half = false,
+    gHalf = false,
+    heads = null,
+    maxBatch = 1,
+    maxMidBatch = maxBatch,
+    maxFullBatch = maxMidBatch,
+  } = {},
 ) {
-  WV2U = (half || gHalf) && (await bitcastOK(device));
+  const B = Math.max(1, Math.min(32, Math.floor(maxBatch) || 1)),
+    BM = Math.max(1, Math.min(B, Math.floor(maxMidBatch) || 1)),
+    BF = Math.max(1, Math.min(BM, Math.floor(maxFullBatch) || 1));
+  const wv2u = (half || gHalf) && (await bitcastOK(device));
+  const th = (code, half) =>
+    half
+      ? 'enable f16;\nalias fp32 = f32;\n' +
+        (wv2u ? BITCAST : PLAIN('vec4h')) +
+        code.replaceAll('f32', 'f16').replaceAll('vec4f', 'vec4h')
+      : 'alias fp32 = f32;\n' + PLAIN('vec4f') + code;
   const T = man.tensors;
   const USE = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
   const owned = []; // every buffer this network creates, so destroy() can free them all
@@ -936,6 +1118,15 @@ export async function createFastGAN(
     owned.push(b);
     return b;
   };
+  const pending = [];
+  let aborted = false;
+  const cleanup = () => {
+    aborted = true;
+    for (const b of owned) b.destroy();
+    owned.length = 0;
+    if (pending.length) Promise.allSettled(pending);
+  };
+  try {
   const buf = (n, bytes = 4) =>
     own(device.createBuffer({ size: Math.max(16, Math.ceil((n * bytes) / 16) * 16), usage: USE })); // bytes: per element (FP16 weights: 2)
   const wcache = {},
@@ -953,6 +1144,7 @@ export async function createFastGAN(
         off: o,
         n,
         use: (w) => {
+          if (aborted) return;
           const src = transform ? transform(w) : w;
           if (h) {
             const len = src.length + (src.length & 1); // writes are 4-byte multiples
@@ -971,11 +1163,18 @@ export async function createFastGAN(
   };
   // the pipelines, and the weights streamed into their buffers; a failure (say, a download cut short) frees them all
   const ready = () =>
-    Promise.all([...pending, feedTensors(device, wbin, wants)]).catch((e) => {
-      for (const b of owned) b.destroy();
-      owned.length = 0;
-      throw e;
-    });
+    Promise.all([...pending, feedTensors(device, wbin, wants)])
+      .then(() => {
+        h16 = null;
+        wants.length = 0;
+        pending.length = 0;
+      })
+      .catch((e) => {
+        h16 = null;
+        wants.length = 0;
+        cleanup();
+        throw e;
+      });
   const pipes = {};
   // Pipelines compile asynchronously and in parallel (a browser may use several threads), so a cold build (no shader
   // cache) is shorter than with createComputePipeline one at a time. Bind groups are made once each pipeline is ready.
@@ -984,7 +1183,6 @@ export async function createFastGAN(
       layout: 'auto',
       compute: { module: device.createShaderModule({ code }), entryPoint: 'main' },
     }));
-  const pending = [];
   const uni = (a) => {
     const b = own(
       device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
@@ -998,10 +1196,11 @@ export async function createFastGAN(
       layout: p.getBindGroupLayout(0),
       entries: Object.entries(binds).map(([k, buffer]) => ({ binding: +k, resource: { buffer } })),
     });
-  const make = (kind, code, binds, wx, wy = 1, wz = 1) => {
-    const o = { kind, wx, wy, wz };
+  const make = (kind, code, binds, wx, wy = 1, wz = 1, ba = null) => {
+    const o = { kind, wx, wy, wz, ba };
     pending.push(
       pipe(code).then((p) => {
+        if (aborted) return;
         o.p = p;
         o.bg = bind(p, binds);
       }),
@@ -1013,10 +1212,10 @@ export async function createFastGAN(
     ops.push(o);
     return o;
   };
-  const PART = 1 << 18; // FP32 partial sums for split-K GEMMs (floats)
+  const PART = 1 << 18; // FP32 partial sums for split-K GEMMs (floats per tile)
   let part = null;
   const gemm = (kind, X, w, Y, P, K, N, f = {}, extra = {}) => {
-    const b = { 0: X, 1: W(w, f.half), 2: Y, 3: uni([P, N, K, extra.off || 0]) };
+    const b = { 0: X, 1: W(w, f.half), 2: Y };
     if (f.bias) b[4] = W(extra.bias, f.half);
     if (f.noise) {
       b[5] = W(extra.s, f.half);
@@ -1034,24 +1233,83 @@ export async function createFastGAN(
       let S = 1;
       while (S < 8 && (P / 32) * (N / 64) * S < 64 && K % (16 * S) === 0 && P * N * 2 * S <= PART)
         S *= 2;
-      const e = { ...(f.bias && { 4: b[4] }), ...(f.noise && { 3: b[3], 5: b[5], 6: b[6] }) };
+      const e = {
+        ...(f.bias && { 4: b[4] }),
+        ...(f.noise && { 3: uni([P, N, K, extra.off || 0]), 5: b[5], 6: b[6] }),
+      };
       if (S === 1) {
         op(
           kind,
-          th(gemmTCode(P, N, K, 1, f), false),
+          th(gemmTCode(P, N, K, 1, f, B), false),
           { 0: X, 1: b[1], 2: Y, ...e },
           N / 64,
           P / 32,
+          1,
+          'y',
         );
         return;
       }
-      part ??= buf(PART);
-      op(kind, th(gemmTCode(P, N, K, S, f), false), { 0: X, 1: b[1], 7: part }, N / 64, P / 32, S);
-      op(kind, th(gemmTReduce(P, N, S, f), false), { 2: Y, 7: part, ...e }, (P * N) / 256);
+      part ??= buf(PART * B);
+      op(
+        kind,
+        th(gemmTCode(P, N, K, S, f, B), false),
+        { 0: X, 1: b[1], 7: part },
+        N / 64,
+        P / 32,
+        S,
+        'y',
+      );
+      op(
+        kind,
+        th(gemmTReduce(P, N, S, f, B), false),
+        { 2: Y, 7: part, ...e },
+        (P * N) / 256,
+        1,
+        1,
+        'x',
+      );
       return;
     }
-    const vec = VEC4 && P % 64 === 0 && N % 64 === 0 && K % 16 === 0;
-    op(kind, th(vec ? gemmVCode(f) : gemmCode(f), f.half), b, Math.ceil(N / 64), Math.ceil(P / 64));
+    const kAlign = f.half ? 32 : 16;
+    const vecExact = VEC4 && P % 64 === 0 && N % 64 === 0 && K % kAlign === 0;
+    if (vecExact) {
+      b[3] = uni([P * B, N, K, extra.off || 0]);
+      op(
+        kind,
+        th(gemmVCode(f, f.noise ? P : 0), f.half),
+        b,
+        Math.ceil(N / 64),
+        Math.ceil(P / 64),
+        1,
+        'y',
+      );
+      return;
+    }
+    // Use fast gemmVCode for head.w3 (P = 16, N % 64 == 0, K % kAlign == 0) across all B >= 1 via m < d.x guard
+    const useVec = VEC4 && P >= 16 && N % 64 === 0 && K % kAlign === 0;
+    const code = th(useVec ? gemmVCode(f, f.noise ? P : 0) : gemmCode(f, f.noise ? P : 0), f.half);
+    b[3] = uni([P, N, K, extra.off || 0]);
+    if (B === 1) {
+      op(kind, code, b, Math.ceil(N / 64), Math.ceil(P / 64));
+      return;
+    }
+    const unis = [null, b[3]],
+      wyb = [0, Math.ceil(P / 64)];
+    for (let bi = 2; bi <= B; bi++) {
+      unis.push(uni([bi * P, N, K, extra.off || 0]));
+      wyb.push(Math.ceil((bi * P) / 64));
+    }
+    const o = { kind, wx: Math.ceil(N / 64), wy: wyb[1], wz: 1, ba: null, wyb };
+    pending.push(
+      pipe(code).then((p) => {
+        if (aborted) return;
+        o.p = p;
+        o.bgs = [null];
+        for (let bi = 1; bi <= B; bi++) o.bgs.push(bind(p, { ...b, 3: unis[bi] }));
+        o.bg = o.bgs[1];
+      }),
+    );
+    ops.push(o);
   };
   const conv3 = (kind, X, w, Y, H, Wd, Cin, Cout, f = {}, bias) => {
     if (
@@ -1067,10 +1325,12 @@ export async function createFastGAN(
     ) {
       op(
         kind,
-        th(convUpCode(H / 2, Wd / 2), f.half),
+        th(convUpCode(H / 2, Wd / 2, !!f.half), f.half),
         { 0: X, 1: W(w, f.half, convUpWeights), 2: Y },
         (H / 16) * (Wd / 32),
         4,
+        1,
+        'z',
       );
       return;
     }
@@ -1086,7 +1346,7 @@ export async function createFastGAN(
     ) {
       const b = { 0: X, 1: W(w, true, convWinoWeights), 2: Y };
       if (f.bias) b[3] = W(bias, true);
-      op(kind, th(convWinoCode(H, Wd, f), true), b, (Wd / 8) * (H / 4));
+      op(kind, th(convWinoCode(H, Wd, f), true), b, (Wd / 8) * (H / 4), 1, 1, 'z');
       return;
     }
     const b = { 0: X, 1: W(w, f.half), 2: Y, 3: uni([H, Wd, Cin, Cout]) };
@@ -1102,12 +1362,17 @@ export async function createFastGAN(
       ),
       b,
       (H / 8) * (Wd / (wide ? 16 : 8)),
+      1,
+      1,
+      'z',
     );
   };
   const up = (X, Y, h, w, C, gain, hf = false) => {
-    const b = { 0: X, 2: Y, 3: uni([h, w, C, 4 * h * w * C]) };
+    const c4 = C / 4,
+      n4 = 4 * h * w * c4,
+      b = { 0: X, 2: Y, 3: uni([h, w, c4, n4]) };
     if (gain) b[4] = W(gain, hf);
-    op('G upsample', th(upCode(!!gain), hf), b, Math.ceil((4 * h * w * C) / 256));
+    op('G upsample', th(upCode(!!gain), hf), b, Math.ceil(n4 / 256), 1, 1, 'y');
   };
 
   // ---- generator ----
@@ -1118,47 +1383,53 @@ export async function createFastGAN(
   const hidden = man.head_hidden || 1024,
     inDim = man.in_dim || 129,
     rgb = man.output === 'rgb';
-  const inp = buf(inDim),
+  const gh = gHalf && !rgb, // generator trunk in FP16 (head and latent stay FP32); ImageNet only
+    gB = gh ? 2 : 4;
+  // Three shared activation scratch buffers S[0..2] reused across generator head, generator stages, and TAEF2 blocks,
+  // plus one shared RGB output buffer (img) reused across dec256 and all stage heads (only one ever runs per batch).
+  const sp = scratchPlan(man, B, BM, BF, { half, gHalf }),
+    S = sp.slots.map((bytes) => buf(bytes, 1)),
+    sharedImg = buf(sp.imgBytes, 1);
+  const inp = buf(B * inDim),
     noise = buf(man.noise_total || 5376);
-  const h1 = buf(hidden),
-    hb = buf(16 * hidden),
-    h3 = buf(16 * widths[0]);
+  const h1 = S[0],
+    hb = S[1],
+    h3 = S[2];
   gemm('G head', inp, 'head.w1', h1, 1, inDim, hidden, { lrelu: true });
   op(
     'G head',
     basisCode(hidden),
     { 0: h1, 1: W('head.wb'), 2: hb },
     Math.ceil((16 * hidden) / 256),
+    1,
+    1,
+    'y',
   );
   gemm('G head', hb, 'head.w3', h3, 16, hidden, widths[0]);
   let res = 8,
-    x = buf(64 * widths[0]),
+    x = S[0],
+    y1 = S[1],
+    y2 = S[2],
     off = 0;
   up(h3, x, 4, 4, widths[0]);
-  const gh = gHalf && !rgb; // generator trunk in FP16 (head and latent stay FP32); ImageNet only
   if (gh) {
-    const x16 = buf(64 * widths[0]);
+    const n4 = (64 * widths[0]) / 4;
     op(
       'G head',
       castCode('f32', 'f16'),
-      { 0: x, 2: x16, 3: uni([64 * widths[0]]) },
-      Math.ceil((64 * widths[0]) / 256),
+      { 0: x, 2: S[2], 3: uni([n4]) },
+      Math.ceil(n4 / 256),
+      1,
+      1,
+      'y',
     );
-    x = x16;
+    x = S[2];
+    y1 = S[0];
+    y2 = S[1];
   }
-  const gKey = gconvKey(device, gh),
+  const gKey = gconvKey(device, gh, B > 1),
     gSaved = gconvLoad(gKey),
     gTune = [];
-  let hid = 0;
-  {
-    let r = 8;
-    for (const C of widths) {
-      hid = Math.max(hid, r * r * 2 * C);
-      r *= 2;
-    }
-  }
-  const y1 = buf(hid),
-    y2 = buf(hid);
   for (let s = 0; s < widths.length; s++) {
     const C = widths[s],
       P = res * res;
@@ -1186,42 +1457,63 @@ export async function createFastGAN(
         gb,
         VEC4 ? P / (gc.TW * gc.TH) : P / 64,
         (2 * C) / 32,
+        1,
+        'z',
       );
       if (VEC4 && !pick) gTune.push({ o, res, binds: gb, n: P * 2 * C });
       gemm('G 1x1 out', y2, p + '.w3', x, P, 2 * C, C, { resid: true, half: gh });
     }
     if (s < widths.length - 1) {
-      const xn = buf(4 * P * widths[s + 1]);
-      if (trans[s] === 'p2')
+      const p2 = trans[s] === 'p2',
+        xn = y1;
+      if (p2)
         op(
           'G upsample',
-          upP2Code,
-          { 0: x, 2: xn, 3: uni([res, res, C, 4 * P * widths[s + 1]]), 4: W(`s${s}.tgain`) },
+          th(upP2Code, gh),
+          { 0: x, 2: xn, 3: uni([res, res, C, 4 * P * widths[s + 1]]), 4: W(`s${s}.tgain`, gh) },
           Math.ceil((4 * P * widths[s + 1]) / 256),
+          1,
+          1,
+          'y',
         );
       else up(x, xn, res, res, C, `s${s}.tgain`, gh);
-      x = xn;
+      [x, y1] = [xn, x];
       res *= 2;
     }
   }
   // The head's input: z, then the class vector (if any), then a constant 1, which carries the first layer's bias.
-  const inBuf = new Float32Array(inDim);
-  inBuf[inDim - 1] = 1;
+  const inBuf = new Float32Array(B * inDim);
+  for (let bi = 0; bi < B; bi++) inBuf[bi * inDim + inDim - 1] = 1;
   // The noise is uploaded only when it is a different array (the page makes a new one per noise seed or truncation):
   // for FFHQ it is several hundred KB, too much to send again every frame.
   let lastNoise = null;
   const setInputs = (z, c, n) => {
     inBuf.set(z, 0);
     if (c) inBuf.set(c, z.length);
-    device.queue.writeBuffer(inp, 0, inBuf);
+    device.queue.writeBuffer(inp, 0, inBuf, 0, inDim);
     if (n !== lastNoise) {
       device.queue.writeBuffer(noise, 0, n);
       lastNoise = n;
     }
   };
+  const setInputsBatch = (zs, cs, n) => {
+    const count = zs.length;
+    if (count < 1 || count > B) throw new Error(`batch size ${count} exceeds maxBatch ${B}`);
+    for (let bi = 0; bi < count; bi++) {
+      const o = bi * inDim;
+      inBuf.set(zs[bi], o);
+      if (cs && cs[bi]) inBuf.set(cs[bi], o + zs[bi].length);
+    }
+    device.queue.writeBuffer(inp, 0, inBuf, 0, count * inDim);
+    if (n !== lastNoise) {
+      device.queue.writeBuffer(noise, 0, n);
+      lastNoise = n;
+    }
+    return count;
+  };
   if (rgb) {
     // pixel-space model (FFHQ): the aggregation layer writes display RGB in [0,1] straight into the image
-    const img = buf(res * res * 3);
+    const img = sharedImg;
     gemm(
       'G head',
       x,
@@ -1234,31 +1526,63 @@ export async function createFastGAN(
       { bias: 'agg.b' },
     );
     await ready();
-    return finish({ nG: ops.length, lat: null, img, setInputs });
+    return finish({
+      nG: ops.length,
+      lat: null,
+      img,
+      setInputs,
+      setInputsBatch,
+    });
   }
-  const lat = buf(1024 * 32),
+  const lat = buf(B * 1024 * 32),
     K = widths[widths.length - 1];
-  const head32 = (Y, h) =>
-    op('G head', th(head32Code, h), { 0: x, 1: W('agg.w', h), 2: Y, 3: uni([1024, 32, K]) }, 128);
+  let lat16 = null,
+    expandOp = null;
   if (gh) {
-    const l16 = buf(1024 * 32);
-    head32(l16, true);
-    op('G head', castCode('f16', 'f32'), { 0: l16, 2: lat, 3: uni([32768]) }, 128);
-  } else head32(lat, false);
+    lat16 = buf(B * 1024 * 32, 2);
+    // Dual-write FP16 lat16 + FP32 lat in one head32 pass, eliminating expandOp during generation!
+    op(
+      'G head',
+      th(head32Code(true), true),
+      { 0: x, 1: W('agg.w', true), 2: lat16, 3: uni([1024, 32, K]), 4: lat },
+      128,
+      1,
+      1,
+      'x',
+    );
+    // Standalone vec4 expandOp is only used by net.expandLatent() when loading kept FP16 latents for decode
+    expandOp = make(
+      'G head',
+      castCode('f16', 'f32'),
+      { 0: lat16, 2: lat, 3: uni([8192]) },
+      32,
+      1,
+      1,
+      'y',
+    );
+  } else {
+    op(
+      'G head',
+      th(head32Code(false), false),
+      { 0: x, 1: W('agg.w', false), 2: lat, 3: uni([1024, 32, K]) },
+      128,
+      1,
+      1,
+      'x',
+    );
+  }
   const nG = ops.length;
 
-  // ---- TAEF2 ----
-  const t0 = buf(1024 * 32);
+  // ---- TAEF2 (reuses the generator's 3 scratch slots S[0..2]) ----
   const h = half; // TAEF2 activations and weights in FP16; the latent and the image stay FP32
-  op('T pre', th(preCode, h), { 0: lat, 1: W('t.A'), 2: t0, 4: W('t.B') }, 128);
-  const big = () => buf(256 * 256 * 64);
-  let cur = big(),
-    t1 = big(),
-    t2 = big();
+  let cur = S[0],
+    t1 = S[1],
+    t2 = S[2];
+  op('T pre', th(preCode, h), { 0: lat, 1: W('t.A'), 2: t1, 4: W('t.B') }, 32, 1, 1, 'y');
   res = 32;
   conv3(
     'T conv 32²',
-    t0,
+    t1,
     't.c0.w',
     cur,
     32,
@@ -1268,22 +1592,24 @@ export async function createFastGAN(
     { bias: true, relu: true, half: h },
     't.c0.b',
   );
-  const pbuf = buf(1024 * 256),
-    st = buf(8),
+  const st = buf(B * 8),
     ends = {}; // ends: each stage's last op and features, by resolution
   for (const i of man.taef2_blocks) {
     const k = `T conv ${res}²`;
     if (T[`t.b${i}.p1`]) {
       const P = res * res;
-      gemm('T groupnorm pool', cur, `t.b${i}.p1`, pbuf, P, 64, 256, { half: h });
-      op('T groupnorm pool', th(gnStatsCode, h), { 0: pbuf, 2: st, 3: uni([P]) }, 4);
+      gemm('T groupnorm pool', cur, `t.b${i}.p1`, t1, P, 64, 256, { half: h });
+      op('T groupnorm pool', th(gnStatsCode, h), { 0: t1, 2: st, 3: uni([P]) }, 4, 1, 1, 'y');
       op(
         'T groupnorm pool',
         th(gnNormCode, h),
-        { 0: st, 1: W(`t.b${i}.gnw`), 2: pbuf, 3: uni([P * 256]), 4: W(`t.b${i}.gnb`) },
+        { 0: st, 1: W(`t.b${i}.gnw`), 2: t1, 3: uni([P * 256]), 4: W(`t.b${i}.gnb`) },
         Math.ceil((P * 256) / 256),
+        1,
+        1,
+        'y',
       );
-      gemm('T groupnorm pool', pbuf, `t.b${i}.p2`, cur, P, 256, 64, { resid: true, half: h });
+      gemm('T groupnorm pool', t1, `t.b${i}.p2`, cur, P, 256, 64, { resid: true, half: h });
     }
     conv3(
       k,
@@ -1332,7 +1658,7 @@ export async function createFastGAN(
       res *= 2;
     }
   }
-  const img = buf(256 * 256 * 3);
+  const img = sharedImg;
   conv3(
     'T conv 256²',
     cur,
@@ -1347,8 +1673,7 @@ export async function createFastGAN(
   );
   // Stage heads (lab.js: stageheads.json): a decode to an earlier stage runs TAEF2's ops up to that stage's end, then
   // its head, a 5x5 conv of the stage's 64 features to RGB, fitted by least squares against the full decode shrunk to
-  // that size. Each head is an op outside the list (a full decode never runs it), with its own FP32 image; its
-  // weights stay FP32 whatever the activations are. stages[res] = { end, img, op }.
+  // that size. Each head shares the single RGB output buffer (only one stage ever runs at a time); weights stay FP32.
   const stages = {};
   for (const [r, hd] of Object.entries(heads || {})) {
     const e = ends[r],
@@ -1360,21 +1685,26 @@ export async function createFastGAN(
       for (let t = 0; t < n; t++)
         for (let c = 0; c < 3; c++) w[(t * 64 + ci) * 3 + c] = hd.w[ci * n + t][c];
     const wb = buf(w.length),
-      bb = buf(3),
-      out = buf(+r * +r * 3);
+      bb = buf(3);
     device.queue.writeBuffer(wb, 0, w);
     device.queue.writeBuffer(bb, 0, new Float32Array(hd.b));
     const o = make(
       `T head ${r}²`,
       th(convRGBCode(K, 'fp32'), h),
-      { 0: e.feat, 1: wb, 2: out, 3: uni([+r, +r, 64, 3]), 4: bb },
+      { 0: e.feat, 1: wb, 2: img, 3: uni([+r, +r, 64, 3]), 4: bb },
       (r / 8) * (r / 8),
+      1,
+      1,
+      'z',
     );
-    stages[r] = { end: e.end, img: out, op: o };
+    o.maxBatch = +r >= 256 ? BF : +r >= 128 ? BM : B;
+    stages[r] = { end: e.end, img, op: o };
   }
 
+  const midStart = ends[64] ? ends[64].end : nG,
+    fullStart = ends[128] ? ends[128].end : nG;
   await ready();
-  return finish({ nG, lat, img, setInputs, stages });
+  return finish({ nG, midStart, fullStart, lat, lat16, expandOp, img, setInputs, setInputsBatch, stages });
 
   // Runs in the background once the network is returned; until it finishes, grouped convs use the default tiling.
   // Compiles the candidate tilings, times each on the first grouped conv of each map size (several dispatches per pass,
@@ -1387,7 +1717,8 @@ export async function createFastGAN(
     const sizes = [...new Set(gTune.map((e) => e.res))];
     if (!sizes.length) return;
     const dead = () => !owned.length; // destroy() ran: the buffers are gone
-    const ts = device.features.has('timestamp-query');
+    const ts = device.features.has('timestamp-query'),
+      tuneB = B > 1 ? Math.min(B, 4) : 1;
     const qs = ts && device.createQuerySet({ type: 'timestamp', count: 2 });
     const qb =
       ts &&
@@ -1399,6 +1730,7 @@ export async function createFastGAN(
       ts &&
       device.createBuffer({ size: 16, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     const time = async (c, wy, reps) => {
+      if (dead()) return Infinity;
       const enc = device.createCommandEncoder();
       const pass = enc.beginComputePass(
         ts
@@ -1413,7 +1745,7 @@ export async function createFastGAN(
       );
       pass.setPipeline(c.p);
       pass.setBindGroup(0, c.bg);
-      for (let k = 0; k < reps; k++) pass.dispatchWorkgroups(c.wx, wy);
+      for (let k = 0; k < reps; k++) pass.dispatchWorkgroups(c.wx, wy, tuneB);
       pass.end();
       if (ts) {
         enc.resolveQuerySet(qs, 0, 2, qb, 0);
@@ -1426,38 +1758,50 @@ export async function createFastGAN(
         return performance.now() - t0;
       }
       await qr.mapAsync(GPUMapMode.READ);
-      const t = new BigInt64Array(qr.getMappedRange().slice(0));
-      qr.unmap();
-      return Number(t[1] - t[0]);
+      let t;
+      try {
+        t = new BigUint64Array(qr.getMappedRange().slice(0));
+      } finally {
+        qr.unmap();
+      }
+      return t[1] > t[0] ? Number(t[1] - t[0]) : Infinity;
     };
     try {
       for (const res of sizes) {
+        if (dead()) return;
         const list = gTune.filter((e) => e.res === res),
           { o, binds, n } = list[0],
           P = res * res;
-        const out = device.createBuffer({ size: n * 4, usage: GPUBufferUsage.STORAGE });
-        const runs = await Promise.all(
-          gconvCands(res).map(async (g) => {
-            const p = await pipe(th(gconvVCode(g, gh), gh));
-            return { p, bg: bind(p, { ...binds, 2: out }), wx: P / (g.TW * g.TH) };
-          }),
-        );
-        const reps = Math.max(4, (ts ? 8192 : 16384) / P),
-          best = runs.map(() => Infinity); // a few ms per measurement
-        for (let r = 0; r < 3 && !dead(); r++)
-          for (const [i, c] of runs.entries())
-            if (!dead()) best[i] = Math.min(best[i], await time(c, o.wy, reps));
-        out.destroy();
-        if (dead()) return;
-        const k = best.indexOf(Math.min(...best));
-        for (const e of list) {
-          e.o.p = runs[k].p;
-          e.o.bg = bind(runs[k].p, e.binds);
-          e.o.wx = runs[k].wx;
+        const out = device.createBuffer({ size: n * tuneB * gB, usage: GPUBufferUsage.STORAGE });
+        try {
+          const runs = await Promise.all(
+            gconvCands(res).map(async (g) => {
+              const p = await pipe(th(gconvVCode(g, gh), gh));
+              if (dead()) return null;
+              return { p, bg: bind(p, { ...binds, 2: out }), wx: P / (g.TW * g.TH) };
+            }),
+          );
+          if (dead() || runs.some((r) => !r)) return;
+          const reps = Math.max(2, Math.round((ts ? 8192 : 16384) / (P * tuneB))),
+            best = runs.map(() => Infinity); // a few ms per measurement
+          for (let r = 0; r < 3 && !dead(); r++)
+            for (const [i, c] of runs.entries())
+              if (!dead()) best[i] = Math.min(best[i], await time(c, o.wy, reps));
+          if (dead()) return;
+          const minT = Math.min(...best);
+          if (!Number.isFinite(minT)) continue;
+          const k = best.indexOf(minT);
+          for (const e of list) {
+            e.o.p = runs[k].p;
+            e.o.bg = bind(runs[k].p, e.binds);
+            e.o.wx = runs[k].wx;
+          }
+          gSaved[res] = k;
+        } finally {
+          out.destroy();
         }
-        gSaved[res] = k;
       }
-      gconvSave(gKey, gSaved);
+      if (Object.keys(gSaved).length) gconvSave(gKey, gSaved);
     } finally {
       if (ts) {
         qs.destroy();
@@ -1467,19 +1811,37 @@ export async function createFastGAN(
     }
   }
 
-  function encode(enc, upTo, querySet, from = 0, timestampWrites) {
+  function encode(
+    enc,
+    upTo,
+    querySet,
+    from = 0,
+    timestampWrites,
+    batch = 1,
+    midStart = ops.length,
+    fullStart = ops.length,
+    extraOp = null,
+  ) {
+    const cap = Math.min(upTo > fullStart ? BF : upTo > midStart ? BM : B, extraOp?.maxBatch ?? B);
+    if (batch < 1 || batch > cap) throw new Error(`batch size ${batch} exceeds limit ${cap}`);
+    const dispatch = (pass, o) => {
+      pass.setPipeline(o.p);
+      pass.setBindGroup(0, o.bgs ? o.bgs[batch] : o.bg);
+      pass.dispatchWorkgroups(
+        o.ba === 'x' ? o.wx * batch : o.wx,
+        o.wyb ? o.wyb[batch] : o.ba === 'y' ? o.wy * batch : o.wy,
+        o.ba === 'z' ? o.wz * batch : o.wz,
+      );
+    };
     // timestampWrites: the one pass's own stamps (lab.js: a fence)
     if (!querySet) {
       const pass = enc.beginComputePass(timestampWrites ? { timestampWrites } : undefined);
-      for (const o of ops.slice(from, upTo)) {
-        pass.setPipeline(o.p);
-        pass.setBindGroup(0, o.bg);
-        pass.dispatchWorkgroups(o.wx, o.wy, o.wz);
-      }
+      for (let i = from; i < upTo; i++) dispatch(pass, ops[i]);
+      if (extraOp) dispatch(pass, extraOp);
       pass.end();
     } else {
       // one pass per op, timestamped, for profiling
-      ops.slice(from, upTo).forEach((o, k) => {
+      for (let i = from, k = 0; i < upTo; i++, k++) {
         const pass = enc.beginComputePass({
           timestampWrites: {
             querySet,
@@ -1487,15 +1849,24 @@ export async function createFastGAN(
             endOfPassWriteIndex: 2 * k + 1,
           },
         });
-        pass.setPipeline(o.p);
-        pass.setBindGroup(0, o.bg);
-        pass.dispatchWorkgroups(o.wx, o.wy, o.wz);
+        dispatch(pass, ops[i]);
         pass.end();
-      });
+      }
     }
   }
   // Shared tail for both model types (function declarations are hoisted, so the FFHQ early return can use it).
-  function finish({ nG, lat, img, setInputs, stages = {} }) {
+  function finish({
+    nG,
+    midStart = ops.length,
+    fullStart = ops.length,
+    lat,
+    lat16 = null,
+    expandOp = null,
+    img,
+    setInputs,
+    setInputsBatch,
+    stages = {},
+  }) {
     const drawCode = `
   @group(0) @binding(0) var<storage, read> I: array<f32>;
   @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
@@ -1510,23 +1881,33 @@ export async function createFastGAN(
       ops,
       nG,
       lat,
+      lat16,
       img,
+      maxBatch: B,
+      maxMidBatch: BM,
+      maxFullBatch: BF,
       setInputs,
-      // A decode to a stage (32, 64 or 128 px, when its head was given): ops [nG, end) and then head(enc, res), which
-      // writes that stage's FP32 RGB image to img. null for a stage without one.
+      setInputsBatch,
+      // Expand B FP16 latents copied into lat16 into FP32 lat (when gHalf is on).
+      expandLatent(enc, batch = 1) {
+        if (!expandOp) return;
+        if (batch < 1 || batch > B) throw new Error(`batch size ${batch} exceeds maxBatch ${B}`);
+        const pass = enc.beginComputePass();
+        pass.setPipeline(expandOp.p);
+        pass.setBindGroup(0, expandOp.bg);
+        pass.dispatchWorkgroups(expandOp.wx, batch, 1);
+        pass.end();
+      },
+      // A decode to a stage (32, 64 or 128 px, when its head was given): ops [nG, end) and then head(enc, batch), which
+      // writes that stage's FP32 RGB image to img. op is also exposed so encodeOps can fuse it into the final pass.
       stage: (r) =>
         stages[r]
           ? {
               end: stages[r].end,
               img: stages[r].img,
-              head(enc) {
-                const o = stages[r].op,
-                  pass = enc.beginComputePass();
-                pass.setPipeline(o.p);
-                pass.setBindGroup(0, o.bg);
-                pass.dispatchWorkgroups(o.wx);
-                pass.end();
-              },
+              op: stages[r].op,
+              head: (enc, batch = 1, timestampWrites) =>
+                encode(enc, 0, null, 0, timestampWrites, batch, midStart, fullStart, stages[r].op),
             }
           : null,
       // Grouped-conv tiling per map size, e.g. '8²:8x8/4px 16²:8x8/8px 32²:16x4/16px', and a promise that resolves once
@@ -1577,14 +1958,14 @@ export async function createFastGAN(
         };
       },
       // ops [from, upTo): run(nG) is the generator alone; run(ops.length, null, nG) decodes whatever is in lat.
-      run(upTo = ops.length, querySet = null, from = 0) {
+      run(upTo = ops.length, querySet = null, from = 0, batch = 1) {
         const enc = device.createCommandEncoder();
-        encode(enc, upTo, querySet, from);
+        encode(enc, upTo, querySet, from, undefined, batch, midStart, fullStart);
         return enc;
       },
-      encodeOps(enc, from, upTo, timestampWrites) {
-        encode(enc, upTo, null, from, timestampWrites);
-      }, // ops [from, upTo) into an existing encoder, as one pass
+      encodeOps(enc, from, upTo, timestampWrites, batch = 1, extraOp = null) {
+        encode(enc, upTo, null, from, timestampWrites, batch, midStart, fullStart, extraOp);
+      }, // ops [from, upTo) (+ optional stage head) into an existing encoder, as one pass
       destroy() {
         for (const b of owned) b.destroy();
         owned.length = 0;
@@ -1594,15 +1975,24 @@ export async function createFastGAN(
           size: n * 4,
           usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
         });
-        const enc = device.createCommandEncoder();
-        enc.copyBufferToBuffer(b, 0, s, 0, n * 4);
-        device.queue.submit([enc.finish()]);
-        await s.mapAsync(GPUMapMode.READ);
-        const out = new Float32Array(s.getMappedRange().slice(0));
-        s.unmap();
-        s.destroy();
-        return out;
+        try {
+          const enc = device.createCommandEncoder();
+          enc.copyBufferToBuffer(b, 0, s, 0, n * 4);
+          device.queue.submit([enc.finish()]);
+          await s.mapAsync(GPUMapMode.READ);
+          try {
+            return new Float32Array(s.getMappedRange().slice(0));
+          } finally {
+            s.unmap();
+          }
+        } finally {
+          s.destroy();
+        }
       },
     };
+  }
+  } catch (e) {
+    cleanup();
+    throw e;
   }
 }

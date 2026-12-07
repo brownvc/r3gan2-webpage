@@ -374,6 +374,30 @@ const tests = {
       Math.abs(wm.reduce((s, [, x]) => s + x, 0) - 1) < 1e-6 && wm[0][1] > w0[0][1] && wm[0][1] < 1,
       `halfway to an anchor its weight lies between: ${w0[0][1]} < ${wm[0][1]} < 1`,
     );
+    // smooth across coarse triangle boundaries in every direction (including span = 1 and span = 2)
+    for (const [lvl, alvl] of [
+      [5, 5],
+      [5, 4],
+      [5, 3],
+    ]) {
+      const gm = geodesic(lvl, alvl),
+        nb = neighbours(gm);
+      for (let u = 0; u < gm.n; u += 41) {
+        const cu = vec(gm.centres, u);
+        for (let t = 0; t < 6; t++) {
+          const j = nb[6 * u + t];
+          if (j < 0) continue;
+          const cj = vec(gm.centres, j),
+            pt = unit([0, 1, 2].map((k) => 0.7 * cu[k] + 0.3 * cj[k])),
+            ww = anchorWeights(gm, u, pt, nb),
+            r = unit([0, 1, 2].map((k) => ww.reduce((s, [aa, x]) => s + x * gm.centres[3 * aa + k], 0)));
+          assert.ok(
+            Math.acos(Math.min(1, dot(r, pt))) < 1e-4,
+            `lvl ${lvl}/${alvl} cell ${u} -> ${j}: anchorWeights jumped`,
+          );
+        }
+      }
+    }
   },
   anchorLevels() {
     // Morphing's stops (map.html): anchors every 1, 2 or 8 cells are the tiling 0, 1 or 3 levels coarser
@@ -546,6 +570,165 @@ const tests = {
         `after a pan, cell ${c} moved`,
       );
   },
+  gridTargetsGeodesicSmooth() {
+    // on the real curved geodesic tiling at close zoom, panning across Voronoi centre-cell boundaries must stay
+    // sub-pixel smooth (no 10-30 px teleport when centreCell switches or boundary cells enter/leave)
+    const gs = geodesic(6),
+      nb = neighbours(gs),
+      bk = cellBuckets(gs.centres),
+      N = gs.n,
+      rad = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      const s = gs.cellStart[i],
+        k = gs.cellStart[i + 1] - s;
+      let r = 0;
+      for (let j = 0; j < k; j++) {
+        const q = 3 * (s + j);
+        r = Math.max(
+          r,
+          Math.hypot(
+            gs.corners[q] - gs.centres[3 * i],
+            gs.corners[q + 1] - gs.centres[3 * i + 1],
+            gs.corners[q + 2] - gs.centres[3 * i + 2],
+          ),
+        );
+      }
+      rad[i] = r;
+    }
+    const meanRad = rad.reduce((s, x) => s + x, 0) / N,
+      maxRad = rad.reduce((m, r) => Math.max(m, r), 0);
+    const W = 1600,
+      H = 900,
+      hw = W / 2,
+      hh = H / 2,
+      S = 260 / (2 * meanRad);
+    const mul = (A, B) =>
+      [0, 1, 2].flatMap((i) =>
+        [0, 1, 2].map((j) => A[3 * i] * B[j] + A[3 * i + 1] * B[3 + j] + A[3 * i + 2] * B[6 + j]),
+      );
+    let Rm = [1, 0, 0, 0, 1, 0, 0, 0, 1],
+      gst = {},
+      prevT = null,
+      prevCentre = -1,
+      switches = 0,
+      maxErr = 0;
+    const near = new Int32Array(N);
+    for (let f = 0; f < 220; f++) {
+      const ax = 4 / S,
+        ay = 1.4 / S,
+        cy = Math.cos(ax),
+        sy = Math.sin(ax),
+        cx = Math.cos(ay),
+        sx = Math.sin(ay);
+      Rm = mul(mul([1, 0, 0, 0, cx, -sx, 0, sx, cx], [cy, 0, sy, 0, 1, 0, -sy, 0, cy]), Rm);
+      const mgnMax = maxRad * S * 4,
+        nv = cellsNear(bk, Rm, Math.hypot(hw + mgnMax, hh + mgnMax) / S, near, false),
+        vis = [],
+        vpos = new Map();
+      let best = -2,
+        centreCell = -1;
+      for (let t = 0, e = nv < 0 ? N : nv; t < e; t++) {
+        const i = nv < 0 ? t : near[t],
+          x = gs.centres[3 * i],
+          y = gs.centres[3 * i + 1],
+          z = gs.centres[3 * i + 2],
+          vz = Rm[6] * x + Rm[7] * y + Rm[8] * z;
+        if (vz <= 0) continue;
+        const vx = (Rm[0] * x + Rm[1] * y + Rm[2] * z) * S,
+          vy = (Rm[3] * x + Rm[4] * y + Rm[5] * z) * S,
+          mgn = rad[i] * S * 4;
+        if (Math.abs(vx) > hw + mgn || Math.abs(vy) > hh + mgn) continue;
+        vis.push(i);
+        vpos.set(i, [vx, vy]);
+        if (vz > best) {
+          best = vz;
+          centreCell = i;
+        }
+      }
+      const tg = gridTargets(vis, vpos, nb, gst, centreCell, [
+        hw + 0.5 * mgnMax,
+        hh + 0.5 * mgnMax,
+      ]);
+      const th = Math.atan2(gst.e1[1], gst.e1[0]);
+      let rc = 1,
+        rs = 0;
+      if (Math.abs(th) > 1e-4) {
+        const a = -th * 0.2;
+        rc = Math.cos(a);
+        rs = Math.sin(a);
+        Rm = mul([rc, -rs, 0, rs, rc, 0, 0, 0, 1], Rm);
+      }
+      const curT = new Map();
+      for (const [id, v] of tg) {
+        const vp = vpos.get(id);
+        curT.set(id, [
+          rc * v.T[0] - rs * v.T[1],
+          rs * v.T[0] + rc * v.T[1],
+          rc * vp[0] - rs * vp[1],
+          rs * vp[0] + rc * vp[1],
+          v.w,
+        ]);
+      }
+      if (prevT && f > 25) {
+        if (centreCell !== prevCentre) switches++;
+        for (const [id, cur] of curT) {
+          const pre = prevT.get(id);
+          if (!pre || !cur[4] || !pre[4]) continue;
+          if (Math.abs(cur[0]) > hw || Math.abs(cur[1]) > hh) continue;
+          const err = Math.hypot(cur[0] - pre[0] - (cur[2] - pre[2]), cur[1] - pre[1] - (cur[3] - pre[3]));
+          if (err > maxErr) maxErr = err;
+        }
+      }
+      prevT = curT;
+      prevCentre = centreCell;
+    }
+    assert.ok(switches >= 4, `expected centre-cell switches during pan, got ${switches}`);
+    assert.ok(maxErr < 1.0, `geodesic grid jitter too large across cell switches: ${maxErr.toFixed(2)} px`);
+    // Also exercise panning across a pentagon (5-neighbour defect triggers claim > 1 exclusion with w=0)
+    const pent = Array.from({ length: gs.n }, (_, i) => i).find((i) => nb[6 * i + 5] < 0);
+    assert.ok(pent !== undefined, 'geodesic(6) has pentagons');
+    const pc = vec(gs.centres, pent),
+      px0 = unit(cross(Math.abs(pc[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0], pc)),
+      mgnMax = maxRad * S * 4,
+      pst = {};
+    let pRm = [...px0, ...cross(pc, px0), ...pc],
+      sawExcluded = false;
+    // Start a few cells left of the pentagon and pan straight across it
+    const a0 = -200 / S;
+    pRm = mul([Math.cos(a0), 0, Math.sin(a0), 0, 1, 0, -Math.sin(a0), 0, Math.cos(a0)], pRm);
+    for (let f = 0; f < 40; f++) {
+      const a = 10 / S;
+      pRm = mul([Math.cos(a), 0, Math.sin(a), 0, 1, 0, -Math.sin(a), 0, Math.cos(a)], pRm);
+      const pvis = [],
+        pvpos = new Map();
+      let best = -2,
+        c0 = -1;
+      for (let i = 0; i < gs.n; i++) {
+        const cx = gs.centres[3 * i],
+          cy = gs.centres[3 * i + 1],
+          cz = gs.centres[3 * i + 2],
+          vz = pRm[6] * cx + pRm[7] * cy + pRm[8] * cz;
+        if (vz <= 0) continue;
+        const vx = (pRm[0] * cx + pRm[1] * cy + pRm[2] * cz) * S,
+          vy = (pRm[3] * cx + pRm[4] * cy + pRm[5] * cz) * S;
+        if (Math.abs(vx) > hw + mgnMax || Math.abs(vy) > hh + mgnMax) continue;
+        pvis.push(i);
+        pvpos.set(i, [vx, vy]);
+        if (vz > best) {
+          best = vz;
+          c0 = i;
+        }
+      }
+      const ptg = gridTargets(pvis, pvpos, nb, pst, c0, [hw + 0.5 * mgnMax, hh + 0.5 * mgnMax]);
+      assert.ok(
+        ptg.size === pvis.length &&
+          [...ptg.values()].every((v) => Number.isFinite(v.T[0]) && Number.isFinite(v.T[1])),
+        'pentagon pan gridTargets stays finite',
+      );
+      if ([...ptg.values()].some((v) => v.w === 0)) sawExcluded = true;
+    }
+    assert.ok(sawExcluded, 'panning across pentagon exercises claim > 1 exclusion (w=0)');
+  },
   tierFor() {
     // a resolution tier is used only while the cells in view fit in it, or tiles would be remade forever
     const C = [Infinity, 8192, 512],
@@ -672,7 +855,8 @@ const tests = {
           Math.abs(dot(Rm.slice(3, 6), p) * S) <= H / 2 + m
         );
       };
-      const n = cellsNear(B, Rm, Math.hypot(W / 2 + m, H / 2 + m) / S, list);
+      const rLim = Math.hypot(W / 2 + m, H / 2 + m) / S;
+      const n = cellsNear(B, Rm, rLim, list);
       const got = (
         n < 0 ? Array.from({ length: N }, (_, i) => i) : Array.from(list.subarray(0, n))
       ).filter(shows);
@@ -681,6 +865,16 @@ const tests = {
         Array.from({ length: N }, (_, i) => i).filter(shows),
         `view ${k}: the cull lost or reordered cells`,
       );
+      if (n >= 0 && k < 20) {
+        const listU = new Int32Array(N);
+        const nu = cellsNear(B, Rm, rLim, listU, false);
+        assert.equal(nu, n, `view ${k}: unsorted cellsNear count mismatch`);
+        assert.deepEqual(
+          Array.from(listU.subarray(0, nu)).sort((a, b) => a - b),
+          Array.from(list.subarray(0, n)),
+          `view ${k}: unsorted cellsNear set mismatch`,
+        );
+      }
       if (n >= 0 && got.length < 100) {
         visited += n;
         close += got.length;

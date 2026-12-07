@@ -694,4 +694,155 @@ const many = (kind, n) => Array.from({ length: n }, () => kind);
   assert.equal(timers, 1);
 }
 
+// probe ack records its reporting delay before adjusting drainAt, so submits queued right behind it do not stall
+{
+  const w = world();
+  w.gpuWork('a', [4, 4, 4, 4, 4]);
+  assert.equal(w.sent(), 3); // 12 ms queued at t = 1000
+  w.advance(54); // submit 0 (idle probe) ack arrives 50 ms late (4 ms GPU + 50 ms delay)
+  await w.slice();
+  // submits 1 and 2 finished at t = 1012, well before t = 1054; with delay recorded first, ahead() is 0 and next submits go
+  assert.equal(w.sent(), 5, 'probe ack did not add phantom reporting-delay backlog to drainAt');
+}
+
+// first frame(t) with t < 1000 does not count as a slow frame
+{
+  let t = 500;
+  const s = createSched({ now: () => t, timer: () => {} });
+  s.moved();
+  s.frame(t);
+  assert.equal(s.stats.slowFrames, 0);
+}
+
+// armed2 reschedules earlier when a priority-0 frame raises the budget
+{
+  const w = world();
+  w.s.moved(); // budget 0
+  w.gpuWork('tile', [10, 4], { kind: 'image', priority: 1 });
+  assert.equal(w.sent(), 1); // waits 10 ms for tile[0]
+  w.advance(1); // 9 ms left on tile[0]
+  w.gpuWork('path', [4], { kind: 'image', priority: 0 }); // raises budget to 12: fits when ahead = 8 (wait 1 ms, not 9)
+  w.advance(1);
+  assert.equal(w.sent(), 2, 'earlier wakeup fired once budget rose for priority-0 frame');
+}
+
+// smoothMove: starts warm for clean frames (capped by display interval), keeps level across clean moves, backs off on slow frames
+{
+  const w = world({ smoothMove: true, MOVE_MS: 160 });
+  w.frames(20, 6.94); // 144 Hz display interval
+  w.s.moved();
+  assert.ok(w.s.budget > 2.5 && w.s.budget < 6.94, `144 Hz smoothMove budget starts warm and under one frame: ${w.s.budget}`);
+  for (let i = 0; i < 40; i++) {
+    w.s.moved();
+    w.frames(1, 6.94);
+  }
+  const hi = w.s.level;
+  assert.ok(hi > 0.7 && w.s.budget < 6.94, `clean 144 Hz moves climb while staying under display interval: lvl=${hi} bud=${w.s.budget}`);
+  w.advance(500);
+  assert.equal(w.s.state, 'touched');
+  w.s.moved();
+  assert.ok(w.s.level >= 0.65, `new move after clean frames stays warm (no drop to 0): ${w.s.level}`);
+  // slow frames immediately halve level and mark hadSlowMove so next move also starts lower
+  const moveFrames = (n, gap) => {
+    for (let i = 0; i < n; i++) {
+      w.s.moved();
+      w.frames(1, gap);
+    }
+  };
+  for (let k = 0; k < 3; k++) {
+    moveFrames(3, 25);
+    moveFrames(30, 6.94);
+  }
+  const low = w.s.level;
+  assert.ok(low < hi, `slow frames still back off smoothMove: ${hi} -> ${low}`);
+  w.advance(500);
+  w.s.moved();
+  assert.ok(w.s.level <= low / 2 + 1e-9, `new move after slow frames halves level: ${low} -> ${w.s.level}`);
+  // Drive level to 0, then one clean window (level=0.2) must NOT snap next move straight back to 0.8
+  for (let k = 0; k < 6; k++) {
+    moveFrames(3, 25);
+    moveFrames(30, 6.94);
+  }
+  assert.equal(w.s.level, 0, 'repeated stutter drops level to 0');
+  moveFrames(40, 6.94); // one clean window -> level = 0.2 (< 0.6)
+  assert.ok(w.s.level > 0 && w.s.level < 0.6, `single clean window climbs gently: ${w.s.level}`);
+  w.advance(500);
+  w.s.moved();
+  assert.ok(w.s.level < 0.25, `next move does not snap to 0.8 while hadSlowMove still active: ${w.s.level}`);
+}
+
+// drainAt clamps when queued hits 0 (genuine early-ack test) + busy startup frames do not miscalibrate interval
+{
+  const w = world({ smoothMove: true });
+  w.gpuWork('early', [10]); // drainAt = now + 10
+  w.advance(2); // early ack at +2 ms (8 ms before estimated drainAt)
+  await w.slice();
+  assert.equal(w.s.queued, 0);
+  w.gpuWork('next', [4]); // with clamp: drainAt = now + 4; without clamp: drainAt = now + 12
+  w.advance(4);
+  assert.equal(w.s.ahead, 0, 'drainAt clamped on early empty queue so next work ahead() reaches 0 on time');
+  await w.slice();
+  // Busy 45 ms startup frames must NOT pull display interval to 34 ms
+  w.gpuWork('busy', [8, 8, 8, 8]);
+  w.frames(15, 45);
+  assert.ok(w.s.stats.interval < 20, `busy 45 ms frames did not pollute display interval: ${w.s.stats.interval}`);
+  w.advance(40);
+  while (w.s.queued > 0) await w.slice();
+  w.frames(20, 6.94);
+  assert.ok(w.s.stats.interval < 8, `clean idle frames calibrate 144 Hz interval: ${w.s.stats.interval}`);
+}
+
+// batchCeil halves to clean power-of-two on sustained slow active frames and recovers after 1 s of clean active frames
+{
+  const w = world({ smoothMove: true });
+  w.frames(20, 16.67); // calibrate 60 Hz idle interval
+  w.gpuWork('heavy', [4, 4, 4, 4, 4, 4, 4, 4]);
+  w.s.noteBatch(10); // non-power-of-two tail batch
+  w.frames(4, 50); // 4 slow frames (> 36 ms & > 2.5x interval) spanning 200 ms
+  w.frames(7, 50); // past 500 ms window -> halves pow2(10)=8 -> 4
+  assert.equal(w.s.batchCeil, 4, `batchCeil halved to clean power of two (got ${w.s.batchCeil})`);
+  w.frames(70, 16.67); // > 1000 ms clean active frames -> recovers 4 -> 8
+  assert.equal(w.s.batchCeil, 8, `batchCeil recovered cleanly after 1 s (got ${w.s.batchCeil})`);
+}
+
+// moving stutter halves batchCeil on the very first 250 ms window (level 0.8 -> 0.4) instead of waiting 1+ s
+{
+  const w = world({ smoothMove: true });
+  w.frames(20, 16.67);
+  w.gpuWork('heavy', [4, 4, 4, 4, 4, 4, 4, 4]);
+  w.s.noteBatch(16);
+  for (let i = 0; i < 6; i++) {
+    w.s.moved();
+    w.frames(1, 50); // 6 x 50 ms = 300 ms (> 250 ms window) of slow moving frames
+  }
+  assert.equal(w.s.batchCeil, 8, `moving stutter halved batchCeil in first 250 ms window (got ${w.s.batchCeil})`);
+}
+
+// busy 33 ms startup frames must not poison interval from 60 Hz to 30 Hz, and lowPower (setFastMove(false))
+// keeps strictly 1 short unacknowledged slice in flight while moving at level 0 even under 25 ms reporting delay
+{
+  const w = world({ smoothMove: true });
+  w.gpuWork('boot', [4, 4, 4, 4, 4, 4, 4, 4]);
+  w.frames(15, 33.3); // busy startup stutter < 40 ms must NOT calibrate interval to 33.3 ms
+  assert.ok(w.s.stats.interval < 18, `busy 33 ms startup frames did not poison 60 Hz interval: ${w.s.stats.interval}`);
+  while (w.s.queued > 0) await w.slice();
+  w.frames(15, 16.67); // true GPU-idle frames calibrate 60 Hz
+  // Measure a 25 ms reporting delay while still
+  w.gpuWork('probe', [2]);
+  w.advance(27);
+  await w.slice();
+  // Switch to laptop / !fastGPU mode
+  w.s.setFastMove(false);
+  assert.equal(w.s.level, 0, 'lowPower laptop mode starts moving at level 0');
+  assert.ok(w.s.budget <= 8, `lowPower still budget capped (got ${w.s.budget})`);
+  w.s.moved();
+  assert.equal(w.s.budget, 0, 'lowPower moving starts at budget 0');
+  w.gpuWork('pan', [2.5, 2.5, 2.5, 2.5]);
+  assert.equal(w.sent('pan'), 1, 'lowPower moving sends 1 slice');
+  w.advance(10); // ahead() drops to 0, delay() is 25 ms, but slice 1 is NOT acknowledged yet
+  assert.equal(w.sent('pan'), 1, 'lowPower moving does not stack unacknowledged slices while slice 1 is in flight');
+  await w.slice('pan');
+  assert.equal(w.sent('pan'), 2, 'acknowledging slice 1 immediately releases slice 2');
+}
+
 console.log('sched.js: all checks passed');

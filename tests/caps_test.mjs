@@ -297,4 +297,31 @@ assert.equal(createCaps(desktop, adapter(), fakeDevice(4096)).can('glevel8').ok,
   assert.equal(C.noFit('l'), false); // no storage: no memory, no error
 }
 
+// error-scope balance: fit() pops both scopes synchronously for sync make() and room() cleans up on throw/fractional sizes
+{
+  let depth = 0,
+    maxDepth = 0;
+  const scopedDev = {
+    limits: { maxBufferSize: 256 * 2 ** 20, maxTextureDimension2D: 8192, maxTextureArrayLayers: 256 },
+    pushErrorScope() {
+      depth++;
+      maxDepth = Math.max(maxDepth, depth);
+    },
+    popErrorScope() {
+      depth--;
+      return Promise.resolve(null);
+    },
+    createBuffer({ size }) {
+      assert.equal(Number.isInteger(size) && size > 0, true, `buffer size ${size}`);
+      return { destroy() {} };
+    },
+  };
+  const c = createCaps(desktop, adapter(), scopedDev, FEATS);
+  const p = c.fit([{ mib: 10, make: () => ({}) }], () => {});
+  assert.equal(depth, 0, 'sync make() pops both error scopes before awaiting');
+  await p;
+  assert.equal(await c.room(0.3), true);
+  assert.equal(depth, 0);
+}
+
 console.log('caps.js: all checks passed');

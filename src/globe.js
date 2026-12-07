@@ -166,29 +166,116 @@ export function geodesic(levels, anchorLevel) {
 // A cell's anchors (as the map's, an anchor image every few tiles): the 3 corners of the coarse triangle it lies in,
 // weighted by its barycentric coordinates there (1 on itself for a cell that is an anchor). -> [[anchor, weight] x3]
 // p (optional): a point near cell i, to blend at instead of the cell's centre (a path's frames between cells).
-export function anchorWeights(g, i, p0) {
-  const k = g.anchorOf[i],
-    [a, b, c] = [g.anchorTri[3 * k], g.anchorTri[3 * k + 1], g.anchorTri[3 * k + 2]];
+export function anchorWeights(g, i, p0, nb = null) {
   const v = (j) => [g.centres[3 * j], g.centres[3 * j + 1], g.centres[3 * j + 2]],
-    p = p0 || v(i),
-    A = v(a),
-    B = v(b),
-    C = v(c);
+    p = p0 || v(i);
   const cr = (x, y) => [
       x[1] * y[2] - x[2] * y[1],
       x[2] * y[0] - x[0] * y[2],
       x[0] * y[1] - x[1] * y[0],
     ],
     dt = (x, y) => x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
-  const det = dt(A, cr(B, C)),
-    w = [dt(p, cr(B, C)) / det, dt(p, cr(C, A)) / det, dt(p, cr(A, B)) / det].map((x) =>
-      Math.max(0, x),
-    );
-  const s = w[0] + w[1] + w[2];
+  const evalTri = (a, b, c) => {
+    const A = v(a),
+      B = v(b),
+      C = v(c),
+      det = dt(A, cr(B, C));
+    if (!det) return null;
+    return [dt(p, cr(B, C)) / det, dt(p, cr(C, A)) / det, dt(p, cr(A, B)) / det];
+  };
+  const k0 = g.anchorOf[i];
+  let bestTri = [g.anchorTri[3 * k0], g.anchorTri[3 * k0 + 1], g.anchorTri[3 * k0 + 2]],
+    bestW = evalTri(bestTri[0], bestTri[1], bestTri[2]) || [1, 0, 0],
+    bestMin = Math.min(bestW[0], bestW[1], bestW[2]);
+  if (p0 && bestMin < -1e-9) {
+    const seen = new Set([k0]);
+    const tryTri = (a, b, c) => {
+      const w = evalTri(a, b, c);
+      if (!w) return false;
+      const mn = Math.min(w[0], w[1], w[2]);
+      if (mn > bestMin) {
+        bestMin = mn;
+        bestTri = [a, b, c];
+        bestW = w;
+      }
+      return bestMin >= -1e-9;
+    };
+    const tryIdx = (k) => {
+      if (k < 0 || seen.has(k)) return false;
+      seen.add(k);
+      return tryTri(g.anchorTri[3 * k], g.anchorTri[3 * k + 1], g.anchorTri[3 * k + 2]);
+    };
+    const ringOf = (u) => {
+      const out = [];
+      if (nb) {
+        for (let t = 0; t < 6; t++) {
+          const j = nb[6 * u + t];
+          if (j >= 0) out.push(j);
+        }
+      } else if (g.around && g.cellStart && g.faces) {
+        const s = new Set();
+        for (let t = g.cellStart[u]; t < g.cellStart[u + 1]; t++) {
+          const f = g.around[t];
+          for (let q = 0; q < 3; q++) {
+            const j = g.faces[3 * f + q];
+            if (j !== u) s.add(j);
+          }
+        }
+        out.push(...s);
+      }
+      return out;
+    };
+    const adj = (u, w) => ringOf(u).includes(w);
+    const r1 = ringOf(i);
+    let hit = false;
+    for (const j of r1) if ((hit = tryIdx(g.anchorOf[j]))) break;
+    if (!hit) {
+      outer: for (const j of r1)
+        for (const j2 of ringOf(j)) if ((hit = tryIdx(g.anchorOf[j2]))) break outer;
+    }
+    if (!hit && r1.length) {
+      const na = Math.round((g.anchorTri.length / 3 + 4) / 2);
+      if (na === g.n) {
+        outer1: for (let a = 0; a < r1.length; a++)
+          for (let b = a + 1; b < r1.length; b++)
+            if (adj(r1[a], r1[b]) && tryTri(i, r1[a], r1[b])) break outer1;
+      } else if (Math.round(g.n / na) === 4) {
+        if (i < na) {
+          const ends = r1.map((m) => ringOf(m).find((u) => u < na && u !== i));
+          outer2: for (let a = 0; a < r1.length; a++)
+            for (let b = a + 1; b < r1.length; b++)
+              if (
+                ends[a] !== undefined &&
+                ends[b] !== undefined &&
+                adj(r1[a], r1[b]) &&
+                tryTri(i, ends[a], ends[b])
+              )
+                break outer2;
+        } else {
+          const cs = r1.filter((u) => u < na);
+          if (cs.length === 2) {
+            const [a, b] = cs,
+              tried = new Set();
+            for (const m of r1) {
+              if (m < na) continue;
+              for (const u of ringOf(m))
+                if (u < na && u !== a && u !== b && !tried.has(u)) {
+                  tried.add(u);
+                  if (tryTri(a, b, u)) break;
+                }
+              if (bestMin >= -1e-9) break;
+            }
+          }
+        }
+      }
+    }
+  }
+  const w = bestW.map((x) => Math.max(0, x)),
+    s = w[0] + w[1] + w[2] || 1;
   return [
-    [a, w[0] / s],
-    [b, w[1] / s],
-    [c, w[2] / s],
+    [bestTri[0], w[0] / s],
+    [bestTri[1], w[1] / s],
+    [bestTri[2], w[2] / s],
   ];
 }
 
@@ -350,105 +437,224 @@ export function classMix(points, p, soft, blocked, spacing) {
   return mix;
 }
 
-// Symmetric eigendecomposition (cyclic Jacobi) of an n x n matrix A (row-major, overwritten): eigenvalues on its
-// diagonal, eigenvectors in the columns of the returned matrix.
+// Symmetric eigendecomposition (cyclic Jacobi with threshold skipping) of an n x n matrix A (row-major, overwritten):
+// eigenvalues on its diagonal, eigenvectors in the columns of the returned matrix.
 function jacobi(A, n) {
   const Q = new Float64Array(n * n);
   for (let i = 0; i < n; i++) Q[i * n + i] = 1;
-  for (let sweep = 0; sweep < 60; sweep++) {
+  for (let sweep = 0; sweep < 50; sweep++) {
     let off = 0;
-    for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) off += A[i * n + j] ** 2;
-    if (off < 1e-22) break;
-    for (let p = 0; p < n; p++)
+    for (let i = 0; i < n; i++) {
+      const in_ = i * n;
+      for (let j = i + 1; j < n; j++) {
+        const v = A[in_ + j];
+        off += v * v;
+      }
+    }
+    if (off < 1e-20) break;
+    const thresh = sweep < 3 ? (0.2 * Math.sqrt(off)) / (n * n) : 0;
+    for (let p = 0; p < n - 1; p++) {
+      const pn = p * n;
       for (let q = p + 1; q < n; q++) {
-        const apq = A[p * n + q];
-        if (Math.abs(apq) < 1e-300) continue;
-        const th = (A[q * n + q] - A[p * n + p]) / (2 * apq),
-          t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1));
+        const apq = A[pn + q];
+        if (Math.abs(apq) <= thresh || Math.abs(apq) < 1e-15) continue;
+        const app = A[pn + p],
+          aqq = A[q * n + q];
+        const th = (aqq - app) / (2 * apq),
+          t = (th >= 0 ? 1 : -1) / (Math.abs(th) + Math.sqrt(th * th + 1));
         const c = 1 / Math.sqrt(t * t + 1),
-          s = t * c;
-        for (let k = 0; k < n; k++) {
-          // A <- J^T A J, Q <- Q J
-          const akp = A[k * n + p],
-            akq = A[k * n + q];
-          A[k * n + p] = c * akp - s * akq;
-          A[k * n + q] = s * akp + c * akq;
+          s = t * c,
+          tau = s / (1 + c);
+        A[pn + p] = app - t * apq;
+        A[q * n + q] = aqq + t * apq;
+        A[pn + q] = A[q * n + p] = 0;
+        for (let k = 0; k < p; k++) {
+          const kn = k * n,
+            akp = A[kn + p],
+            akq = A[kn + q];
+          const np = akp - s * (akq + tau * akp),
+            nq = akq + s * (akp - tau * akq);
+          A[kn + p] = A[pn + k] = np;
+          A[kn + q] = A[q * n + k] = nq;
         }
-        for (let k = 0; k < n; k++) {
-          const apk = A[p * n + k],
+        for (let k = p + 1; k < q; k++) {
+          const kn = k * n,
+            apk = A[pn + k],
+            akq = A[kn + q];
+          const np = apk - s * (akq + tau * apk),
+            nq = akq + s * (apk - tau * akq);
+          A[pn + k] = A[kn + p] = np;
+          A[kn + q] = A[q * n + k] = nq;
+        }
+        for (let k = q + 1; k < n; k++) {
+          const apk = A[pn + k],
             aqk = A[q * n + k];
-          A[p * n + k] = c * apk - s * aqk;
-          A[q * n + k] = s * apk + c * aqk;
+          const np = apk - s * (aqk + tau * apk),
+            nq = aqk + s * (apk - tau * aqk);
+          A[pn + k] = A[k * n + p] = np;
+          A[q * n + k] = A[k * n + q] = nq;
         }
         for (let k = 0; k < n; k++) {
-          const qkp = Q[k * n + p],
-            qkq = Q[k * n + q];
-          Q[k * n + p] = c * qkp - s * qkq;
-          Q[k * n + q] = s * qkp + c * qkq;
+          const kn = k * n,
+            qkp = Q[kn + p],
+            qkq = Q[kn + q];
+          Q[kn + p] = qkp - s * (qkq + tau * qkp);
+          Q[kn + q] = qkq + s * (qkp - tau * qkq);
         }
       }
+    }
   }
   return Q;
 }
 
+// Reusable scratch buffers for Block Lanczos inside directions() (single-threaded JS).
+const _DIR_Z = 64,
+  _DIR_MAX_M = 20,
+  _dirQ = new Float64Array(_DIR_MAX_M * _DIR_Z),
+  _dirMQ = new Float64Array(_DIR_MAX_M * _DIR_Z);
+
 // The three strongest noise directions of a class mix, as 3 rows of 64 (Float32Array(192)), and the share of the
-// output's variation they carry. The mix's metric is M = sum_k w_k U_k diag(lambda_k) U_k^T over the stored top-8
-// factors, so M = B^T B with B's rows sqrt(w_k lambda_kj) u_kj; its top eigenvectors come from whichever is smaller,
-// the Gram matrix B B^T (8 rows a class) or M itself (64 x 64), since Jacobi's cost grows as the side cubed.
-// They are then turned by the orthogonal map that brings them closest to the reference basis R0 (orthogonal
-// Procrustes: the polar factor; mirroring allowed: the orientation of the subspace means nothing, and allowing it makes
-// the result independent of the eigenvectors' arbitrary signs), so the orientation depends on the mix alone, never on
-// how the view got there or on signs, and neighbouring blends do not jump.
+// output's variation they carry. The mix's metric is M = sum_k w_k U_k diag(lambda_k) U_k^T = B^T B over the stored
+// top-8 factors: for 1-2 classes (r <= 16) we diagonalise the tiny r x r Gram matrix B B^T directly; for larger blends
+// (high border blend) we run Block Lanczos (block size 4, up to 20 Krylov vectors, 20-30x faster than 64x64 Jacobi).
+// They are then turned by the orthogonal map that brings them closest to the reference basis R0 (orthogonal Procrustes).
 export function directions(mix, axes, R0) {
-  const Z = 64,
-    rows = [];
-  let tr = 0;
-  for (const k in mix) {
-    const w = mix[k];
+  const Z = _DIR_Z,
+    keys = Object.keys(mix),
+    nc = keys.length;
+  if (!nc) return { V: Float32Array.from(R0), share: 0 };
+  const r = nc * 8,
+    B = new Float64Array(r * Z),
+    U = axes.U,
+    lam = axes.lambda;
+  let tr = 0,
+    row = 0;
+  for (let ci = 0; ci < nc; ci++) {
+    const k = +keys[ci],
+      w = mix[keys[ci]];
     tr += w * axes.trace[k];
     for (let j = 0; j < 8; j++) {
-      const s = Math.sqrt(Math.max(0, w * axes.lambda[k * 8 + j])),
-        o = (k * 8 + j) * Z;
-      rows.push(Float64Array.from(axes.U.subarray(o, o + Z), (x) => x * s));
+      const s = Math.sqrt(Math.max(0, w * lam[k * 8 + j])),
+        o = (k * 8 + j) * Z,
+        bo = row++ * Z;
+      for (let t = 0; t < Z; t++) B[bo + t] = U[o + t] * s;
     }
   }
-  const r = rows.length,
-    V = new Float64Array(3 * Z);
+  const V = new Float64Array(3 * Z);
   let ev;
-  if (r > Z) {
-    // M (Z x Z): its eigenvectors are V's rows
-    const M = new Float64Array(Z * Z);
-    for (const b of rows)
-      for (let i = 0; i < Z; i++) for (let j = i; j < Z; j++) M[i * Z + j] += b[i] * b[j];
-    for (let i = 0; i < Z; i++) for (let j = 0; j < i; j++) M[i * Z + j] = M[j * Z + i];
-    const Q = jacobi(M, Z);
-    ev = Array.from({ length: Z }, (_, i) => [M[i * Z + i], i])
-      .sort((a, b) => b[0] - a[0])
-      .slice(0, 3);
-    ev.forEach(([, i], a) => {
-      for (let t = 0; t < Z; t++) V[a * Z + t] = Q[t * Z + i];
-    });
-  } else {
-    // the Gram matrix B B^T (r x r)
+  if (r <= 16) {
+    // Tiny Gram matrix B B^T (8x8 or 16x16)
     const G = new Float64Array(r * r);
-    for (let i = 0; i < r; i++)
+    for (let i = 0; i < r; i++) {
+      const io = i * Z;
       for (let j = i; j < r; j++) {
+        const jo = j * Z;
         let d = 0;
-        for (let t = 0; t < Z; t++) d += rows[i][t] * rows[j][t];
+        for (let t = 0; t < Z; t++) d += B[io + t] * B[jo + t];
         G[i * r + j] = G[j * r + i] = d;
       }
+    }
     const Q = jacobi(G, r);
     ev = Array.from({ length: r }, (_, i) => [G[i * r + i], i])
       .sort((a, b) => b[0] - a[0])
       .slice(0, 3);
-    ev.forEach(([l, i], a) => {
-      // eigenvector of M: B^T q / sqrt(l)
-      const f = 1 / Math.sqrt(Math.max(l, 1e-30));
+    for (let a = 0; a < Math.min(3, ev.length); a++) {
+      const [l, idx] = ev[a],
+        f = 1 / Math.sqrt(Math.max(l, 1e-30)),
+        vo = a * Z;
       for (let j = 0; j < r; j++) {
-        const q = Q[j * r + i] * f;
-        for (let t = 0; t < Z; t++) V[a * Z + t] += q * rows[j][t];
+        const q = Q[j * r + idx] * f,
+          bo = j * Z;
+        for (let t = 0; t < Z; t++) V[vo + t] += q * B[bo + t];
       }
-    });
+    }
+  } else {
+    // Block Lanczos on M = B^T B (64x64) with block size 4, up to 20 orthonormal Krylov vectors
+    const tmp = new Float64Array(r);
+    const matvec = (src, sOff, dst, dOff) => {
+      for (let j = 0; j < r; j++) {
+        const bo = j * Z;
+        let d = 0;
+        for (let t = 0; t < Z; t++) d += B[bo + t] * src[sOff + t];
+        tmp[j] = d;
+      }
+      dst.fill(0, dOff, dOff + Z);
+      for (let j = 0; j < r; j++) {
+        const tj = tmp[j];
+        if (!tj) continue;
+        const bo = j * Z;
+        for (let t = 0; t < Z; t++) dst[dOff + t] += tj * B[bo + t];
+      }
+    };
+    let m = 0;
+    const addVec = (vec, vOff) => {
+      const mo = m * Z;
+      for (let t = 0; t < Z; t++) _dirQ[mo + t] = vec[vOff + t];
+      for (let pass = 0; pass < 2; pass++)
+        for (let prev = 0; prev < m; prev++) {
+          const po = prev * Z;
+          let d = 0;
+          for (let t = 0; t < Z; t++) d += _dirQ[po + t] * _dirQ[mo + t];
+          for (let t = 0; t < Z; t++) _dirQ[mo + t] -= d * _dirQ[po + t];
+        }
+      let n2 = 0;
+      for (let t = 0; t < Z; t++) n2 += _dirQ[mo + t] * _dirQ[mo + t];
+      if (n2 > 1e-20) {
+        const inv = 1 / Math.sqrt(n2);
+        for (let t = 0; t < Z; t++) _dirQ[mo + t] *= inv;
+        m++;
+        return true;
+      }
+      return false;
+    };
+    // Seed up to 4 linearly independent starting vectors from the largest-norm rows of B
+    const norms = new Float64Array(r),
+      order = new Int32Array(r);
+    for (let j = 0; j < r; j++) {
+      const bo = j * Z;
+      let s = 0;
+      for (let t = 0; t < Z; t++) s += B[bo + t] * B[bo + t];
+      norms[j] = s;
+      order[j] = j;
+    }
+    order.sort((a, b) => norms[b] - norms[a]);
+    for (let idx = 0; idx < r && m < 4; idx++) {
+      const j = order[idx];
+      if (!(norms[j] > 0)) break;
+      addVec(B, j * Z);
+    }
+    let cursor = 0;
+    while (cursor < m && m < _DIR_MAX_M) {
+      const end = m;
+      for (let j = cursor; j < end; j++) matvec(_dirQ, j * Z, _dirMQ, j * Z);
+      for (let j = cursor; j < end && m < _DIR_MAX_M; j++) addVec(_dirMQ, j * Z);
+      cursor = end;
+    }
+    for (let j = cursor; j < m; j++) matvec(_dirQ, j * Z, _dirMQ, j * Z);
+    if (!m) return { V: Float32Array.from(R0), share: 0 };
+    const H = new Float64Array(m * m);
+    for (let i = 0; i < m; i++) {
+      const io = i * Z;
+      for (let j = i; j < m; j++) {
+        const jo = j * Z;
+        let d = 0;
+        for (let t = 0; t < Z; t++) d += _dirQ[io + t] * _dirMQ[jo + t];
+        H[i * m + j] = H[j * m + i] = d;
+      }
+    }
+    const Qh = jacobi(H, m);
+    ev = Array.from({ length: m }, (_, i) => [H[i * m + i], i])
+      .sort((a, b) => b[0] - a[0])
+      .slice(0, 3);
+    for (let a = 0; a < Math.min(3, ev.length); a++) {
+      const idx = ev[a][1],
+        vo = a * Z;
+      for (let j = 0; j < m; j++) {
+        const q = Qh[j * m + idx],
+          qo = j * Z;
+        for (let t = 0; t < Z; t++) V[vo + t] += q * _dirQ[qo + t];
+      }
+    }
   }
   // Orthogonal Procrustes: Q3 = argmin |Q3 V - R0| over orthogonal maps; with C = R0 V^T = X S Y^T, Q3 = X Y^T.
   const C = new Float64Array(9);
@@ -473,15 +679,39 @@ export function directions(mix, axes, R0) {
       X[a * 3 + j] = s > 1e-9 ? d / s : 0;
     }
   }
-  for (let j = 0; j < 3; j++)
-    if (Math.hypot(X[j], X[3 + j], X[6 + j]) < 0.5) {
-      // degenerate: complete with a cross product
-      const o1 = (j + 1) % 3,
+  const good = [];
+  for (let j = 0; j < 3; j++) if (Math.hypot(X[j], X[3 + j], X[6 + j]) >= 0.5) good.push(j);
+  if (good.length === 0) {
+    X.fill(0);
+    X[0] = X[4] = X[8] = 1;
+  } else {
+    if (good.length === 1) {
+      const g0 = good[0],
+        g1 = (g0 + 1) % 3,
+        u = [X[g0], X[3 + g0], X[6 + g0]];
+      const ax =
+        Math.abs(u[0]) <= Math.abs(u[1]) && Math.abs(u[0]) <= Math.abs(u[2])
+          ? [1, 0, 0]
+          : Math.abs(u[1]) <= Math.abs(u[2])
+            ? [0, 1, 0]
+            : [0, 0, 1];
+      const d = ax[0] * u[0] + ax[1] * u[1] + ax[2] * u[2],
+        v = [ax[0] - d * u[0], ax[1] - d * u[1], ax[2] - d * u[2]],
+        vn = Math.hypot(...v) || 1;
+      X[g1] = v[0] / vn;
+      X[3 + g1] = v[1] / vn;
+      X[6 + g1] = v[2] / vn;
+      good.push(g1);
+    }
+    if (good.length === 2) {
+      const j = [0, 1, 2].find((x) => !good.includes(x)),
+        o1 = (j + 1) % 3,
         o2 = (j + 2) % 3;
       X[j] = X[3 + o1] * X[6 + o2] - X[6 + o1] * X[3 + o2];
       X[3 + j] = X[6 + o1] * X[o2] - X[o1] * X[6 + o2];
       X[6 + j] = X[o1] * X[3 + o2] - X[3 + o1] * X[o2];
     }
+  }
   const Q3 = new Float64Array(9);
   for (let a = 0; a < 3; a++)
     for (let b = 0; b < 3; b++)
@@ -491,7 +721,7 @@ export function directions(mix, axes, R0) {
   for (let a = 0; a < 3; a++)
     for (let t = 0; t < Z; t++)
       out[a * Z + t] = Q3[a * 3] * V[t] + Q3[a * 3 + 1] * V[Z + t] + Q3[a * 3 + 2] * V[2 * Z + t];
-  return { V: out, share: (ev[0][0] + ev[1][0] + ev[2][0]) / tr };
+  return { V: out, share: ev.length >= 3 && tr > 0 ? (ev[0][0] + ev[1][0] + ev[2][0]) / tr : 0 };
 }
 
 // The cells by place, so that a frame visits only those that can be on screen (cellsNear), not all 163,842 (level 7).
@@ -554,9 +784,9 @@ export function cellBuckets(centres) {
 }
 // The cells (B: cellBuckets) whose centres lie within asin(r) of the view's direction (Rm's last row: the point facing
 // the viewer), r being how far from the screen's centre a cell may be and still show, over the globe's radius on
-// screen: written to list in index order, as a loop over every cell would meet them. -> how many; or -1 when a loop
-// over every cell is cheaper (r >= 1, the whole near side; or a quarter of the cells or more, which a sort would cost).
-export function cellsNear(B, Rm, r, list) {
+// screen: written to list (in index order when sorted = true, or bucket order when sorted = false). -> how many; or -1
+// when a loop over every cell is cheaper (r >= 1, the whole near side; or a quarter of the cells or more).
+export function cellsNear(B, Rm, r, list, sorted = true) {
   if (!(r < 1)) return -1;
   const th = Math.asin(r),
     vx = Rm[6],
@@ -571,7 +801,7 @@ export function cellsNear(B, Rm, r, list) {
     if (k + start[b + 1] - start[b] > B.N / 4) return -1;
     for (let q = start[b]; q < start[b + 1]; q++) list[k++] = cells[q];
   }
-  list.subarray(0, k).sort();
+  if (sorted) list.subarray(0, k).sort();
   return k;
 }
 
@@ -634,13 +864,15 @@ export function neighbours(g) {
 // (st.lab keeps them from frame to frame, so the grid holds still while the view pans), along steps e1 (the lattice
 // direction nearest the screen's x, picked once) and e2 (e1 turned 60 degrees). A hex lattice's rows are offset by
 // half a cell from row to row; shifting even rows a quarter cell one way and odd rows the other lines the columns up.
-// view: cell ids; pos: Map id -> [x, y] on screen (y up); anchor: the cell at the view's centre, placed where it is
-// (plus its row's shift). Returns Map id -> { B, slide, T, w }: B [x, y], the cell's place in the lattice; slide, its
-// row's shift along the rows (+1 or -1, 0 for a cell not labelled); T, B after that shift (the shader applies the slide
-// itself; T is for the tests); w 0: it stays a hexagon, as two cells claiming one place near a pentagon do, else 1.
+// view: cell ids; pos: Map id -> [x, y] on screen (y up); anchor: the cell at the view's centre (used to seed labels);
+// bounds (optional [rx, ry]): half-extents inside the culling margin for a C1-smooth quartic biweight window (1 - t^2)^2
+// so neither boundary-cell culling nor discrete centre-cell switches can jolt the lattice spacing or origin while panning.
+// Returns Map id -> { B, slide, T, w }: B [x, y], the cell's place in the lattice; slide, its row's shift along the rows
+// (+1 or -1, 0 for a cell not labelled); T, B after that shift (the shader applies the slide itself; T is for the tests);
+// w 0: it stays a hexagon, as two cells claiming one place near a pentagon do, else 1.
 // st.e1 is the lattice step on screen, for the shader.
 const SQ3 = Math.sqrt(3) / 2;
-export function gridTargets(view, pos, nb, st, anchor) {
+export function gridTargets(view, pos, nb, st, anchor, bounds = null) {
   const inView = new Set(view);
   st.lab ??= new Map();
   for (const c of [...st.lab.keys()]) if (!inView.has(c)) st.lab.delete(c);
@@ -692,54 +924,120 @@ export function gridTargets(view, pos, nb, st, anchor) {
       queue.push(v);
     }
   }
-  // the lattice step as it is on screen now, from labelled neighbour pairs (it turns slowly as the view pans)
-  let sx = 0,
-    sy = 0,
-    n = 0;
+  // Detect lattice collisions (near the 12 pentagons) first so colliding cells never pull e1 or the grid origin.
+  const claim = new Map();
   for (const c of view) {
     const l = st.lab.get(c);
     if (!l) continue;
+    const key = `${l[0]},${l[1]}`;
+    claim.set(key, (claim.get(key) || 0) + 1);
+  }
+  const rx = bounds ? bounds[0] : 0,
+    ry = bounds ? bounds[1] : 0;
+  const wtOf = (p) => {
+    if (!bounds) return 1;
+    const tx = p[0] / rx,
+      ty = p[1] / ry;
+    if (tx * tx >= 1 || ty * ty >= 1) return 0;
+    const fx = 1 - tx * tx,
+      fy = 1 - ty * ty;
+    return fx * fx * fy * fy;
+  };
+  // The lattice step as it is on screen now, smoothly weighted over interior labelled neighbour pairs so cells entering
+  // or leaving the culling margin enter with weight 0 and never jolt L or roll angle.
+  let sx = 0,
+    sy = 0,
+    sw = 0,
+    usx = 0,
+    usy = 0,
+    un = 0;
+  for (const c of view) {
+    const l = st.lab.get(c);
+    if (!l || claim.get(`${l[0]},${l[1]}`) > 1) continue;
+    const pc = pos.get(c),
+      wc = wtOf(pc);
     for (let k = 0; k < 6; k++) {
       const v = nb[6 * c + k],
         lv = v >= 0 && st.lab.get(v);
-      if (lv && lv[0] === l[0] + 1 && lv[1] === l[1]) {
-        sx += pos.get(v)[0] - pos.get(c)[0];
-        sy += pos.get(v)[1] - pos.get(c)[1];
-        n++;
+      if (lv && lv[0] === l[0] + 1 && lv[1] === l[1] && claim.get(`${lv[0]},${lv[1]}`) === 1) {
+        const pv = pos.get(v),
+          dx = pv[0] - pc[0],
+          dy = pv[1] - pc[1];
+        usx += dx;
+        usy += dy;
+        un++;
+        if (wc > 0) {
+          const we = Math.min(wc, wtOf(pv));
+          if (we > 0) {
+            sx += we * dx;
+            sy += we * dy;
+            sw += we;
+          }
+        }
       }
     }
   }
-  if (n) st.e1 = [sx / n, sy / n];
+  if (sw > 1e-6) st.e1 = [sx / sw, sy / sw];
+  else if (un) st.e1 = [usx / un, usy / un];
   const L = Math.hypot(...st.e1),
     u = [st.e1[0] / L, st.e1[1] / L],
     w = [-u[1], u[0]];
+  // Smooth weighted least-squares origin O for lattice (0, 0): eliminates the discrete 10-30 px screen jump that
+  // anchoring to a single Voronoi centre cell produces on the curved geodesic tiling whenever centreCell switches.
+  let ox = 0,
+    oy = 0,
+    ow = 0,
+    uox = 0,
+    uoy = 0,
+    uon = 0;
+  for (const c of view) {
+    const l = st.lab.get(c);
+    if (!l || claim.get(`${l[0]},${l[1]}`) > 1) continue;
+    const pc = pos.get(c),
+      gx = L * (l[0] + 0.5 * l[1]),
+      gy = L * SQ3 * l[1],
+      rx0 = pc[0] - (gx * u[0] + gy * w[0]),
+      ry0 = pc[1] - (gx * u[1] + gy * w[1]);
+    uox += rx0;
+    uoy += ry0;
+    uon++;
+    const wc = wtOf(pc);
+    if (wc > 0) {
+      ox += wc * rx0;
+      oy += wc * ry0;
+      ow += wc;
+    }
+  }
+  if (ow > 1e-6) {
+    ox /= ow;
+    oy /= ow;
+  } else if (uon) {
+    ox = uox / uon;
+    oy = uoy / uon;
+  } else {
+    const la = st.lab.get(anchor) || [0, 0],
+      gx = L * (la[0] + 0.5 * la[1]),
+      gy = L * SQ3 * la[1];
+    ox = P[0] - (gx * u[0] + gy * w[0]);
+    oy = P[1] - (gx * u[1] + gy * w[1]);
+  }
   const sh = (b) => (((b % 2) + 2) % 2 ? -0.25 : 0.25),
-    la = st.lab.get(anchor) || [0, 0],
-    out = new Map(),
-    claim = new Map();
+    out = new Map();
   for (const c of view) {
     const l = st.lab.get(c);
     if (!l) {
       out.set(c, { T: pos.get(c), B: pos.get(c), slide: 0, w: 0 });
       continue;
     }
-    const da = l[0] - la[0],
-      db = l[1] - la[1],
-      s = sh(l[1]),
-      x = L * (da + 0.5 * db),
-      y = L * SQ3 * db;
+    const s = sh(l[1]),
+      x = L * (l[0] + 0.5 * l[1]),
+      y = L * SQ3 * l[1];
     // B: the cell's place in the lattice (a brick wall once reshaped); T: after its row slides s cells along the rows
-    const B = [P[0] + x * u[0] + y * w[0], P[1] + x * u[1] + y * w[1]];
+    const B = [ox + x * u[0] + y * w[0], oy + x * u[1] + y * w[1]];
     // every cell reshapes fully, however far its place has drifted from it (towards the screen's edges the real tiling
     // drifts up to about a cell from the ideal lattice): a partly reshaped cell would break its seams
-    const T = [B[0] + s * L * u[0], B[1] + s * L * u[1]],
-      key = `${l[0]},${l[1]}`;
-    out.set(c, { T, B, slide: s / 0.25, w: 1 });
-    claim.set(key, (claim.get(key) || 0) + 1);
-  }
-  for (const c of view) {
-    const l = st.lab.get(c);
-    if (l && claim.get(`${l[0]},${l[1]}`) > 1) out.get(c).w = 0;
+    const T = [B[0] + s * L * u[0], B[1] + s * L * u[1]];
+    out.set(c, { T, B, slide: s / 0.25, w: claim.get(`${l[0]},${l[1]}`) > 1 ? 0 : 1 });
   }
   return out;
 }

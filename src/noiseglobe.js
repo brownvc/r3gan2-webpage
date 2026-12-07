@@ -6,9 +6,9 @@
 // its caption names (the class at the view's centre); with Shift, of every class. With the field off, tiles keep their
 // purely random noise and nothing here does any work. The small globe's tiles stay on the GPU: they are stored in its
 // own two textures (tiles.js), made once, the first time it is shown, and it is drawn from them with WebGPU.
-import { geodesic, directions, tileZ, noiseField, noisePoint } from './globe.js?v=20261201a';
-import { tierShape, SAMPLE_WGSL } from './tiles.js?v=20261202a';
-import { fetchRetry } from './lab.js?v=20261205a';
+import { geodesic, directions, tileZ, noiseField, noisePoint } from './globe.js?v=20261206u';
+import { tierShape, SAMPLE_WGSL } from './tiles.js?v=20261206u';
+import { fetchRetry } from './lab.js?v=20261206u';
 
 const unit = (v) => {
   const r = Math.hypot(...v) || 1;
@@ -38,7 +38,7 @@ const mixKey = (mix) =>
   Object.keys(mix)
     .map((k) => `${k}:${mix[k].toFixed(3)}`)
     .join(',');
-// A flick, as on the maps: the drag's velocity (smoothed, px/s) carries on after the release and dies away (e^-4t); a
+// A flick, as on the maps: the drag's velocity (smoothed, px/s) carries on after the release and dies away (e^-6t); a
 // release more than 80 ms after the last move does not fling.
 function flinger(apply) {
   let vx = 0,
@@ -63,7 +63,7 @@ function flinger(apply) {
       t = now;
     },
     up() {
-      on = performance.now() - t <= 80 && Math.hypot(vx, vy) > 30;
+      on = performance.now() - t <= 80 && Math.hypot(vx, vy) > 50;
       last = performance.now();
     },
     step() {
@@ -72,10 +72,10 @@ function flinger(apply) {
       last = now;
       if (!on) return;
       apply(vx * dt, vy * dt);
-      const k = Math.exp(-4 * dt);
+      const k = Math.exp(-6 * dt);
       vx *= k;
       vy *= k;
-      if (Math.hypot(vx, vy) < 4) on = false;
+      if (Math.hypot(vx, vy) < 10) on = false;
     },
   };
 }
@@ -142,22 +142,25 @@ export function createNoiseGlobe(env) {
   // ---- the rotations: Mm turns every class's noise; Mc holds a class whose noise was spun on its own. The link carries
   // both (nm; nc=class:9 numbers;...). A tile blending classes blends their turned points by its class weights, so a
   // spin reaches into the next class only through the border tiles. ----
+  const parseMat = (s) => {
+    const tok = (s || '').split(',');
+    if (tok.length !== 9 || tok.some((x) => x.trim() === '')) return null;
+    const M = tok.map(Number);
+    if (!M.every(Number.isFinite)) return null;
+    const n0 = Math.hypot(M[0], M[1], M[2]);
+    if (!(n0 > 1e-6)) return null;
+    const r0 = [M[0] / n0, M[1] / n0, M[2] / n0],
+      d = M[3] * r0[0] + M[4] * r0[1] + M[5] * r0[2],
+      n1 = Math.hypot(M[3] - d * r0[0], M[4] - d * r0[1], M[5] - d * r0[2]);
+    return n1 > 1e-6 ? ortho(M) : null;
+  };
   let NF = noiseField(sh.noiseSeed),
-    Mm = I3.slice();
+    Mm = parseMat(Q.get('nm')) || I3.slice();
   const Mc = new Map();
-  const nm = (Q.get('nm') || '').split(',').map(Number);
-  if (nm.length === 9 && nm.every(Number.isFinite)) Mm = ortho(nm);
   for (const part of (Q.get('nc') || '').split(';')) {
     const [c, m] = part.split(':'),
-      M = (m || '').split(',').map(Number);
-    if (
-      Number.isInteger(+c) &&
-      +c >= 0 &&
-      +c < G.names.length &&
-      M.length === 9 &&
-      M.every(Number.isFinite)
-    )
-      Mc.set(+c, ortho(M));
+      M = parseMat(m);
+    if (c !== '' && Number.isInteger(+c) && +c >= 0 && +c < G.names.length && M) Mc.set(+c, M);
   }
   function noiseOf(mix, q) {
     const n = [0, 0, 0];
@@ -235,9 +238,11 @@ export function createNoiseGlobe(env) {
     // a drag (or flick) of dx, dy CSS px
     const c = centre();
     if (!c || !ready()) return;
+    G.sched.moved(); // keep the GPU queue light while spinning so the small globe stays smooth
     if (faceMini()) Hm = mul(tr(Dm), Vm); // a move of the map since the last frame is taken up first (as in drawMini), so only the drag turns the drawn globe
-    const r = mini.clientWidth / 2,
-      ax = dx / r,
+    const r = mini.clientWidth / 2;
+    if (!(r > 0)) return;
+    const ax = dx / r,
       ay = dy / r;
     const cy = Math.cos(ax),
       sy = Math.sin(ax),
@@ -287,8 +292,13 @@ export function createNoiseGlobe(env) {
     miniFling.up();
     mdrag = null;
   };
+  const mcancel = (e) => {
+    if (!mdrag || e.pointerId !== mid) return;
+    miniFling.down();
+    mdrag = null;
+  };
   mini.addEventListener('pointerup', mup);
-  mini.addEventListener('pointercancel', mup);
+  mini.addEventListener('pointercancel', mcancel);
 
   // Its tiles: 162 points of the noise sphere, for the class mix at the view's centre, which its caption names. When
   // that mix changes, the old mix's tiles fade out and the new ones fill in.
@@ -503,6 +513,7 @@ ${SAMPLE_WGSL}
       return;
     }
     // left alone with nothing under way: 4 frames a second, not 60 (see wake in map.html)
+    if (mdrag || miniFling.on) G.sched.moved();
     if (mdrag || miniFling.on || miniPend.size) sh.wake();
     if (sh.idle && performance.now() - lastMini < 250) {
       requestAnimationFrame(drawMini);
@@ -515,12 +526,12 @@ ${SAMPLE_WGSL}
       mini.width = s;
       mini.height = s;
     }
-    miniFling.step();
-    if (faceMini()) Hm = mul(tr(Dm), Vm);
     if (!s || G.lost) {
       requestAnimationFrame(drawMini);
       return;
     } // nothing to draw on, or with
+    miniFling.step();
+    if (faceMini()) Hm = mul(tr(Dm), Vm);
     const D = Vm,
       fade = Math.max(0, 1 - (performance.now() - miniMixSince) / 500); // another class's tiles fade out over 0.5 s
     let n = 0;
@@ -578,18 +589,20 @@ ${SAMPLE_WGSL}
   }
   // A tile drawn at Vm y holds the noise Hm y, so its key carries that turn (rounded: a small turn keeps the
   // tiles; a spin leaves Hm as it is, so it keeps them all). Every tile, back included, gets its Conv-decoded
-  // latent (32 px, cheap), 3 at a time even while the map has work, so the small globe is whole and can be spun at
-  // once; a tile is decoded with TAEF2 only when the map has nothing to do. Front first; old tiles stay drawn until
-  // replaced. While the map moves, the small globe holds what it has: a new key (class or noise) is taken only once it
-  // has stayed the same for SETTLE_MS, so a move across classes causes one switch, not many.
+  // latent (32 px, cheap), adaptively batched (light while the map is busy, full batches when idle), so the small
+  // globe fills rapidly and can be spun at once; once previews finish and the map is idle, tiles decode to 64 px
+  // with TAEF2 using adaptive batches from their kept 'ng' latents. Front first; old tiles stay drawn until
+  // replaced. While the map moves across classes, a new key is taken only once it stays settled for SETTLE_MS.
   const miniOf = [],
     miniDec = [],
     miniPend = new Set(),
-    SETTLE_MS = 400;
+    SETTLE_MS = 220;
   let nextKey = '',
     nextSince = 0,
-    keyNo = 0; // keyNo: counts the keys taken, for the ids the lab keeps the tiles' latents under
-  // the small globe's tiles, as a source of the scheduler (sched.js: 'mini'): the next one, if one may start
+    keyNo = 0, // keyNo: counts the keys taken, for the ids the lab keeps the tiles' latents under
+    pendPv = 0, // preview cells currently in flight (decodes wait for pendPv === 0, then pipeline cleanly)
+    miniWaveN = 0;
+  // the small globe's tiles, as a source of the scheduler (sched.js: 'mini'): the next adaptive batch, if one may start
   function miniNext(can) {
     if (!can.mini || !vis() || !ready()) return null;
     const c = centre();
@@ -600,6 +613,7 @@ ${SAMPLE_WGSL}
     const key = [
       mk,
       c.id,
+      sh.span,
       sh.psi,
       sh.noiseSeed,
       sh.noiseStr,
@@ -614,11 +628,13 @@ ${SAMPLE_WGSL}
         nextKey = key;
         nextSince = performance.now();
       }
-      if (performance.now() - nextSince < SETTLE_MS) return null;
+      // On first open (nothing built yet), start immediately instead of sitting blank for SETTLE_MS.
+      if (miniKey && performance.now() - nextSince < SETTLE_MS) return null;
     }
     if (key !== miniKey) {
       miniKey = key;
       keyNo++;
+      miniWaveN = 0;
     }
     if (mk !== miniMix) {
       miniMix = mk;
@@ -628,72 +644,128 @@ ${SAMPLE_WGSL}
       $('minicapt').textContent =
         `Noise for ${G.names[top[0]]}${top.length > 1 ? ` and ${G.names[top[1]]}` : ''}: spin to change`;
     }
+    // Never hold more in-flight takes than the spare slots above mg.n (196 - 162 = 34), so a live tile is never evicted.
+    const maxInflight = Math.min(32, Math.max(1, Math.min(T32.cap, T64.cap) - mg.n));
+    if (miniPend.size >= maxInflight) return null;
     const idle = host.idle(),
       front = (k) =>
         Vm[6] * mg.centres[3 * k] + Vm[7] * mg.centres[3 * k + 1] + Vm[8] * mg.centres[3 * k + 2];
-    let i = -1,
-      best = -2,
-      dec = false;
+    let dec = false;
+    const cand = [];
     for (let k = 0; k < mg.n; k++)
-      if (miniOf[k] !== key && !miniPend.has(k) && front(k) > best) {
-        best = front(k);
-        i = k;
-      }
+      if (miniOf[k] !== key && !miniPend.has(k)) cand.push([front(k), k]);
     // the full decoder is too slow for 162 small tiles; Conv alone: latents are all there is
-    if (i < 0 && idle && !miniPend.size && !sh.convOnly && G.options.decoder !== 'flux2') {
+    if (!cand.length && idle && pendPv === 0 && !sh.convOnly && G.options.decoder !== 'flux2') {
       dec = true;
       for (let k = 0; k < mg.n; k++)
-        if (!miniDec[k] && front(k) > best) {
-          best = front(k);
-          i = k;
-        }
+        if (!miniDec[k] && !miniPend.has(k)) cand.push([front(k), k]);
     }
-    if (i < 0) return null;
-    const pv = !dec && !!G.preview;
-    miniPend.add(i);
-    const keep = `ng${keyNo}:${i}`; // the preview keeps its latent, and the decode starts from it
-    const y = [mg.centres[3 * i], mg.centres[3 * i + 1], mg.centres[3 * i + 2]],
-      q = [0, 1, 2].map((a) => H[3 * a] * y[0] + H[3 * a + 1] * y[1] + H[3 * a + 2] * y[2]);
-    const zz = tileZ(dirsFor(mix).V, q, sh.psi, c.z0()),
-      cv = Float32Array.from(G.classVec(mix));
-    // Where its result goes: a fresh slot, 32 px for a latent (in the colouring showing: the store pass's source 1 is
-    // the raw one) or 64 px for a decode, written by the store pass in the submit that makes it, only while the key
-    // is still this one, and shown from there once that submit is done (as globeview.js's place).
-    const T = pv ? T32 : T64,
+    if (!cand.length) return null;
+    cand.sort((a, b) => b[0] - a[0]);
+    const pv = !dec && !!G.preview,
+      d64 = G.depthFor(64),
+      kNo = keyNo,
+      firstIdx = cand[0][1],
+      kept0 = dec && G.hasLatent(`ng${kNo}:${firstIdx}`),
+      canBatch = pv ? !!G.previewBatch : !!G.generateBatch,
+      bCap =
+        canBatch && G.runtimeBatchCap
+          ? G.runtimeBatchCap({
+              kind: pv ? 'preview' : 'image',
+              depth: pv ? 32 : d64,
+              moving: !idle || !!mdrag || miniFling.on,
+              waveN: miniWaveN,
+              kept: kept0,
+            })
+          : 1;
+    // Keep batches moderate while the main map is busy (so #gmini fills in ~0.3 s without stalling the map);
+    // use full adaptive batches when the map is idle.
+    const bMax = Math.max(1, Math.min(bCap, idle ? 16 : 8, maxInflight - miniPend.size));
+    const batch = [firstIdx];
+    for (let j = 1; j < cand.length && batch.length < bMax; j++) {
+      const ci = cand[j][1];
+      if (dec && G.hasLatent(`ng${kNo}:${ci}`) !== kept0) continue;
+      batch.push(ci);
+    }
+    const B = batch.length;
+    miniWaveN += B;
+    for (const ci of batch) miniPend.add(ci);
+    if (pv) pendPv += B;
+    const V = dirsFor(mix).V,
+      z0 = c.z0(),
+      cv = Float32Array.from(G.classVec(mix)),
+      T = pv ? T32 : T64,
       src = pv && sh.latRaw ? 1 : 0;
+    const makeZ = (ci) => {
+      const y0 = mg.centres[3 * ci],
+        y1 = mg.centres[3 * ci + 1],
+        y2 = mg.centres[3 * ci + 2],
+        q = [
+          H[0] * y0 + H[1] * y1 + H[2] * y2,
+          H[3] * y0 + H[4] * y1 + H[5] * y2,
+          H[6] * y0 + H[7] * y1 + H[8] * y2,
+        ];
+      return tileZ(V, q, sh.psi, z0);
+    };
     return {
       kind: 'mini',
       run: () => {
-        const slot = T.take(i),
-          tg = T.target(slot, src),
-          sink = G.tiles.sink([tg], () => key === miniKey);
-        return (
-          pv
-            ? G.preview(zz, cv, sh.NOISE, keep, sink)
-            : G.generate(zz, cv, sh.NOISE, undefined, keep, sink, G.depthFor(64))
-        )
-          .then(() => {
-            if (key !== miniKey || !T.commit(i, slot, tg.gen)) {
-              T.cancel(i, slot, tg.gen);
-              return;
-            }
-            if (pv) T64.drop(i); // its decode was an earlier key's
-            miniOf[i] = key;
-            miniDec[i] = !pv;
-            miniMixOf[i] = mk;
-            sh.wake();
-          })
-          .catch((e) => {
-            T.cancel(i, slot, tg.gen);
-            console.error(e);
-          })
-          .finally(() => {
-            miniPend.delete(i);
+        const recs = [];
+        const finish = () => {
+          for (const rec of recs) if (!rec.shown) T.cancel(rec.ci, rec.slot, rec.tg.gen);
+          for (const ci of batch) miniPend.delete(ci);
+          if (pv) pendPv -= B;
+        };
+        try {
+          const items = batch.map((ci) => {
+            const slot = T.take(ci),
+              tg = T.target(slot, src),
+              keep = `ng${kNo}:${ci}`,
+              rec = { ci, slot, tg, shown: false },
+              baseSink = G.tiles.sink([tg], () => key === miniKey);
+            const commit = () => {
+              if (key !== miniKey || !T.commit(ci, slot, tg.gen)) return false;
+              if (pv) T64.drop(ci); // its decode was an earlier key's
+              miniOf[ci] = key;
+              miniDec[ci] = !pv;
+              miniMixOf[ci] = mk;
+              sh.wake();
+              return true;
+            };
+            const sink = {
+              live: baseSink.live,
+              encode(e, srcs, stamp) {
+                const ok = baseSink.encode(e, srcs, stamp);
+                if (ok) G.tiles.defer(() => (rec.shown = commit()));
+                return ok;
+              },
+            };
+            recs.push(rec);
+            return {
+              inputs: () => ({ z: makeZ(ci), c: cv }),
+              keepId: keep,
+              sink,
+            };
           });
+          const p =
+            B === 1
+              ? pv
+                ? G.preview(items[0].inputs, null, sh.NOISE, items[0].keepId, items[0].sink)
+                : G.generate(items[0].inputs, null, sh.NOISE, undefined, items[0].keepId, items[0].sink, d64)
+              : pv
+                ? G.previewBatch(items, sh.NOISE)
+                : G.generateBatch(items, sh.NOISE, d64);
+          return p.catch((e) => console.error(e)).finally(finish);
+        } catch (e) {
+          finish();
+          return Promise.reject(e);
+        }
       },
     };
   }
-  G.sched.source({ name: 'noise globe', priority: 2, next: miniNext });
+  // Priority 1 (same as map/globe, FIFO) so the 162 cheap 32 px previews interleave cleanly instead of starving behind
+  // large 10k+ tile map fills; 64 px decodes still gate on host.idle() so they never contend with active map work.
+  G.sched.source({ name: 'noise globe', priority: 1, next: miniNext });
   setInterval(() => {
     if (vis() && ready()) G.sched.poke();
   }, 50); // its key settles with time (SETTLE_MS), not with an event
@@ -703,9 +775,15 @@ ${SAMPLE_WGSL}
     const v = vis();
     for (const id of ['gmini', 'minicap', 'minisize']) $(id).hidden = !v;
     wrap.classList.toggle('ng', v);
-    if (v && !looping) {
-      looping = true;
-      requestAnimationFrame(drawMini);
+    if (!v) {
+      miniFling.down();
+      mdrag = null;
+    } else {
+      if (ready()) G.sched.poke();
+      if (!looping) {
+        looping = true;
+        requestAnimationFrame(drawMini);
+      }
     }
   }
   // The named classes' rotations as a code to read and copy: each as a rotation vector in degrees (axis times angle).
@@ -727,6 +805,7 @@ ${SAMPLE_WGSL}
       .map((k) => `${G.names[k]}: ${deg(Mc.get(k) ?? Mm)}${Mc.has(k) ? '' : ' (as every class)'}`)
       .join('; ');
   }
+  let onSeq = 0;
   return {
     get on() {
       return on;
@@ -758,7 +837,10 @@ ${SAMPLE_WGSL}
       return TS;
     }, // its store (null until it is first shown), for the tests
     async setOn(b) {
-      if (b && model !== G.model) await loadModel(G.model);
+      const req = ++onSeq,
+        target = G.model;
+      if (b && model !== target) await loadModel(target);
+      if (req !== onSeq || (b && model !== G.model)) return;
       on = b;
       cenAt = -1;
       refresh();
