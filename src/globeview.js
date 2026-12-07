@@ -2,7 +2,7 @@
 // and the settings; this view reads them live through env.sh and is told when they change (settings, remake, unrefine,
 // loadModel). The page makes one view per level chosen and keeps them (a level visited keeps its tiles): they share
 // the canvases, and only the one showing draws and listens.
-import { gauss, Z, SMALL_DEVICE, PRESENT_MS, fetchRetry } from './lab.js?v=20261206u';
+import { gauss, Z, PRESENT_MS, fetchRetry } from './lab.js?v=20261207o';
 import {
   classMix,
   cellMix,
@@ -11,7 +11,7 @@ import {
   anchorWeights,
   nearestSpacing,
   cellsNear,
-} from './globe.js?v=20261206u';
+} from './globe.js?v=20261207o';
 import {
   globeSizes,
   SAMPLE_WGSL,
@@ -23,7 +23,7 @@ import {
   REFINED,
   STALE,
   STALE_OLD,
-} from './tiles.js?v=20261206u';
+} from './tiles.js?v=20261207o';
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const ARROWS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
 
@@ -55,7 +55,7 @@ export async function globeFiles(GD, code) {
 //    those are for); sized() (the store was made again for a larger window); held() (the MiB of GPU memory the page's
 //    views hold, this one included).
 //  - pen: the page's path tool, offered each pointer first (down, move, up, cancel, hover, zoomed, edge, carry).
-//  - spun(cs): the noise globe was spun while this view showed (cs: the classes turned, null for every class).
+//  - spun(cs): the noise globe was spun while this view showed (cs: the classes turned).
 //  - For the names and grid: labels (the page's labels.js object); atlas(dpr) (the page's atlas of the class names in
 //    labels.js's 'globe' style: the last one finished, null while the first is being made; asked every frame, it steps
 //    the job); tree (class-square.json's { nodes, paths }: the WordNet groups, or null); groupAtlas(dpr, key, texts)
@@ -503,7 +503,15 @@ fn cellColor(t: u32, slot: u32, uv: vec2f, fw: vec2f) -> vec4f {
         if (dead) return;
         let fit = true;
         const sizesAt = (n) => ({
-          ...globeSizes({ level: LEVEL, W: w, H: h, screens: n, small: SMALL_DEVICE }),
+          ...globeSizes({
+            level: LEVEL,
+            W: w,
+            H: h,
+            screens: n,
+            budgetMB: G.caps.budgetMB,
+            memGB: G.caps.memGB,
+            small: G.caps.small,
+          }),
           screens: n,
         });
         const more = (z) => z.tiers.some((t, i) => t.slots > TS.tiers[i].cap);
@@ -889,13 +897,22 @@ fn cellColor(t: u32, slot: u32, uv: vec2f, fw: vec2f) -> vec4f {
   let waveN = 0,
     waveEp = -1;
   function nextCell(can) {
-    if (!on || sh.sliderBusy || (!can.preview && !can.image)) return null;
+    if (!on || sh.sliderBusy || sh.switching || (!can.preview && !can.image)) return null;
     if (waveEp !== epoch) {
       waveEp = epoch;
       waveN = 0;
     }
     const flux = G.options.decoder === 'flux2',
-      fluxBusy = flux && inflight >= (SMALL_DEVICE ? 1 : 2),
+      fluxMs = flux ? G.rates.msPer('flux2') || 0 : 0,
+      fluxLim =
+        flux &&
+        ((G.sched.stillScale ?? 1) < 0.7 ||
+          G.sched.level < 0.6 ||
+          (fluxMs > 0 && fluxMs > 180) ||
+          (G.caps.budgetMB != null && G.caps.budgetMB < 1024))
+          ? 1
+          : 2,
+      fluxBusy = flux && inflight >= fluxLim,
       panning = pointers.size > 0 || globeFling.on || sh.arrows.size > 0,
       zooming = !panning && Math.abs(zoomGoal / zoom - 1) > 0.012;
     for (let k = 0; k < want.length; ) {
@@ -924,7 +941,7 @@ fn cellColor(t: u32, slot: u32, uv: vec2f, fw: vec2f) -> vec4f {
       const keep0 = G.preview ? `g${LEVEL}:${cell}:${ver[cell]}` : undefined,
         kept0 = keep0 !== undefined && G.hasLatent(keep0);
       const activeTiers = pv ? [TCELL, T32, RCELL, R32] : TIERS.filter((T) => T.shape.px <= d0),
-        minSlots = activeTiers.reduce((m, T) => Math.min(m, T.shape.cap), 32);
+        minSlots = activeTiers.reduce((m, T) => Math.min(m, T.shape.cap), 256);
       const bMax = Math.min(
         minSlots,
         G.runtimeBatchCap({
@@ -994,8 +1011,28 @@ fn cellColor(t: u32, slot: u32, uv: vec2f, fw: vec2f) -> vec4f {
     else inflight += B;
     const ep = epoch,
       dec = G.options.decoder,
-      sizes = pv ? null : TIERS.filter((T) => T.shape.px <= d),
-      cSlab = classPool.pop() || new Float32Array(32 * 64);
+      sizes = pv ? null : TIERS.filter((T) => T.shape.px <= d);
+    let cSlab = classPool.pop(),
+      pvDone = null;
+    if (!cSlab || cSlab.length < B * 64) cSlab = new Float32Array(Math.max(32, B) * 64);
+    const releasePv = () => {
+      if (!pvDone) return;
+      const list = pvDone;
+      pvDone = null;
+      let released = 0;
+      for (let k = 0; k < list.length; k++) {
+        const r = list[k];
+        if (pending.get(r.cell) === r.tok) {
+          pending.delete(r.cell);
+          released++;
+        }
+      }
+      if (released) {
+        if (ep === epoch && !sh.convOnly) pvReady = true;
+        sh.wake();
+        pump();
+      }
+    };
     const items = batch.map(({ cell, tok }, bi) => {
       if (!pv && made[cell] === ep) remadeN++;
       // keep carries ver (so a stale latent is never decoded) and level (shared across globe levels)
@@ -1035,7 +1072,16 @@ fn cellColor(t: u32, slot: u32, uv: vec2f, fw: vec2f) -> vec4f {
         live: p.sink.live,
         encode(e, srcs, stamp) {
           const ok = p.sink.encode(e, srcs, stamp);
-          if (ok) G.tiles.defer(() => (rec.shown = show()));
+          if (ok)
+            G.tiles.defer(() => {
+              rec.shown = show();
+              if (pv && rec.shown) {
+                if (!pvDone) {
+                  pvDone = [rec];
+                  Promise.resolve().then(releasePv);
+                } else pvDone.push(rec);
+              }
+            });
           return ok;
         },
       };
@@ -1101,6 +1147,8 @@ fn cellColor(t: u32, slot: u32, uv: vec2f, fw: vec2f) -> vec4f {
     if (refAt) refAt.stale = true;
     if (refining) G.fullCancel();
     scanAt = -1e9;
+    scannedCh = -1;
+    pvReady = false;
     cellTrail.length = 0;
     lastTrailAt = -1e9;
   }
@@ -1173,6 +1221,8 @@ fn cellColor(t: u32, slot: u32, uv: vec2f, fw: vec2f) -> vec4f {
     }
     want = [];
     scanAt = -1e9;
+    scannedCh = -1;
+    pvReady = false;
     sh.wake();
   }
 
@@ -1193,6 +1243,13 @@ fn cellColor(t: u32, slot: u32, uv: vec2f, fw: vec2f) -> vec4f {
     recull = true,
     scanAt = -1e9,
     scanPending = false,
+    pvReady = false,
+    scannedCh = -1,
+    scannedVer = -1,
+    scannedEp = -1,
+    scannedConv = false,
+    scannedRaw = false,
+    scannedRef = false,
     sizesNow = null; // sizesNow: the last scan's, __globe.sizes
   const seen = new Float64Array(13); // what the last cull saw: Rm, S, W, H, morphT
   const onScreen = (cell) => onView[cell] === cullNo;
@@ -1215,7 +1272,7 @@ fn cellColor(t: u32, slot: u32, uv: vec2f, fw: vec2f) -> vec4f {
     presents = 0,
     drawnAt = -1e9,
     drawnCh = -1; // frames run and presented on the canvas (for the tests); the last drawn: when, its change count
-  const WANT = 256,
+  const WANT = 1024,
     candD = new Float64Array(WANT), // (old cells' keys get a -1e-9 tie-break)
     candI = new Int32Array(WANT),
     QWANT = 160,
@@ -1359,58 +1416,118 @@ fn cellColor(t: u32, slot: u32, uv: vec2f, fw: vec2f) -> vec4f {
   }
   function scan(S) {
     scanAt = performance.now();
+    scannedCh = TS.changed;
+    scannedVer = TS.version;
+    scannedEp = epoch;
+    scannedConv = !!sh.convOnly;
+    scannedRaw = !!sh.latRaw;
+    pvReady = false;
     left = 0;
     leftP = 0;
     drawn = 0;
     let cn = 0;
     const wantRefine = !refining && env.refineOK(),
       near2 = []; // when it may start is the scheduler's to say
-    const wantRaw = !!sh.latRaw; // the colouring wanted (RAW)
+    scannedRef = wantRefine;
+    const wantRaw = !!sh.latRaw, // the colouring wanted (RAW)
+      convOnly = !!sh.convOnly,
+      wantCap = Math.min(WANT, Math.max(256, (G.options.maxBatch || 32) * 4)),
+      words = TB.words,
+      rec = TB.rec,
+      ep = epoch;
+    let maxTier = TOP;
+    while (maxTier > 0 && inView > 0.8 * CAPS[maxTier]) maxTier--;
     const sz = { want: 0, use: 0, fallback: 0, short: 0, small: 0 }; // __globe.sizes
     for (let j = 0; j < n; j++) {
-      const i = inst[j];
-      const px = 2 * rad[i] * S,
-        need = tierFor(px, inView, CAPS, PX),
-        wish = tierFor(px, 0, CAPS, PX);
+      const i = inst[j],
+        px = 2 * rad[i] * S;
+      let wish = 0;
+      while (wish < TOP && px > PX[wish]) wish++;
+      const need = wish < maxTier ? wish : maxTier;
       needOf[i] = need; // wish: without the cap fallback
+      const o = i * rec,
+        hasRec = words[o] !== 0,
+        fl = hasRec ? words[o + 1] : 0,
+        hasCell = hasRec && words[o + 2] !== 0;
       // Re-preview if raw colouring is missing, or if zoomed in enough for 32 px and the 32 px preview slot was evicted
       if (
-        TB.flagOf(i, PREVIEW) &&
-        ((wantRaw && !RCELL.has(i)) ||
-          (sh.convOnly && need >= 1 && !(wantRaw ? R32 : T32).has(i)))
+        (fl & PREVIEW) !== 0 &&
+        ((wantRaw && words[o + 7] === 0) ||
+          (convOnly && need >= 1 && words[o + (wantRaw ? 8 : 3)] === 0))
       )
         rePv.add(i);
-      const nPv = needPv(i);
+      const nPv = !hasCell || rePv.has(i) || (convOnly && made[i] !== ep && pvFor[i] !== ep);
       if (nPv) {
         leftP++;
         left++;
-      } else if (!sh.convOnly && made[i] !== epoch) left++;
-      let have = need;
-      while (have >= 0 && !TIERS[have].has(i)) have--; // as the shader draws it: the largest held up to need
+      } else if (!convOnly && made[i] !== ep) left++;
+      let have = -1;
+      if (hasRec) {
+        have = need;
+        while (have >= 0 && words[o + 2 + have] === 0) have--; // as the shader draws it: the largest held up to need
+      }
       if (have >= 0) drawn++;
-      sz.want = Math.max(sz.want, PX[wish]);
-      sz.use = Math.max(sz.use, PX[need]);
+      if (PX[wish] > sz.want) sz.want = PX[wish];
+      if (PX[need] > sz.use) sz.use = PX[need];
       if (need < wish) sz.fallback++;
       else if (PX[need] < px) sz.small++;
       if (have < need) sz.short++;
       if (wantRefine && have === TOP) near2.push([dist[j], i]); // refined where drawn from 256 px (the full decode)
       // Conv alone: only cells that need a latent are wanted (the rest would fill the queue and never leave it)
-      if ((sh.convOnly ? nPv : made[i] !== epoch || have < need) && !pending.has(i)) {
-        // the nearest WANT to the centre, kept in order as they are found: no list of every candidate, no sort.
-        // Stale old(i) cells use only a tiny tie-break (-1e-9) at equal radius so panning away after a noise-globe
-        // spin immediately generates fresh cells under the camera, while staying put still regenerates the spun
-        // centre first (and nextCell never skips an old cell to start outer-rim previews).
-        const d = old(i) ? dist[j] - 1e-9 : dist[j];
-        if (cn < WANT || d < candD[cn - 1]) {
-          let q = cn < WANT ? cn++ : cn - 1;
-          for (; q > 0 && candD[q - 1] > d; q--) {
-            candD[q] = candD[q - 1];
-            candI[q] = candI[q - 1];
+      if ((convOnly ? nPv : made[i] !== ep || have < need) && !pending.has(i)) {
+        // Maintain top-wantCap closest cells in a binary max-heap (candD[0] is largest kept distance), avoiding
+        // O(n * wantCap) linear shifts on large hemispheres. Stale old(i) cells use a -1e-9 tie-break at equal radius.
+        const isOld = hasRec && made[i] !== ep && (convOnly ? nPv : (fl & PREVIEW) === 0);
+        const d = isOld ? dist[j] - 1e-9 : dist[j];
+        if (cn < wantCap) {
+          let q = cn++;
+          while (q > 0) {
+            const p = (q - 1) >> 1;
+            if (candD[p] >= d) break;
+            candD[q] = candD[p];
+            candI[q] = candI[p];
+            q = p;
+          }
+          candD[q] = d;
+          candI[q] = i;
+        } else if (d < candD[0]) {
+          let q = 0;
+          for (;;) {
+            let l = (q << 1) + 1;
+            if (l >= wantCap) break;
+            const r = l + 1;
+            if (r < wantCap && candD[r] > candD[l]) l = r;
+            if (candD[l] <= d) break;
+            candD[q] = candD[l];
+            candI[q] = candI[l];
+            q = l;
           }
           candD[q] = d;
           candI[q] = i;
         }
       }
+    }
+    // Heapsort candD/candI[0..cn-1] in place into ascending order (zero extra allocations).
+    for (let end = cn - 1; end > 0; end--) {
+      const topD = candD[0],
+        topI = candI[0],
+        d = candD[end],
+        ci = candI[end];
+      candD[end] = topD;
+      candI[end] = topI;
+      let q = 0;
+      for (;;) {
+        let l = (q << 1) + 1;
+        if (l >= end) break;
+        const r = l + 1;
+        if (r < end && candD[r] > candD[l]) l = r;
+        if (candD[l] <= d) break;
+        candD[q] = candD[l];
+        candI[q] = candI[l];
+        q = l;
+      }
+      candD[q] = d;
+      candI[q] = ci;
     }
     want = Array.from(candI.subarray(0, cn));
     refCells =
@@ -1688,7 +1805,24 @@ fn cellColor(t: u32, slot: u32, uv: vec2f, fw: vec2f) -> vec4f {
       gridLines(S);
     } else {
       recordCellTrail(now, false);
-      if (scanPending || now - scanAt > 150 || want.length < 16) {
+      const lowWant = want.length < Math.max(32, G.options.maxBatch || 32);
+      const settingsChanged =
+        epoch !== scannedEp ||
+        TS.version !== scannedVer ||
+        !!sh.convOnly !== scannedConv ||
+        !!sh.latRaw !== scannedRaw ||
+        (!refining && env.refineOK()) !== scannedRef ||
+        rePv.size > 0;
+      if (
+        scanPending ||
+        settingsChanged ||
+        (pvReady && lowWant) ||
+        (left > 0 &&
+          (now - scanAt > 150 ||
+            (want.length === 0 && pending.size === 0) ||
+            (lowWant && now - scanAt >= 50))) ||
+        (TS.changed !== scannedCh && now - scanAt > 150)
+      ) {
         scan(S);
         if (cellTrail.length >= 2) quickScan(S, true);
         scanPending = false;
@@ -2140,23 +2274,20 @@ fn cellColor(t: u32, slot: u32, uv: vec2f, fw: vec2f) -> vec4f {
   }
 
   // ---- the noise globe (noiseglobe.js): this view is its host while it shows ----
-  // These classes' noise turned (null: every class's): only the cells holding them are made again. A spin calls this on
+  // These classes' noise turned: only the cells holding them are made again. A spin calls this on
   // every pointer event, and marking the cells is a loop over all of them, so it runs at most every 120 ms.
   let spunAt = 0,
     spunTimer = 0,
-    spunSet = new Set(),
-    spunAll = false;
+    spunSet = new Set();
   function spun(cs) {
-    if (cs) for (const c of cs) spunSet.add(c);
-    else spunAll = true;
+    if (!cs || !cs.length) return;
+    for (const c of cs) spunSet.add(c);
     const go = () => {
       spunTimer = 0;
-      if (dead || (!spunAll && !spunSet.size)) return; // already done by a call that came first
+      if (dead || !spunSet.size) return; // already done by a call that came first
       spunAt = performance.now();
-      if (spunAll) remake();
-      else remakeClasses([...spunSet]);
+      remakeClasses([...spunSet]);
       spunSet = new Set();
-      spunAll = false;
     };
     if (performance.now() - spunAt > 120) go();
     else if (!spunTimer) spunTimer = setTimeout(go, 120);
@@ -2332,15 +2463,30 @@ fn cellColor(t: u32, slot: u32, uv: vec2f, fw: vec2f) -> vec4f {
       } // the page gives the noise globe its new field first
       reset();
     },
-    async loadModel(code) {
+    async loadModel(code, resetView = false) {
       // each model places the classes its own way: its files, and a globe made afresh
-      if (code === model) return;
-      GF = await globeFiles(GD, code);
-      model = code;
-      mixCache = new Array(N);
-      knownMix = [];
-      ancMix = new Map();
-      reset(true);
+      if (code === model && !resetView) return;
+      if (code !== model) {
+        GF = await globeFiles(GD, code);
+        model = code;
+        mixCache = new Array(N);
+        knownMix = [];
+        ancMix = new Map();
+      }
+      madeN = madeFlux = previewsN = genN = remadeN = refinedN = 0;
+      busy = busyP = 0;
+      for (const k in byDepth) delete byDepth[k];
+      dimAt = -1e9;
+      if (resetView) {
+        globeFling.down();
+        pointers.clear();
+        gst = {};
+        panSpeed = panCellSpeed = 0;
+        const p0 = gr >= 0 ? [GF.points[3 * gr], GF.points[3 * gr + 1], GF.points[3 * gr + 2]] : [0, 0, 1];
+        Rm = facing(p0);
+        zoom = zoomGoal = clamp(S100 / (2 * meanRad), fitR() * 0.5, maxZoom());
+      }
+      reset(false);
     },
     // for the page's path tool: the point of the globe under a canvas position (null: off the globe), where a point
     // shows ([x, y] CSS px in the canvas, and its depth: > 0 facing the viewer), a frame's inputs there, the tile sizes
@@ -2374,6 +2520,20 @@ fn cellColor(t: u32, slot: u32, uv: vec2f, fw: vec2f) -> vec4f {
     zoomPct: () => (200 * meanRad * zoom) / S100,
     zoomReset() {
       zoomGoal = clamp(S100 / (2 * meanRad), fitR() * 0.5, maxZoom());
+    },
+    // Smooth idle showcase step: rotate by (ax, ay) radians and glide cell size toward cellPx (0 = fit full globe)
+    showcaseStep(ax, ay, cellPx, moving = true) {
+      if (dead || !on) return;
+      globeFling.down();
+      if (ax || ay) turn(ax, ay);
+      if (cellPx === 0) zoomGoal = clamp(fitR() * 0.92, fitR() * 0.5, maxZoom());
+      else if (cellPx > 0) zoomGoal = clamp(cellPx / (2 * meanRad), fitR() * 0.5, maxZoom());
+      if (moving) G.sched.moved();
+      sh.wake();
+    },
+    showcaseStop() {
+      globeFling.down();
+      zoomGoal = zoom;
     },
     teleport() {
       // a random turn: any point of the globe, equally likely

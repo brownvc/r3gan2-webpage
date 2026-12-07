@@ -110,24 +110,44 @@ export function createCaps(nav, adapter, device, features = FEATURES, { budgetMB
     return m.small ? { ok: true, why: '', warn: WARN_WHY } : yes;
   }
   // WebGPU does not say how much memory is free, so this asks for that much, sees whether it came (an out-of-memory
-  // error says no), and frees it at once.
+  // error says no), and frees it at once. Pass { yield: true } during active rendering to allocate smaller 128 MiB
+  // chunks with a macrotask yield between chunks (each in its own synchronous error scope) so multi-hundred-MiB probes
+  // never cause a synchronous multi-frame rAF freeze.
   // Limitation: a system that lends the GPU its main memory (Windows does) can say yes and then run slowly; scoped()
   // and the GPU-lost notice cover what this misses. A timed test after the allocation would catch it.
-  async function room(mb) {
+  async function room(mb, { yield: yieldChunk = false } = {}) {
     let left = Math.ceil(mb * 2 ** 20);
     if (!(left > 0)) return true;
-    const chunk = Math.min(256 * 2 ** 20, m.limits.buffer),
+    const chunk = Math.min((yieldChunk ? 128 : 256) * 2 ** 20, m.limits.buffer),
       bufs = [];
-    device.pushErrorScope('out-of-memory');
-    let pop;
+    if (!yieldChunk) {
+      device.pushErrorScope('out-of-memory');
+      let pop;
+      try {
+        for (; left > 0; left -= chunk)
+          bufs.push(device.createBuffer({ size: Math.min(chunk, left), usage: 0x80 })); // 0x80: GPUBufferUsage.STORAGE
+      } finally {
+        pop = device.popErrorScope();
+        for (const b of bufs) b.destroy();
+      }
+      return !(await pop);
+    }
     try {
-      for (; left > 0; left -= chunk)
-        bufs.push(device.createBuffer({ size: Math.min(chunk, left), usage: 0x80 })); // 0x80: GPUBufferUsage.STORAGE
+      for (; left > 0; left -= chunk) {
+        device.pushErrorScope('out-of-memory');
+        let pop;
+        try {
+          bufs.push(device.createBuffer({ size: Math.min(chunk, left), usage: 0x80 })); // 0x80: GPUBufferUsage.STORAGE
+        } finally {
+          pop = device.popErrorScope();
+        }
+        if (await pop) return false;
+        if (left > chunk) await new Promise((r) => setTimeout(r, 0));
+      }
+      return true;
     } finally {
-      pop = device.popErrorScope();
       for (const b of bufs) b.destroy();
     }
-    return !(await pop);
   }
   // Whether mib could be had once `freed` MiB now held is let go, asked while it is still held: room() for what
   // would still be missing; under a budget, by its sums (heldMiB: all that is held now, the part to free included).

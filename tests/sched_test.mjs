@@ -817,6 +817,18 @@ const many = (kind, n) => Array.from({ length: n }, () => kind);
   }
   assert.equal(w.s.batchCeil, 8, `moving stutter halved batchCeil in first 250 ms window (got ${w.s.batchCeil})`);
 }
+// batchCeil supports high-batch workstation GPUs up to 256 and halves/recovers cleanly at 128/256
+{
+  const w = world({ smoothMove: true });
+  assert.equal(w.s.batchCeil, 256, 'initial batchCeil allows adaptive scaling up to 256');
+  w.frames(20, 16.67);
+  w.gpuWork('big', [4, 4, 4, 4, 4, 4, 4, 4]);
+  w.s.noteBatch(128);
+  w.frames(11, 50); // > 500 ms slow active window -> halves 128 -> 64
+  assert.equal(w.s.batchCeil, 64, `high-batch stutter halves 128 -> 64 (got ${w.s.batchCeil})`);
+  w.frames(70, 16.67); // > 1000 ms clean active frames -> recovers 64 -> 128
+  assert.equal(w.s.batchCeil, 128, `recovers 64 -> 128 (got ${w.s.batchCeil})`);
+}
 
 // busy 33 ms startup frames must not poison interval from 60 Hz to 30 Hz, and lowPower (setFastMove(false))
 // keeps strictly 1 short unacknowledged slice in flight while moving at level 0 even under 25 ms reporting delay
@@ -843,6 +855,119 @@ const many = (kind, n) => Array.from({ length: n }, () => kind);
   assert.equal(w.sent('pan'), 1, 'lowPower moving does not stack unacknowledged slices while slice 1 is in flight');
   await w.slice('pan');
   assert.equal(w.sent('pan'), 2, 'acknowledging slice 1 immediately releases slice 2');
+}
+
+// P2: PROBE_MS (10 s) drain submits idle probe and does NOT re-arm a second drain while that probe is in flight
+{
+  const w = world();
+  // Seed initial delay (20 ms) at t = 1000
+  w.gpuWork('seed', [4]);
+  w.advance(24);
+  await w.slice('seed');
+  // Advance past PROBE_MS (10 s) so lates is stale (!fresh())
+  w.advance(10500);
+  // Queue fills: first submit is idle (queued === 0 -> probeInFlight = true), next 2 fill budget (12 ms),
+  // 4th hits full() while probeInFlight is STILL true -> must NOT set probing = true!
+  w.gpuWork('p', many(4, 10));
+  assert.equal(w.sent('p'), 3, 'first 3 slices fill the 12 ms budget');
+  // Advance 4 ms so slice 0 is estimated done (ahead drops to 8 ms -> slice 3 fits), BEFORE slice 0 acks (20 ms delay!)
+  w.advance(4);
+  assert.equal(
+    w.sent('p'),
+    4,
+    'probeInFlight prevented double-drain re-arm: slice 3 submitted on timer before idle probe acked',
+  );
+  // Advance another 4 ms: slice 4 also goes while idle probe is still in flight
+  w.advance(4);
+  assert.equal(w.sent('p'), 5, 'queue keeps feeding smoothly during idle probe round-trip');
+}
+
+// Adaptive desktop budgets: still capped <= 15 ms * stillScale, touched < 1 frame on 144 Hz, moving fits short slices
+// under 1 display frame, and frame(t) wakes feed() when timers lag
+{
+  const w = world({ smoothMove: true, MOVE_MS: 160 });
+  assert.equal(w.s.budget, 15, `fastMove still budget is 15 ms (got ${w.s.budget})`);
+  w.frames(20, 6.94); // calibrate 144 Hz
+  w.s.touch();
+  assert.ok(w.s.budget > 5.5 && w.s.budget < 6.94, `144 Hz touched budget stays under 1 frame: ${w.s.budget}`);
+  w.s.moved();
+  assert.ok(w.s.budget > 4.0 && w.s.budget < 6.94, `144 Hz moving budget fits 2 short slices under 1 frame: ${w.s.budget}`);
+  // Simulate a lagging timer (suppress timer firing) and confirm frame(t) wakes feed()
+  let t = 5000;
+  const s = createSched({ now: () => t, timer: () => {}, smoothMove: true });
+  let k = 0;
+  const slices = [4, 4, 4, 4, 4];
+  let sent = 0;
+  s.work({
+    peek: () => (k < slices.length ? slices[k] : null),
+    step() {
+      k++;
+      sent++;
+      return new Promise(() => {});
+    },
+  });
+  assert.equal(sent, 3, '3 x 4 ms slices fill 15 ms still budget (4th would be 16 > 15)');
+  t += 2; // 2 ms elapsed -> ahead = 10 ms, 10 + 4 = 14 <= 15, queued + 4 = 16 <= ackCap (19) -> slice 4 fits
+  s.frame(t);
+  s.frame(t + 1); // 2nd call has valid gap and calls feed()
+  assert.equal(sent, 4, 'frame(t) woke feed() when setTimeout lagged');
+}
+
+// Closed-loop stillScale works before idle calibration (via ivEst), catches 15-25 ms lag on 144 Hz, and recovers cleanly
+{
+  const w = world({ smoothMove: true, MOVE_MS: 160 });
+  w.gpuWork('heavy', many(5, 20));
+  w.frames(5, 6.94); // busy 144 Hz frames seed ivEst without needing idle.length >= 10
+  assert.ok(w.s.stats.ivEst < 8, `ivEst detects 144 Hz while busy: ${w.s.stats.ivEst}`);
+  assert.equal(w.s.stillScale, 1);
+  // 16 ms frames (> max(6.94+5, 1.45*6.94) = 11.94 ms) over 250 ms immediately drop stillScale & still budget
+  w.frames(16, 16);
+  assert.ok(w.s.stillScale < 0.7, `stillScale tightened on 16 ms lag at 144 Hz: ${w.s.stillScale}`);
+  assert.ok(w.s.budget < 11, `still budget tightened proportionally: ${w.s.budget}`);
+  const dipped = w.s.stillScale;
+  // Clean 6.94 ms frames recover stillScale back up
+  w.frames(160, 6.94);
+  assert.ok(w.s.stillScale > dipped, `clean busy frames recover stillScale: ${dipped} -> ${w.s.stillScale}`);
+}
+
+// GPU compositor backpressure (wdLat / qWait) tightens stillScale/level even when JS rAF stays 6.94 ms, and oversized
+// moving slices (ms > limit) never stack back-to-back while queued > 0
+{
+  const w = world({ smoothMove: true, MOVE_MS: 160 });
+  w.frames(20, 6.94);
+  // Seed small reporting delay (2 ms)
+  w.gpuWork('probe', [2]);
+  w.advance(4);
+  await w.slice('probe');
+  // Moving oversized-slice guard: budget at 144 Hz level=0.8 is ~4.55 ms; a 6 ms slice goes alone, next waits for ack
+  w.s.moved();
+  w.gpuWork('bigmv', [6, 6, 6]);
+  assert.equal(w.sent('bigmv'), 1, 'oversized moving slice goes alone');
+  w.advance(6); // ahead() drops to 0, but queued=6 > 0 and ms=6 > limit (~4.55) -> must NOT stack slice 2
+  assert.equal(w.sent('bigmv'), 1, 'second oversized moving slice waits for ack instead of stacking peakQ');
+  await w.slice('bigmv');
+  assert.equal(w.sent('bigmv'), 2, 'acknowledging slice 1 immediately releases slice 2');
+  while (w.s.queued > 0) await w.slice('bigmv');
+  // Still wdLat backpressure: submit pairs so non-idle acks take 26 ms (qWait = 24 ms > qLim ~19 ms) over >250 ms
+  w.advance(2000);
+  assert.equal(w.s.state, 'still');
+  w.gpuWork('q', many(5, 30));
+  for (let i = 0; i < 12; i++) {
+    w.advance(26);
+    await w.slice('q');
+  }
+  assert.ok(w.s.stats.wdLat > 15, `wdLat tracks actual completion latency: ${w.s.stats.wdLat}`);
+  assert.ok(w.s.stillScale < 1, `high qWait tightened stillScale without JS rAF drops: ${w.s.stillScale}`);
+  // reset() restores fresh per-model pacing/health while preserving calibrated display interval
+  w.s.noteBatch(16);
+  w.frames(12, 30);
+  const prevIv = w.s.stats.interval;
+  w.s.reset();
+  assert.equal(w.s.stillScale, 1, 'reset() restores stillScale to 1');
+  assert.equal(w.s.batchCeil, 256, 'reset() restores batchCeil to 256');
+  assert.equal(w.s.level, 0.8, 'reset() restores clean warm moving level');
+  assert.equal(w.s.stats.wdLat, 0, 'reset() clears stale model wdLat');
+  assert.equal(w.s.stats.interval, prevIv, 'reset() preserves calibrated display interval');
 }
 
 console.log('sched.js: all checks passed');

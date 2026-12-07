@@ -17,7 +17,7 @@
 //                                   NCHW [32, 32, 32]; image Float32Array NCHW [3, 256, 256] in [0, 1]
 //     half, totalMs, ms, busy, paused, gpuMB, ops, destroy()
 
-import { feedTensors, bitcastOK } from './fastgan.js?v=20261206u';
+import { feedTensors, bitcastOK } from './fastgan.js?v=20261207o';
 
 const U = (n, f) => Array.from({ length: n }, (_, i) => f(i)).join('\n'); // unrolled code, named variables (see fastgan.js)
 const XYZW = ['x', 'y', 'z', 'w'];

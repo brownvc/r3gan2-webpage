@@ -1,14 +1,14 @@
-// The noise globe of map.html, for every layout, in two parts. The noise field is on from the start: map.html turns it
-// on at load for a model with noise directions, unless the link has nf=0. The small globe that shows and spins it is
-// hidden until its button under the minimap, or N, shows it. With the field on, each tile's noise along its class's 3
+// The noise globe of map.html, for every layout, in two parts. Both the noise field and the small globe that shows and
+// spins it are on by default for a model with noise directions (nf=0 disables the field, ng=0 starts with the small
+// globe hidden; its button under the minimap, or N, toggles it). With the field on, each tile's noise along its class's 3
 // strongest directions comes from a point of the small globe: a smooth random field over the map gives each tile a
 // point, and each class turns that point by its own rotation. Spinning the small globe turns the rotation of the class
-// its caption names (the class at the view's centre); with Shift, of every class. With the field off, tiles keep their
+// its caption names (the class at the view's centre). With the field off, tiles keep their
 // purely random noise and nothing here does any work. The small globe's tiles stay on the GPU: they are stored in its
 // own two textures (tiles.js), made once, the first time it is shown, and it is drawn from them with WebGPU.
-import { geodesic, directions, tileZ, noiseField, noisePoint } from './globe.js?v=20261206u';
-import { tierShape, SAMPLE_WGSL } from './tiles.js?v=20261206u';
-import { fetchRetry } from './lab.js?v=20261206u';
+import { geodesic, directions, tileZ, noiseField, noisePoint } from './globe.js?v=20261207o';
+import { tierShape, SAMPLE_WGSL } from './tiles.js?v=20261207o';
+import { fetchRetry } from './lab.js?v=20261207o';
 
 const unit = (v) => {
   const r = Math.hypot(...v) || 1;
@@ -34,10 +34,14 @@ const ortho = (M) => {
   ];
 };
 const I3 = [1, 0, 0, 0, 1, 0, 0, 0, 1];
-const mixKey = (mix) =>
-  Object.keys(mix)
-    .map((k) => `${k}:${mix[k].toFixed(3)}`)
-    .join(',');
+const mixKey = (mix) => {
+  let s = '';
+  for (const k in mix) {
+    if (s) s += ',';
+    s += k + ':' + Math.round(mix[k] * 1000);
+  }
+  return s;
+};
 // A flick, as on the maps: the drag's velocity (smoothed, px/s) carries on after the release and dies away (e^-6t); a
 // release more than 80 ms after the last move does not fling.
 function flinger(apply) {
@@ -85,8 +89,8 @@ function flinger(apply) {
 // is true once the page has been left alone), held() (the MiB of GPU memory the page's views hold, counted when its
 // own textures are made).
 // A layout that shows attaches itself as the host: { centre(): null or { mix, q, id, z0() } (the class mix, field
-// point, an id and the base z at the view's centre), spun(classes or null) (these classes' noise turned, null: every
-// class's; the host makes their tiles again), idle() (the layout has no work of its own) }.
+// point, an id and the base z at the view's centre), spun(classes) (these classes' noise turned;
+// the host makes their tiles again), idle() (the layout has no work of its own) }.
 export function createNoiseGlobe(env) {
   const { G, Q, $, GD, sh } = env;
   const wrap = $('wrap'),
@@ -97,7 +101,8 @@ export function createNoiseGlobe(env) {
     model = null,
     axes = null,
     R0 = null,
-    dirCache = new Map();
+    dirCache = new Map(),
+    pureDirs = new Array(1000);
 
   // ---- each model's noise directions: per class, its 8 strongest directions of variation (noiseaxes.bin) ----
   async function loadModel(code) {
@@ -127,8 +132,23 @@ export function createNoiseGlobe(env) {
     R0 = Float32Array.from(aj.R0.flat());
     model = code;
     dirCache = new Map();
+    pureDirs = new Array(C);
+    reset(false);
   }
   function dirsFor(mix) {
+    let c0 = -1,
+      nc = 0;
+    for (const k in mix) {
+      if (mix[k] > 0) {
+        c0 = +k;
+        if (++nc > 1) break;
+      }
+    }
+    if (nc === 1 && c0 >= 0 && c0 < pureDirs.length) {
+      let d = pureDirs[c0];
+      if (!d) pureDirs[c0] = d = directions(mix, axes, R0);
+      return d;
+    }
     const key = mixKey(mix);
     let d = dirCache.get(key);
     if (!d) {
@@ -139,8 +159,8 @@ export function createNoiseGlobe(env) {
     return d;
   }
 
-  // ---- the rotations: Mm turns every class's noise; Mc holds a class whose noise was spun on its own. The link carries
-  // both (nm; nc=class:9 numbers;...). A tile blending classes blends their turned points by its class weights, so a
+  // ---- the rotations: Mc holds each class whose noise was spun on its own (identity otherwise). The link carries
+  // nc=class:9 numbers;.... A tile blending classes blends their turned points by its class weights, so a
   // spin reaches into the next class only through the border tiles. ----
   const parseMat = (s) => {
     const tok = (s || '').split(',');
@@ -154,8 +174,7 @@ export function createNoiseGlobe(env) {
       n1 = Math.hypot(M[3] - d * r0[0], M[4] - d * r0[1], M[5] - d * r0[2]);
     return n1 > 1e-6 ? ortho(M) : null;
   };
-  let NF = noiseField(sh.noiseSeed),
-    Mm = parseMat(Q.get('nm')) || I3.slice();
+  let NF = noiseField(sh.noiseSeed);
   const Mc = new Map();
   for (const part of (Q.get('nc') || '').split(';')) {
     const [c, m] = part.split(':'),
@@ -163,13 +182,27 @@ export function createNoiseGlobe(env) {
     if (c !== '' && Number.isInteger(+c) && +c >= 0 && +c < G.names.length && M) Mc.set(+c, M);
   }
   function noiseOf(mix, q) {
-    const n = [0, 0, 0];
+    let x = 0,
+      y = 0,
+      z = 0;
+    const q0 = q[0],
+      q1 = q[1],
+      q2 = q[2];
     for (const c in mix) {
-      const M = Mc.get(+c) ?? Mm,
+      const M = Mc.get(+c),
         w = mix[c];
-      for (let t = 0; t < 3; t++) n[t] += w * (M[t] * q[0] + M[3 + t] * q[1] + M[6 + t] * q[2]);
+      if (M) {
+        x += w * (M[0] * q0 + M[3] * q1 + M[6] * q2);
+        y += w * (M[1] * q0 + M[4] * q1 + M[7] * q2);
+        z += w * (M[2] * q0 + M[5] * q1 + M[8] * q2);
+      } else {
+        x += w * q0;
+        y += w * q1;
+        z += w * q2;
+      }
     }
-    return unit(n);
+    const r = Math.sqrt(x * x + y * y + z * z) || 1;
+    return [x / r, y / r, z / r];
   }
   const ready = () => on && axes && model === G.model;
   // A tile's z from its base z0 (N(0, I) at the typical length): on, its part along the class mix's 3 directions is
@@ -233,40 +266,39 @@ export function createNoiseGlobe(env) {
     );
     return true;
   }
-  let mAll = false; // this drag (and its flick) turns every class's noise: Shift was down at its start
-  function spinMini(dx, dy) {
-    // a drag (or flick) of dx, dy CSS px
+  function spinBy(ax, ay, opts = null) {
+    // rotate the named class(es)' noise by (ax, ay) radians; also rotates the small globe canvas if shown
     const c = centre();
-    if (!c || !ready()) return;
-    G.sched.moved(); // keep the GPU queue light while spinning so the small globe stays smooth
+    if (!c || !ready()) return false;
+    if (!opts || opts.moveSched !== false) G.sched.moved(); // keep the GPU queue light while dragging the small globe
     if (faceMini()) Hm = mul(tr(Dm), Vm); // a move of the map since the last frame is taken up first (as in drawMini), so only the drag turns the drawn globe
-    const r = mini.clientWidth / 2;
-    if (!(r > 0)) return;
-    const ax = dx / r,
-      ay = dy / r;
     const cy = Math.cos(ax),
       sy = Math.sin(ax),
       cx = Math.cos(ay),
       sx = Math.sin(ay);
     const R = mul([1, 0, 0, 0, cx, -sx, 0, sx, cx], [cy, 0, sy, 0, 1, 0, -sy, 0, cy]);
     // the drawn globe turns by R; the view centre's noise becomes the point now at the front: M <- M Dm^T R Dm, for the
-    // named classes (each from its own rotation, or Mm's), or with Shift for every class
+    // named classes (plus any extra visible classes requested by Preview mode)
     const X = mul(tr(Dm), mul(R, Dm));
-    if (mAll) {
-      Mm = ortho(mul(Mm, X));
-      for (const [k, M] of Mc) Mc.set(k, ortho(mul(M, X)));
-      host.spun(null);
-    } else {
-      const cs = named(c.mix);
-      for (const k of cs) Mc.set(k, ortho(mul(Mc.get(k) ?? Mm, X)));
-      host.spun(cs);
+    const cs = named(c.mix);
+    if (opts && opts.extraClasses) {
+      for (const k of opts.extraClasses) if (!cs.includes(k)) cs.push(k);
     }
+    for (const k of cs) Mc.set(k, ortho(mul(Mc.get(k) ?? I3, X)));
+    host.spun(cs);
     Dm = ortho(mul(R, Dm));
     cenAt = -1;
     // where the centre blends in classes the spin did not turn, its noise lands a little off the front: the drawn
     // globe takes up that last turn too (it is under the finger), so its tiles keep their noise: Vm = Dm Hm
     faceMini();
     Vm = ortho(mul(Dm, Hm));
+    return true;
+  }
+  function spinMini(dx, dy) {
+    // a drag (or flick) of dx, dy CSS px
+    const r = mini.clientWidth / 2;
+    if (!(r > 0)) return;
+    spinBy(dx / r, dy / r);
   }
   const miniFling = flinger(spinMini);
   let mdrag = null,
@@ -276,7 +308,6 @@ export function createNoiseGlobe(env) {
     mini.setPointerCapture(e.pointerId);
     mid = e.pointerId;
     mdrag = [e.clientX, e.clientY];
-    mAll = e.shiftKey;
     miniFling.down();
   });
   mini.addEventListener('pointermove', (e) => {
@@ -325,6 +356,7 @@ export function createNoiseGlobe(env) {
     b.setAttribute('aria-pressed', String(big));
     b.title = t;
     b.setAttribute('aria-label', t);
+    drawnCh = -1;
   };
   // ---- its tiles and its picture, on the GPU ----
   // The store (tiles.js): a 32 px tier for the latent previews and a 64 px tier for the decodes, 170 slots each: the 162
@@ -420,10 +452,15 @@ fn rot(p: vec3f) -> vec3f { return vec3f(dot(u.r0.xyz, p), dot(u.r1.xyz, p), dot
 }
 ${SAMPLE_WGSL}
 @fragment fn fs(i: O) -> @location(0) vec4f {
-  let a = tileAt(u.g[0], i.ts.y, i.uv); let b = tileAt(u.g[1], i.ts.y, i.uv);
-  let x32 = textureSampleLevel(t32, smp, a.xy, i32(a.z), 0.0);
-  let x64 = textureSampleLevel(t64, smp, b.xy, i32(b.z), 0.0);
-  return vec4f(select(x32, x64, i.ts.x == 1u).rgb * i.look.y, 1.0) * i.look.x;
+  var col: vec4f;
+  if (i.ts.x == 1u) {
+    let b = tileAt(u.g[1], i.ts.y, i.uv);
+    col = textureSampleLevel(t64, smp, b.xy, i32(b.z), 0.0);
+  } else {
+    let a = tileAt(u.g[0], i.ts.y, i.uv);
+    col = textureSampleLevel(t32, smp, a.xy, i32(a.z), 0.0);
+  }
+  return vec4f(col.rgb * i.look.y, 1.0) * i.look.x;
 }`;
   // Made once, the first time the small globe is shown: its two textures, inside an out-of-memory check (caps.js: fit),
   // then what draws it. -> '' when it can be shown, or why it cannot: its memory could not be had.
@@ -502,7 +539,16 @@ ${SAMPLE_WGSL}
     return '';
   }
   let looping = false,
-    lastMini = 0;
+    lastMini = 0,
+    drawnCh = -1,
+    drawnS = 0,
+    drawnDpr = 0,
+    drawnMix = '',
+    drawnFade = -1;
+  const drawnVm = new Float64Array(9).fill(NaN);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) drawnCh = -1;
+  });
   const vis = () => on && shown && !!host && !!TS;
   const inst = new Uint32Array(mg.n * 4),
     instA = new Float32Array(inst.buffer),
@@ -512,17 +558,19 @@ ${SAMPLE_WGSL}
       looping = false;
       return;
     }
+    const now = performance.now();
     // left alone with nothing under way: 4 frames a second, not 60 (see wake in map.html)
     if (mdrag || miniFling.on) G.sched.moved();
     if (mdrag || miniFling.on || miniPend.size) sh.wake();
-    if (sh.idle && performance.now() - lastMini < 250) {
+    if (sh.idle && now - lastMini < 250) {
       requestAnimationFrame(drawMini);
       return;
     }
-    lastMini = performance.now();
+    lastMini = now;
     const dpr = devicePixelRatio || 1,
-      s = Math.round(mini.clientWidth * dpr);
-    if (mini.width !== s || mini.height !== s) {
+      s = Math.round(mini.clientWidth * dpr),
+      resized = mini.width !== s || mini.height !== s;
+    if (resized) {
       mini.width = s;
       mini.height = s;
     }
@@ -533,7 +581,34 @@ ${SAMPLE_WGSL}
     miniFling.step();
     if (faceMini()) Hm = mul(tr(Dm), Vm);
     const D = Vm,
-      fade = Math.max(0, 1 - (performance.now() - miniMixSince) / 500); // another class's tiles fade out over 0.5 s
+      fade = Math.max(0, 1 - (now - miniMixSince) / 500); // another class's tiles fade out over 0.5 s
+    let vmChanged = false;
+    for (let k = 0; k < 9; k++) {
+      if (D[k] !== drawnVm[k]) {
+        vmChanged = true;
+        break;
+      }
+    }
+    const fading = fade > 0 || drawnFade > 0;
+    if (
+      !sh.idle &&
+      !resized &&
+      !vmChanged &&
+      !fading &&
+      s === drawnS &&
+      dpr === drawnDpr &&
+      TS.changed === drawnCh &&
+      miniMix === drawnMix
+    ) {
+      requestAnimationFrame(drawMini);
+      return;
+    }
+    drawnS = s;
+    drawnDpr = dpr;
+    drawnCh = TS.changed;
+    drawnMix = miniMix;
+    drawnFade = fade;
+    for (let k = 0; k < 9; k++) drawnVm[k] = D[k];
     let n = 0;
     for (let i = 0; i < mg.n; i++) {
       // the cells facing the viewer that have a tile
@@ -552,10 +627,22 @@ ${SAMPLE_WGSL}
       instA[4 * n + 3] = a;
       n++;
     }
-    uni.set(D.slice(0, 3), 0);
-    uni.set(D.slice(3, 6), 4);
-    uni.set(D.slice(6, 9), 8);
-    uni.set([s, s / 2 - 2 * dpr, dpr, 0], 12);
+    uni[0] = D[0];
+    uni[1] = D[1];
+    uni[2] = D[2];
+    uni[3] = 0;
+    uni[4] = D[3];
+    uni[5] = D[4];
+    uni[6] = D[5];
+    uni[7] = 0;
+    uni[8] = D[6];
+    uni[9] = D[7];
+    uni[10] = D[8];
+    uni[11] = 0;
+    uni[12] = s;
+    uni[13] = s / 2 - 2 * dpr;
+    uni[14] = dpr;
+    uni[15] = 0;
     uni.set(TS.geom, 16);
     const { dev, ctx } = gpu;
     dev.queue.writeBuffer(gpu.uniBuf, 0, uni);
@@ -602,9 +689,35 @@ ${SAMPLE_WGSL}
     keyNo = 0, // keyNo: counts the keys taken, for the ids the lab keeps the tiles' latents under
     pendPv = 0, // preview cells currently in flight (decodes wait for pendPv === 0, then pipeline cleanly)
     miniWaveN = 0;
+  function reset(resetRot = false) {
+    miniFling.down();
+    mdrag = null;
+    miniKey = '';
+    nextKey = '';
+    nextSince = 0;
+    keyNo++;
+    miniWaveN = 0;
+    miniOf.length = 0;
+    miniDec.length = 0;
+    miniMix = '';
+    miniMixOf.length = 0;
+    miniMixSince = 0;
+    if (TS) TS.clear();
+    drawnCh = -1;
+    drawnMix = '';
+    drawnFade = -1;
+    cenAt = -1;
+    if (resetRot) {
+      Mc.clear();
+      Dm = I3.slice();
+      Vm = I3.slice();
+      Hm = I3.slice();
+      drawnVm.fill(NaN);
+    }
+  }
   // the small globe's tiles, as a source of the scheduler (sched.js: 'mini'): the next adaptive batch, if one may start
   function miniNext(can) {
-    if (!can.mini || !vis() || !ready()) return null;
+    if (!can.mini || !vis() || !ready() || sh.switching) return null;
     const c = centre();
     if (!c) return null;
     const H = Hm,
@@ -767,7 +880,7 @@ ${SAMPLE_WGSL}
   // large 10k+ tile map fills; 64 px decodes still gate on host.idle() so they never contend with active map work.
   G.sched.source({ name: 'noise globe', priority: 1, next: miniNext });
   setInterval(() => {
-    if (vis() && ready()) G.sched.poke();
+    if (vis() && ready() && !sh.switching) G.sched.poke();
   }, 50); // its key settles with time (SETTLE_MS), not with an event
 
   function refresh() {
@@ -779,6 +892,7 @@ ${SAMPLE_WGSL}
       miniFling.down();
       mdrag = null;
     } else {
+      drawnCh = -1;
       if (ready()) G.sched.poke();
       if (!looping) {
         looping = true;
@@ -802,7 +916,7 @@ ${SAMPLE_WGSL}
       return v.map((x) => (Math.abs(x) < 0.05 ? '0' : x.toFixed(1))).join(', ');
     };
     return named(c.mix)
-      .map((k) => `${G.names[k]}: ${deg(Mc.get(k) ?? Mm)}${Mc.has(k) ? '' : ' (as every class)'}`)
+      .map((k) => `${G.names[k]}: ${deg(Mc.get(k) ?? I3)}`)
       .join('; ');
   }
   let onSeq = 0;
@@ -859,6 +973,8 @@ ${SAMPLE_WGSL}
     seed() {
       NF = noiseField(sh.noiseSeed);
     }, // a new noise seed: a new field (the hosts drop the points they cached)
+    reset,
+    spinBy,
     field: (p) => noisePoint(NF, p),
     z,
     lineHTML() {
@@ -871,12 +987,11 @@ ${SAMPLE_WGSL}
     code,
     writeURL(q) {
       const r = (x) => +x.toFixed(4);
-      if (on && shown) q.set('ng', 1);
-      else q.delete('ng');
+      if (on && !shown) q.set('ng', 0);
+      else q.delete('ng'); // on by default: only record ng=0 when hidden
       if (on) q.delete('nf');
       else q.set('nf', 0); // nf=0: the field off
-      if (Mm.some((x, i) => Math.abs(x - I3[i]) > 1e-6)) q.set('nm', Mm.map(r).join(','));
-      else q.delete('nm');
+      q.delete('nm');
       if (Mc.size) q.set('nc', [...Mc].map(([c, M]) => `${c}:${M.map(r).join(',')}`).join(';'));
       else q.delete('nc');
     },
@@ -886,7 +1001,6 @@ ${SAMPLE_WGSL}
       tiles: stored(),
       decoded: miniDec.filter(Boolean).length,
       n: mg.n,
-      Mm: Mm.slice(),
       spun: Object.fromEntries(Mc),
       view: Vm.slice(),
       front: Dm.slice(6, 9),

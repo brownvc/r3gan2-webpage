@@ -765,6 +765,125 @@ const tests = {
       for (let b = 0; b < 3; b++)
         assert.ok(Math.abs(dot(row(V, a), row(V, b)) - (a === b)) < 1e-4, 'orthonormal');
   },
+  directionsManyClasses() {
+    // Exercise all three solver paths (1-class ortho, 2..6-class pair-cached Gram Lanczos, 7+-class dense M_k Lanczos)
+    // on random orthonormal class frames, verifying orthonormality, exact Rayleigh share, and sign invariance.
+    let s = 31;
+    const rnd = () => (s = (s * 16807) % 2147483647) / 2147483647 - 0.5;
+    const C = 12,
+      ax = {
+        trace: new Float32Array(C).fill(45),
+        lambda: new Float32Array(C * 8),
+        U: new Float32Array(C * 512),
+      };
+    for (let c = 0; c < C; c++) {
+      const basis = [];
+      for (let j = 0; j < 8; j++) {
+        ax.lambda[c * 8 + j] = (9 - j) * (1 + 0.1 * (c % 3));
+        const v = Array.from({ length: 64 }, rnd);
+        for (const u of basis) {
+          const d = dot(v, u);
+          for (let t = 0; t < 64; t++) v[t] -= d * u[t];
+        }
+        const uv = unit(v);
+        basis.push(uv);
+        ax.U.set(uv, (c * 8 + j) * 64);
+      }
+    }
+    const R0 = new Float32Array(192);
+    for (let a = 0; a < 3; a++) R0.set(unit(Array.from({ length: 64 }, rnd)), a * 64);
+    const mixes = [
+      { 0: 1 },
+      { 0: 0.65, 1: 0.35 },
+      { 0: 0.45, 1: 0.3, 2: 0.15, 3: 0.1 },
+      { 0: 0.35, 1: 0.25, 2: 0.15, 3: 0.1, 4: 0.08, 5: 0.07 },
+      { 0: 0.22, 1: 0.18, 2: 0.14, 3: 0.12, 4: 0.1, 5: 0.09, 6: 0.08, 7: 0.07 },
+      Object.fromEntries(Array.from({ length: 12 }, (_, k) => [k, (12 - k) / 78])),
+    ];
+    for (const mix of mixes) {
+      const { V, share } = directions(mix, ax, R0);
+      assert.ok(V.every(Number.isFinite) && share > 0 && share <= 1, `bad share ${share}`);
+      for (let a = 0; a < 3; a++)
+        for (let b = 0; b < 3; b++)
+          assert.ok(Math.abs(dot(row(V, a), row(V, b)) - (a === b)) < 1e-4, 'orthonormal');
+      // Exact Rayleigh trace tr(V M V^T) / tr must match returned share
+      let ray = 0,
+        tr = 0;
+      for (const k in mix) {
+        const c = +k,
+          w = mix[k];
+        tr += w * ax.trace[c];
+        for (let j = 0; j < 8; j++) {
+          const wl = w * ax.lambda[c * 8 + j],
+            u = ax.U.subarray((c * 8 + j) * 64, (c * 8 + j + 1) * 64);
+          for (let a = 0; a < 3; a++) {
+            let d = 0;
+            for (let t = 0; t < 64; t++) d += V[a * 64 + t] * u[t];
+            ray += wl * d * d;
+          }
+        }
+      }
+      assert.ok(Math.abs(ray / tr - share) < 1e-3, `share mismatch: ${share} vs ${ray / tr}`);
+      // Sign flip on a stored eigenvector must not change V
+      const flipped = { ...ax, U: Float32Array.from(ax.U) };
+      for (let t = 0; t < 64; t++) flipped.U[t] *= -1;
+      const B = directions(mix, flipped, R0).V;
+      const diff = Math.max(...V.map((x, i) => Math.abs(x - B[i])));
+      assert.ok(diff < 1e-3, `sign flip changed V by ${diff} (nc=${Object.keys(mix).length})`);
+    }
+  },
+  directionsSmoothBorder() {
+    // Interpolating across real ImageNet noise axes matches exact reference directions closely with no sign flips.
+    const aj = JSON.parse(readFileSync(new URL('../data/imagenet_s_noiseaxes.json', import.meta.url), 'utf8'));
+    const ab = readFileSync(new URL('../data/imagenet_s_noiseaxes.bin', import.meta.url));
+    const rec = new Float32Array(ab.buffer, ab.byteOffset, ab.byteLength / 4),
+      C = rec.length / 521;
+    const ax = {
+      trace: new Float32Array(C),
+      lambda: new Float32Array(C * 8),
+      U: new Float32Array(C * 512),
+    };
+    for (let c = 0; c < C; c++) {
+      ax.trace[c] = rec[c * 521];
+      ax.lambda.set(rec.subarray(c * 521 + 1, c * 521 + 9), c * 8);
+      ax.U.set(rec.subarray(c * 521 + 9, c * 521 + 521), c * 512);
+    }
+    const R0 = Float32Array.from(aj.R0.flat());
+    let prev = null;
+    for (let step = 0; step <= 20; step++) {
+      const t = step / 20,
+        mix = { 0: 1 - t, 1: t },
+        { V, share } = directions(mix, ax, R0);
+      assert.ok(V.every(Number.isFinite) && share > 0 && share <= 1);
+      for (let a = 0; a < 3; a++)
+        for (let b = 0; b < 3; b++)
+          assert.ok(Math.abs(dot(row(V, a), row(V, b)) - (a === b)) < 1e-4, 'orthonormal');
+      // Exact Rayleigh share check against M = (1 - t) M_0 + t M_1
+      let ray = 0,
+        tr = 0;
+      for (const k in mix) {
+        const c = +k,
+          w = mix[k];
+        tr += w * ax.trace[c];
+        for (let j = 0; j < 8; j++) {
+          const wl = w * ax.lambda[c * 8 + j],
+            u = ax.U.subarray((c * 8 + j) * 64, (c * 8 + j + 1) * 64);
+          for (let a = 0; a < 3; a++) {
+            let d = 0;
+            for (let q = 0; q < 64; q++) d += V[a * 64 + q] * u[q];
+            ray += wl * d * d;
+          }
+        }
+      }
+      assert.ok(Math.abs(ray / tr - share) < 1e-4, `step ${step}: share ${share} vs ${ray / tr}`);
+      if (prev) {
+        let d2 = 0;
+        for (let k = 0; k < 192; k++) d2 += (V[k] - prev[k]) ** 2;
+        assert.ok(Math.sqrt(d2) < 0.75, `sign flip or jump at step ${step}: ${Math.sqrt(d2)}`);
+      }
+      prev = V;
+    }
+  },
   noiseField() {
     // the noise point varies smoothly over the globe, every few tiles, and covers the noise sphere
     const F = noiseField(123),
@@ -826,6 +945,14 @@ const tests = {
       Math.max(...rest(z).map((x, t) => Math.abs(x - rest(Array.from(z0))[t]))) < 1e-5,
       'elsewhere z is the seed’s',
     );
+    // own = true preserves z0's own length along the 3 directions
+    const zOwn = Array.from(tileZ(V, p, 1, z0, true)),
+      ownLen = Math.hypot(dot(Array.from(z0), row(V, 0)), dot(Array.from(z0), row(V, 1)), dot(Array.from(z0), row(V, 2)));
+    for (let a = 0; a < 3; a++)
+      assert.ok(
+        Math.abs(dot(zOwn, row(V, a)) - ownLen * p[a]) < 1e-5,
+        `own=true along direction ${a}: ${dot(zOwn, row(V, a))}`,
+      );
   },
   cellsNear() {
     // the cull keeps every cell the frame's own test keeps, in index order, and visits few close in

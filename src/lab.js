@@ -10,13 +10,13 @@
 //   rng, gauss, hash2    seeded random numbers and hashing, so every tile is reproducible
 //   Z, PRESENT_MS, DATA, fmt   the generator's z size, the views' frame pacing, where the weights are downloaded from
 //                        (config.js), a number formatter
-import { createFastGAN, fastganBatchInfo } from './fastgan.js?v=20261206u';
+import { createFastGAN, fastganBatchInfo } from './fastgan.js?v=20261207o';
 import { DATA } from './config.js';
-import { createCaps, isSmall, loading, loaded, noFit } from './caps.js?v=20261206u';
-import { createFlux2Decoder } from './flux2dec.js?v=20261206u';
-import { createSched, planSlices, GPUQ } from './sched.js?v=20261206u';
+import { createCaps, isSmall, loading, loaded, noFit } from './caps.js?v=20261207o';
+import { createFlux2Decoder } from './flux2dec.js?v=20261207o';
+import { createSched, planSlices, GPUQ } from './sched.js?v=20261207o';
 import { createRates, stampsToMs } from './timing.js?v=20261201a';
-import { createTiles, decodeDepth } from './tiles.js?v=20261206u';
+import { createTiles, decodeDepth } from './tiles.js?v=20261207o';
 export { DATA };
 
 // Z: the generator's z size; E: the class embedding's size (classVec)
@@ -49,6 +49,154 @@ export function gpuLabel(info) {
     info.description ||
     'this GPU'
   );
+}
+function cleanRendererString(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  const angle = s.match(/^ANGLE\s*\([^,]+,\s*(.+)\)$/i);
+  if (angle) {
+    // Strip trailing backend token (e.g. ", D3D11" / ", OpenGL" / ", Vulkan") and shader model suffixes
+    s = angle[1].replace(/,\s*(?:D3D\d+|Direct3D\d*|OpenGL|Vulkan|Metal|SwiftShader)[^,]*$/i, '').trim();
+  }
+  s = s
+    .replace(/\((?:R|TM|C)\)/gi, '')
+    .replace(/\s+\(0x[0-9a-f]+\)/gi, '')
+    .replace(/\s+Direct3D\d+.*$/i, '')
+    .replace(/\s+vs_\d+_\d+.*$/i, '')
+    .replace(/\s+OpenGL\s+Engine.*$/i, '')
+    .replace(/\s+PCIe\/SSE2.*$/i, '')
+    .replace(/\s+Vulkan.*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (/swiftshader/i.test(s)) return 'SwiftShader';
+  if (/basic render/i.test(s)) return 'Microsoft WARP';
+  if (/llvmpipe/i.test(s)) return 'llvmpipe';
+  // Deduplicate repeated leading vendor names (e.g. "NVIDIA NVIDIA GeForce RTX 3080")
+  s = s.replace(/^(NVIDIA|AMD|Intel|Apple|Qualcomm|Arm|Microsoft)\s+\1\b/i, '$1');
+  if (/^Adreno\b/i.test(s)) s = `Qualcomm ${s}`;
+  else if (/^(?:Mali|Immortalis)\b/i.test(s)) s = `Arm ${s}`;
+  return s;
+}
+function vendorMatchesRenderer(vendor, renderer) {
+  const v = String(vendor || '').toLowerCase();
+  if (!v) return true;
+  const rx = {
+    nvidia: /nvidia|geforce|rtx|gtx|quadro|tesla|titan/i,
+    amd: /amd|radeon|ryzen|vega|rdna|instinct/i,
+    intel: /intel|iris|uhd|hd graphics|arc\b/i,
+    apple: /apple/i,
+    qualcomm: /qualcomm|adreno/i,
+    arm: /arm|mali|immortalis/i,
+    microsoft: /microsoft|warp|basic render/i,
+    google: /swiftshader/i,
+  }[v];
+  return !rx || rx.test(renderer);
+}
+function probeWebGLRenderer(vendor) {
+  if (typeof document === 'undefined') return '';
+  try {
+    const c = document.createElement('canvas');
+    c.width = c.height = 1;
+    const gl = c.getContext('webgl2') || c.getContext('webgl');
+    if (!gl) return '';
+    let raw = '';
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    if (ext) raw = gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '';
+    if (!raw) raw = gl.getParameter(gl.RENDERER) || '';
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    const cleaned = cleanRendererString(raw);
+    if (!cleaned || /^webgl\b/i.test(cleaned)) return '';
+    return vendorMatchesRenderer(vendor, cleaned) ? cleaned : '';
+  } catch {
+    return '';
+  }
+}
+// Most specific clean display name + hardware class across dedicated GPUs, laptop iGPUs, Apple Silicon, phones, and CPUs.
+export function gpuDeviceDetails(info = {}, software = false, opts = {}) {
+  const nav = opts.navigator || (typeof navigator !== 'undefined' ? navigator : null);
+  const ua = String(nav?.userAgent || '');
+  const isIPhone = /iPhone|iPod/i.test(ua);
+  const isIPad = /iPad/i.test(ua) || (/Macintosh/i.test(ua) && (nav?.maxTouchPoints || 0) > 1);
+  const isAndroid = /Android/i.test(ua);
+  const isPhone = isIPhone || (isAndroid && /Mobile/i.test(ua));
+  const isMac = /Macintosh|Mac OS X/i.test(ua) && !isIPad;
+  const vendor = String(info.vendor || '').toLowerCase();
+
+  let desc = cleanRendererString(info.description || '');
+  const rawDev = String(info.device || '').trim();
+  const devName =
+    rawDev && !/^0x[0-9a-f]+$/i.test(rawDev) && !/^[0-9a-f]{4,}$/i.test(rawDev)
+      ? rawDev
+          .split(/[-_]+/)
+          .filter(Boolean)
+          .map((w) =>
+            /^(rtx|gtx|rx|gpu|cpu|apu|arc|uhd|iris|xe|m\d+)$/i.test(w)
+              ? w.toUpperCase()
+              : w.charAt(0).toUpperCase() + w.slice(1),
+          )
+          .join(' ')
+      : '';
+  const glRend =
+    opts.glRenderer !== undefined
+      ? cleanRendererString(opts.glRenderer)
+      : !desc || /^apple gpu$/i.test(desc)
+        ? probeWebGLRenderer(vendor)
+        : '';
+  if (!desc && glRend && vendorMatchesRenderer(vendor, glRend)) desc = glRend;
+
+  const fallback = gpuLabel(info);
+  let name = desc || devName || (fallback !== 'this GPU' ? fallback : '');
+  if (!name || /^apple gpu$/i.test(name)) {
+    if (isIPhone) name = 'Apple GPU (iPhone)';
+    else if (isIPad) name = 'Apple GPU (iPad)';
+    else if (isMac && (vendor === 'apple' || /^apple/i.test(name))) name = 'Apple Silicon GPU';
+    else if (isAndroid) name = 'Mobile GPU';
+    else if (!name) name = software ? 'Software CPU' : 'WebGPU Processor';
+  }
+  const softDetected = software || /swiftshader|warp|llvmpipe|basic render|software|cpu\b/i.test(name);
+  if (softDetected && !/\bcpu\b/i.test(name)) {
+    name = /swiftshader|warp|llvmpipe|basic render/i.test(name) ? `${name} (CPU)` : `CPU (${name})`;
+  }
+
+  let kind = 'Processor',
+    shortKind = 'Compute';
+  const combined = `${vendor} ${info.architecture || ''} ${name}`.toLowerCase();
+  if (softDetected) {
+    kind = 'Software CPU';
+    shortKind = 'CPU';
+  } else if (isPhone || /adreno|mali|immortalis|powervr|xclipse/i.test(combined)) {
+    kind = 'Mobile GPU';
+    shortKind = 'Mobile GPU';
+  } else if (vendor === 'apple' || /apple\s+(m\d|silicon|gpu)/i.test(combined)) {
+    kind = isIPad ? 'Mobile GPU' : 'Unified GPU';
+    shortKind = 'GPU';
+  } else if (
+    (vendor === 'intel' || /\bintel\b/i.test(combined)) &&
+    !/\barc\s*[ab]\d{3}/i.test(combined)
+  ) {
+    kind = 'Integrated GPU';
+    shortKind = 'iGPU';
+  } else if (
+    (vendor === 'amd' || /\bamd\b|\bradeon\b/i.test(combined)) &&
+    !/\brx\b|\bpro\b|\binstinct\b|\bfirepro\b|\bnavi\b/i.test(combined) &&
+    /(radeon\s+graphics|vega|\b[678]\d0m\b|ryzen|renoir|cezanne|rembrandt|phoenix|hawk|strix|integrated)/i.test(
+      combined,
+    )
+  ) {
+    kind = 'Integrated GPU';
+    shortKind = 'iGPU';
+  } else if (
+    vendor === 'nvidia' ||
+    vendor === 'amd' ||
+    /\b(geforce|rtx|gtx|quadro|tesla|titan|radeon|arc\s*[ab]\d{3})\b/i.test(combined)
+  ) {
+    kind = 'Dedicated GPU';
+    shortKind = 'GPU';
+  }
+  return { name, kind, shortKind, software: softDetected };
+}
+export function gpuDeviceLabel(info, software = false) {
+  return gpuDeviceDetails(info, software).name;
 }
 // The GPU stopped for this page (a driver reset, a crash, or memory taken back): a notice over the page with a Reload
 // button, since nothing can run on a lost device. Once per page.
@@ -313,9 +461,8 @@ export async function cachedBytes(name, onStatus, opts) {
 // Conv into O[0 .. maxBatch*3072) and raw (centre pixel channels 0-2: 0.5 + x / 2) into O[maxBatch*3072 ..).
 // For K <= 5 (preview.json uses K = 5), uses an 8x8 workgroup tiled vec4f shared-memory kernel (<=14 KiB LDS,
 // ~44x less global latent traffic & coalesced [tap, ch, rgb] weights), capturing raw channels 0-2 from shared memory.
-const previewCode = (K, maxBatch) => {
-  const R = K >> 1,
-    RAW_OFF = maxBatch * 3072;
+const previewCode = (K) => {
+  const R = K >> 1;
   if (K <= 5) {
     const S = 8 + K - 1,
       S2 = S * S,
@@ -324,7 +471,7 @@ const previewCode = (K, maxBatch) => {
 @group(0) @binding(0) var<storage, read> L: array<vec4f>;
 @group(0) @binding(1) var<storage, read_write> O: array<f32>;
 @group(0) @binding(2) var<storage, read> M: array<f32>;
-const RAW_OFF = ${RAW_OFF}u;
+@group(0) @binding(3) var<uniform> P: vec4u;
 var<workgroup> T: array<vec4f, ${S2 * 4}>;
 var<workgroup> Ws: array<f32, ${K2 * 48}>;
 @compute @workgroup_size(8, 8)
@@ -369,14 +516,15 @@ fn main(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_id) l: vec3u
   let op = (ty0 + l.y) * 32u + tx0 + l.x;
   let o = clamp(acc, vec3f(0.0), vec3f(1.0));
   O[bo + 3u * op] = o.x; O[bo + 3u * op + 1u] = o.y; O[bo + 3u * op + 2u] = o.z;
-  O[RAW_OFF + bo + 3u * op] = raw.x; O[RAW_OFF + bo + 3u * op + 1u] = raw.y; O[RAW_OFF + bo + 3u * op + 2u] = raw.z;
+  O[P.x + bo + 3u * op] = raw.x; O[P.x + bo + 3u * op + 1u] = raw.y; O[P.x + bo + 3u * op + 2u] = raw.z;
 }`;
   }
   return `
 @group(0) @binding(0) var<storage, read> L: array<f32>;
 @group(0) @binding(1) var<storage, read_write> O: array<f32>;
 @group(0) @binding(2) var<storage, read> M: array<f32>;
-const K = ${K}u; const R = ${R}; const RAW_OFF = ${RAW_OFF}u;
+@group(0) @binding(3) var<uniform> P: vec4u;
+const K = ${K}u; const R = ${R};
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) g: vec3u) {
   let p = g.x; if (p >= 1024u) { return; }
@@ -393,7 +541,7 @@ fn main(@builtin(global_invocation_id) g: vec3u) {
   O[bo + 3u * p] = o.x; O[bo + 3u * p + 1u] = o.y; O[bo + 3u * p + 2u] = o.z;
   let rc = bl + p * 32u;
   let raw = clamp(vec3f(L[rc], L[rc + 1u], L[rc + 2u]) * 0.5 + 0.5, vec3f(0.0), vec3f(1.0));
-  O[RAW_OFF + bo + 3u * p] = raw.x; O[RAW_OFF + bo + 3u * p + 1u] = raw.y; O[RAW_OFF + bo + 3u * p + 2u] = raw.z;
+  O[P.x + bo + 3u * p] = raw.x; O[P.x + bo + 3u * p + 1u] = raw.y; O[P.x + bo + 3u * p + 2u] = raw.z;
 }`;
 };
 
@@ -526,9 +674,26 @@ export async function createLab({ onStatus = () => {} } = {}) {
   // it does.
   const q = new URLSearchParams(location.search);
   const stamps = adapter.features.has('timestamp-query') && !q.has('nots');
-  const device = await adapter.requestDevice({
-    requiredFeatures: [...(hasF16 ? ['shader-f16'] : []), ...(stamps ? ['timestamp-query'] : [])],
-  });
+  const requiredFeatures = [
+    ...(hasF16 ? ['shader-f16'] : []),
+    ...(stamps ? ['timestamp-query'] : []),
+  ];
+  const al = adapter.limits,
+    requiredLimits = {};
+  if (!SMALL_DEVICE && al) {
+    // Request up to 512 MiB single-buffer / storage-binding limits when supported so high-VRAM workstation/datacenter
+    // GPUs can scale batch tiers above 32; phones/tablets stay strictly on WebGPU defaults.
+    const wantBuf = Math.min(al.maxBufferSize || 0, 512 * 2 ** 20);
+    if (wantBuf > 256 * 2 ** 20) requiredLimits.maxBufferSize = wantBuf;
+    const wantBind = Math.min(al.maxStorageBufferBindingSize || 0, 512 * 2 ** 20);
+    if (wantBind > 128 * 2 ** 20) requiredLimits.maxStorageBufferBindingSize = wantBind;
+  }
+  let device;
+  try {
+    device = await adapter.requestDevice({ requiredFeatures, requiredLimits });
+  } catch {
+    device = await adapter.requestDevice({ requiredFeatures });
+  }
   // What this machine can run (caps.js). The link option capmb=<MiB> has the views' builds count on that much GPU
   // memory and no more, to try a smaller machine here.
   const capmb = +q.get('capmb');
@@ -541,13 +706,22 @@ export async function createLab({ onStatus = () => {} } = {}) {
     fdec = null; // fdec: the full FLUX.2 decoder, once loaded (below)
   const fenced = new Set(); // the rejects of the fences being waited on (below): a lost GPU settles them
   // The one scheduler of this page's GPU work (sched.js). Any input counts as a touch; a hidden tab, a lost GPU and a
-  // switch of model or options hold it.
+  // switch of model or options hold it. All hardware GPUs run the same continuous adaptive controller (ivEst, stillScale,
+  // level, wdLat, batchCeil) with zero hard-coded device-class cliffs.
   const sched = createSched({
-    MOVE_MS: SMALL_DEVICE ? 240 : 160,
-    smoothMove: !SMALL_DEVICE && !caps.software,
+    MOVE_MS: 160,
+    smoothMove: !caps.software,
   });
-  for (const ev of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'wheel', 'keydown'])
+  for (const ev of ['pointerdown', 'pointerup', 'pointercancel', 'wheel', 'keydown'])
     addEventListener(ev, () => sched.touch(), { passive: true, capture: true });
+  // Ignore passive mouse hover (!e.buttons) so moving the cursor without dragging does not throttle batches for 1.5 s.
+  addEventListener(
+    'pointermove',
+    (e) => {
+      if (e.buttons || e.pointerType !== 'mouse') sched.touch();
+    },
+    { passive: true, capture: true },
+  );
   const seen = () => {
     sched[document.hidden ? 'hold' : 'release']('hidden');
     if (fdec) {
@@ -663,7 +837,19 @@ export async function createLab({ onStatus = () => {} } = {}) {
         ),
     };
   }
-  const gpuName = gpuLabel(adapter.info || {}); // older Chromium: no adapter.info
+  const rawGpuInfo = adapter.info || {};
+  const gpuName = gpuLabel(rawGpuInfo); // older Chromium: no adapter.info
+  const gpuDetails = gpuDeviceDetails(rawGpuInfo, caps.software);
+  const gpuDevice = gpuDetails.name;
+  const gpuInfo = {
+    vendor: rawGpuInfo.vendor || '',
+    architecture: rawGpuInfo.architecture || '',
+    device: rawGpuInfo.device || '',
+    description: rawGpuInfo.description || '',
+    software: gpuDetails.software,
+    kind: gpuDetails.kind,
+    shortKind: gpuDetails.shortKind,
+  };
   const names = await fetchRetry('data/classes.json');
   if (!names) throw new Error('data/classes.json: 404');
   // notes: startup files that failed to load, and what the page does without them, for its notice line
@@ -682,23 +868,52 @@ export async function createLab({ onStatus = () => {} } = {}) {
   const prevFit = await optional('data/preview.json?v=k5b', 'tiles show no quick previews');
   const PK = prevFit ? prevFit.k || 1 : 1,
     PN = 32 * PK * PK * 3 + 3; // neighbourhood size; weights and biases
-  const PREV_BYTES = 1024 * 3 * 4, // one colouring: 32 x 32 px of FP32 RGB
-    PREV_MAX_BATCH = 32; // holds up to 32 fitted previews, then 32 raw previews (768 KiB total; 32*PREV_BYTES is 256-byte aligned)
-  let prevPipe = null,
+  const PREV_BYTES = 1024 * 3 * 4; // one colouring: 32 x 32 px of FP32 RGB
+  let prevMaxBatch = 0,
+    prevPipe = null,
     prevRGB = null,
-    prevW = null;
-  if (prevFit) {
-    prevPipe = device.createComputePipeline({
-      layout: 'auto',
-      compute: {
-        module: device.createShaderModule({ code: previewCode(PK, PREV_MAX_BATCH) }),
-        entryPoint: 'main',
-      },
-    });
+    prevW = null,
+    prevU = null;
+  function ensurePreview(minBatch = 32) {
+    if (!prevFit) return;
+    const want = Math.max(32, Math.min(256, minBatch));
+    if (!prevPipe) {
+      prevPipe = device.createComputePipeline({
+        layout: 'auto',
+        compute: {
+          module: device.createShaderModule({ code: previewCode(PK) }),
+          entryPoint: 'main',
+        },
+      });
+    }
+    if (!prevU) {
+      prevU = device.createBuffer({
+        size: 16,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+    }
+    if (prevRGB && prevMaxBatch >= want) return;
+    if (prevRGB) prevRGB.destroy();
+    prevMaxBatch = want;
     prevRGB = device.createBuffer({
-      size: 2 * PREV_MAX_BATCH * PREV_BYTES,
+      size: 2 * prevMaxBatch * PREV_BYTES,
       usage: GPUBufferUsage.STORAGE,
-    }); // fitted[0..31], then raw[0..31]
+    }); // fitted[0..prevMaxBatch-1], then raw[0..prevMaxBatch-1]
+    device.queue.writeBuffer(prevU, 0, new Uint32Array([prevMaxBatch * 3072, 0, 0, 0]));
+  }
+  const makePrevBG = (net) =>
+    prevPipe &&
+    device.createBindGroup({
+      layout: prevPipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: net.lat } },
+        { binding: 1, resource: { buffer: prevRGB } },
+        { binding: 2, resource: { buffer: prevW } },
+        { binding: 3, resource: { buffer: prevU } },
+      ],
+    });
+  if (prevFit) {
+    ensurePreview(32);
     const fitW = new Float32Array(PN);
     if (PK <= 5) {
       for (let ky = 0; ky < PK; ky++)
@@ -749,27 +964,44 @@ export async function createLab({ onStatus = () => {} } = {}) {
     maxBatch: 1,
     maxMidBatch: 1,
     maxFullBatch: 1,
-    forceBatch: null, // null: fully automatic per device; 1|2|4|8|16|32: URL override (?batch=)
+    forceBatch: null, // null: fully automatic per device; 1..256 (pow2): URL override (?batch=)
   };
   // Ordered candidate [maxBatch, maxMidBatch, maxFullBatch, headroomMiB] tiers for this machine, model and precision.
-  // Three-tier depth-split sizing (32 x 64² <= 16 x 128² = 4 x 256² = 32 MB FP16) lets high-end GPUs scale smoothly
-  // to 16 or 32 on generator and <=64 px decodes while keeping total GPU memory utilization strictly safe via headroom
-  // checks (high tiers require 256-1024 MiB spare free VRAM after allocation, and small devices stay capped <=24 MiB).
-  const TIERS_1 = [[1, 1, 1, 0]],
+  // Three-tier depth-split sizing (32 x 64² <= 16 x 128² = 4 x 256²) starts every device safely at <=32/16/4;
+  // PROMO_TIERS above 32/16/4 are promoted lazily in place via net.growBatch() ONLY when a GPU proves real per-tile
+  // speedup at its current cap while staying within opLim, total-batch fluidity (<=65 ms), device limits, and VRAM headroom.
+  const MAX_BATCH = 256,
+    TIERS_1 = [[1, 1, 1, 0]],
     TIERS_2 = [[2, 2, 1, 0], ...TIERS_1],
-    TIERS_4 = [[4, 4, 1, 0], ...TIERS_2];
+    TIERS_4 = [[4, 4, 1, 0], ...TIERS_2],
+    PROMO_TIERS = [
+      [8, 8, 4, 128],
+      [16, 16, 4, 192],
+      [32, 16, 4, 256],
+      [64, 32, 8, 256],
+      [128, 32, 8, 384],
+      [256, 64, 16, 512],
+    ];
+  const lowMemBoot = () =>
+    caps.small ||
+    (caps.memGB != null && caps.memGB <= 4) ||
+    (caps.budgetMB != null && caps.budgetMB <= 384);
+  const batchCapKey = () => `batch:${model ? model.code : ''}`;
   function autoBatchPlan(half, gHalf, force) {
     if (caps.software) return { plan: TIERS_1, info: null };
     const info = model ? fastganBatchInfo(device, model.man, { half, gHalf }) : null;
     const fp16All = half && gHalf;
     let raw;
     if (force != null) {
-      const f = force >= 2 ? 1 << (31 - Math.clz32(Math.min(32, force))) : 1;
+      const f = force >= 2 ? 1 << (31 - Math.clz32(Math.min(MAX_BATCH, force))) : 1;
       if (f <= 1) raw = TIERS_1;
-      else if (SMALL_DEVICE) raw = fp16All ? [[Math.min(f, 4), Math.min(f, 4), 1, 0], ...TIERS_2] : TIERS_1;
+      else if (lowMemBoot()) raw = fp16All ? [[Math.min(f, 4), Math.min(f, 4), 1, 0], ...TIERS_2] : TIERS_1;
       else
         raw = fp16All
           ? [
+              [256, 64, 16],
+              [128, 32, 8],
+              [64, 32, 8],
               [32, 16, 4],
               [16, 16, 4],
               [8, 8, 4],
@@ -777,10 +1009,14 @@ export async function createLab({ onStatus = () => {} } = {}) {
               [4, 4, 1],
               [2, 2, 1],
               [1, 1, 1],
-            ].map(([b, bm, bf]) => [Math.min(f, b), Math.min(f, bm), Math.min(f, bf), 0])
+            ]
+              .filter(([b]) => b <= f)
+              .map(([b, bm, bf]) => [b, bm, bf, 0])
           : [[Math.min(f, 4), Math.min(f, 4), 1, 0], ...TIERS_2];
-    } else if (SMALL_DEVICE) {
-      const memOK = !navigator.deviceMemory || navigator.deviceMemory > 2;
+    } else if (lowMemBoot()) {
+      // Pre-measurement boot-OOM safety floor: start safely at <=4/4/1 without risky large VRAM probes on phones/
+      // low-memory devices; fast devices (e.g. M4 iPad) lazily scale up via maybePromote() once runtime proves room.
+      const memOK = (!caps.memGB || caps.memGB > 2) && (caps.budgetMB == null || caps.budgetMB > 192);
       raw = !fp16All || !stamps
         ? TIERS_1
         : memOK && (!info || info.extraMiB(4, 4, 1) <= 24)
@@ -791,16 +1027,16 @@ export async function createLab({ onStatus = () => {} } = {}) {
     } else {
       raw = fp16All
         ? [
-            [32, 16, 4, 1024],
-            [16, 16, 4, 512],
-            [16, 8, 4, 512],
-            [8, 8, 4, 256],
+            [32, 16, 4, 256],
+            [16, 16, 4, 192],
+            [16, 8, 4, 192],
+            [8, 8, 4, 128],
             [4, 4, 2, 0],
             ...TIERS_4,
           ]
         : [[4, 4, 1, 128], ...TIERS_2];
     }
-    const prevCap = caps.capped('batch');
+    const prevCap = caps.capped(batchCapKey());
     const seen = new Set(),
       plan = [];
     for (const [b, bm0, bf0, hr] of raw) {
@@ -820,7 +1056,8 @@ export async function createLab({ onStatus = () => {} } = {}) {
     if (!seen.has('1x1x1')) plan.push([1, 1, 1, 0]);
     return { plan, info };
   }
-  const netKey = () => `${opts.half && hasF16}${opts.gHalf && hasF16}:${opts.forceBatch ?? 'auto'}`;
+  const netKey = () =>
+    `${model ? model.code : ''}:${opts.half && hasF16}${opts.gHalf && hasF16}:${opts.forceBatch ?? 'auto'}`;
   async function clearNets() {
     const oldTuned = [];
     for (const n of nets.values()) {
@@ -848,9 +1085,9 @@ export async function createLab({ onStatus = () => {} } = {}) {
       lastErr = null,
       activeCrashKey = null;
     for (const [b, bm, bf, hr] of plan) {
-      if (b > 1 && !SMALL_DEVICE && info && caps.budgetMB == null) {
-        const need = info.extraMiB(b, bm, bf) + hr;
-        if (need > 0 && !(await caps.room(need))) continue;
+      if (b > 1 && !lowMemBoot() && info && caps.budgetMB == null) {
+        const need = Math.min(512, info.extraMiB(b, bm, bf) + hr);
+        if (need > 0 && !(await caps.room(need, { yield: true }))) continue;
       }
       const crashKey = trackBatchCrash && b > 1 ? `batch${b}x${bm}x${bf}` : null;
       if (crashKey) loading(crashKey);
@@ -879,7 +1116,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
         }
         lastErr = e;
         if (b > 1 && e && e.gpu) {
-          caps.cap('batch', Math.max(1, b >> 1), `batch ${b}/${bm}/${bf} did not fit in GPU memory`);
+          caps.cap(batchCapKey(), Math.max(1, b >> 1), `batch ${b}/${bm}/${bf} did not fit in GPU memory`);
           continue;
         }
         throw e;
@@ -889,16 +1126,8 @@ export async function createLab({ onStatus = () => {} } = {}) {
     opts.maxBatch = builtNet.maxBatch;
     opts.maxMidBatch = builtNet.maxMidBatch;
     opts.maxFullBatch = builtNet.maxFullBatch;
-    const prevBG =
-      prevPipe &&
-      device.createBindGroup({
-        layout: prevPipe.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: builtNet.lat } },
-          { binding: 1, resource: { buffer: prevRGB } },
-          { binding: 2, resource: { buffer: prevW } },
-        ],
-      });
+    ensurePreview(builtNet.maxBatch);
+    const prevBG = makePrevBG(builtNet);
     let opMs;
     try {
       opMs = await opTimes(builtNet);
@@ -909,12 +1138,19 @@ export async function createLab({ onStatus = () => {} } = {}) {
       }
     }
     const tileMs = opMs.reduce((a, x) => a + x, 0);
+    let decMs = 0;
+    for (let i = builtNet.nG; i < opMs.length; i++) decMs += opMs[i];
+    // Classify fastGPU purely from measured model-independent TAEF2 dec256 time (identical across R3GAN2-S/M/L) with
+    // no hard-coded device-class cliff: fast tablets/discrete GPUs warm-start cleanly while slower GPUs start gentle.
+    const decCutoff = half ? 6.5 : 12;
+    const fastGPU = !caps.software && (decMs > 0 ? decMs < decCutoff : tileMs > 0 && tileMs < 12);
     const entry = {
       net: builtNet,
       prevBG,
       opMs,
       tileMs,
-      fastGPU: !SMALL_DEVICE && !caps.software && tileMs > 0 && tileMs < 12,
+      decMs,
+      fastGPU,
       tuned: false,
       scale: 1,
       sa: 0,
@@ -927,6 +1163,8 @@ export async function createLab({ onStatus = () => {} } = {}) {
       storeMs: {},
       pvTailMs: {},
       probe: {},
+      promoting: false,
+      promoDone: false,
     };
     builtNet.tuned.finally(() => {
       entry.tuned = true;
@@ -1065,7 +1303,13 @@ export async function createLab({ onStatus = () => {} } = {}) {
   // push out the maps' (the noise globe's 162 tiles).
   const LAT_BYTES = 32768 * 4,
     LAT16_BYTES = 32768 * 2,
-    LAT_KEEP = SMALL_DEVICE ? 256 : 1024,
+    LAT_KEEP = (() => {
+      if (caps.budgetMB != null)
+        return Math.max(128, Math.min(1024, 64 * Math.floor((caps.budgetMB * 0.65) / 64)));
+      if (caps.memGB != null && caps.memGB < 8)
+        return Math.max(128, Math.min(1024, Math.round(((caps.memGB / 8) * 1024) / 64) * 64));
+      return caps.small ? 256 : 1024;
+    })(),
     keptLat = new Map(),
     spareLat = [],
     spareLat16 = [];
@@ -1185,32 +1429,32 @@ export async function createLab({ onStatus = () => {} } = {}) {
     }
   }
   const workDone = () => untilLost(device.queue.onSubmittedWorkDone());
-  // Display-rate- and device-adaptive GPU slice target: keeps high-refresh (120/144 Hz), laptop iGPU, and mobile frames
-  // smooth while avoiding excessive pass splitting on healthy fast GPUs, tightening on 60 Hz too when level < 0.7.
-  const sliceTarget = (st, built = null) => {
-    const iv = sched.stats.interval || 1000 / 60;
-    if (SMALL_DEVICE) return st === 'moving' ? 2.2 : st === 'touched' ? 3.2 : GPUQ.slice;
-    if (built && !built.fastGPU) {
-      if (st === 'moving') return sched.stats.level < 0.7 ? 1.8 : 2.5;
-      if (st === 'touched') return 3.0;
-      return 4.0;
-    }
+  const ivNow = () => sched.stats.ivEst || sched.stats.interval || 1000 / 60;
+  // Continuous display-rate and compositor-health GPU slice target (no hard-coded SMALL_DEVICE or fastGPU cliffs):
+  // always stays below one display frame and tightens continuously with sched.stillScale and sched.stats.level.
+  const sliceTarget = (st) => {
+    const iv = ivNow(),
+      sc = sched.stillScale,
+      lvl = sched.stats.level;
     if (st === 'moving') {
-      if (sched.stats.level < 0.7) return Math.min(3.0, Math.max(1.8, 0.24 * iv));
-      return Math.min(GPUQ.slice, Math.max(1.8, 0.44 * iv));
+      const bud = sched.budget;
+      const cap =
+        lvl < 0.7 ? Math.min(3.0, Math.max(1.5, 0.28 * iv)) : Math.min(GPUQ.slice, Math.max(1.5, 0.38 * iv));
+      return bud > 3.0 ? Math.min(cap, Math.max(1.5, 0.44 * bud)) : Math.min(cap, Math.max(1.5, 0.32 * iv));
     }
-    if (st === 'touched') return Math.min(GPUQ.slice, Math.max(3.2, 0.65 * iv));
-    return GPUQ.slice;
+    if (st === 'touched') return Math.max(1.5, Math.min(4.0, Math.max(1.8, 0.52 * iv)) * sc);
+    return Math.max(1.8, Math.min(5.5, Math.max(2.0, 0.72 * iv)) * sc);
   };
   const fluxSliceTarget = (st) => {
-    const iv = sched.stats.interval || 1000 / 60;
-    if (SMALL_DEVICE) return 2.5;
+    const iv = ivNow(),
+      sc = sched.stillScale,
+      lvl = sched.stats.level;
     if (st === 'moving') {
-      const frac = sched.stats.level < 0.7 ? 0.32 : 0.4;
-      return Math.min(3.2, Math.max(1.8, frac * iv));
+      const frac = lvl < 0.7 ? 0.28 : 0.36;
+      return Math.min(3.2, Math.max(1.6, frac * iv));
     }
-    if (st === 'touched') return Math.min(4.2, Math.max(2.5, 0.58 * iv));
-    return Math.min(6.0, Math.max(4.5, 0.8 * iv));
+    if (st === 'touched') return Math.max(1.8, Math.min(4.2, Math.max(2.2, 0.52 * iv)) * sc);
+    return Math.max(2.0, Math.min(5.5, Math.max(2.8, 0.72 * iv)) * sc);
   };
   const tailEst = (built, B, isPreview) =>
     isPreview
@@ -1240,12 +1484,14 @@ export async function createLab({ onStatus = () => {} } = {}) {
     for (let i = lo; i < hi; i++) pred += bMs[i];
     if (!(pred > 0.02)) return;
     const { opMs } = built,
-      ratio = Math.min(3.0, Math.max(0.22, got / pred)),
-      alpha = ratio < 0.72 || ratio > 1.38 ? 0.65 : 0.28,
+      cal = isGen ? built.bCalG : built.bCalD,
+      firstCal = !cal[B],
+      ratio = Math.min(firstCal ? 3.5 : 3.0, Math.max(firstCal ? 0.12 : 0.22, got / pred)),
+      alpha = firstCal ? 0.9 : ratio < 0.72 || ratio > 1.38 ? 0.65 : 0.28,
       fac = 1 - alpha + alpha * ratio;
     for (let i = lo; i < hi; i++)
       bMs[i] = Math.min(Math.max(4 * B * opMs[i], 8), Math.max(0.04 * opMs[i], bMs[i] * fac));
-    (isGen ? built.bCalG : built.bCalD)[B] = true;
+    cal[B] = true;
   }
   // Per-op GPU time estimate at batch size B >= 1: B=1 starts from opMs and refines gen/dec ranges independently;
   // uncalibrated B > 1 stages dynamically re-seed from the nearest already-calibrated B > 1 whenever one becomes
@@ -1526,6 +1772,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
       for (const b of P.kept.values()) b.destroy();
       P.kept.clear();
     }
+    passOn = false;
     passOf.clear();
     passUsed = 0;
     passMisses = 0;
@@ -1590,6 +1837,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
     reconfigure(async () => {
       if (model && model.code === code) return;
       dropLatents(); // another generator
+      sched.reset(); // fresh per-model pacing/health state (never inherit e.g. L's backoff on S)
       const old = model;
       const beforeOpts = { ...opts };
       if (initOpts) Object.assign(opts, initOpts);
@@ -1634,7 +1882,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
           await dropFlux2();
         }
         if (opts.decoder === 'flux2') await vae();
-        else if ((SMALL_DEVICE || (caps.budgetMB != null && caps.budgetMB < 1024)) && (fdec || fdecReady))
+        else if ((lowMemBoot() || (caps.budgetMB != null && caps.budgetMB < 1024)) && (fdec || fdecReady))
           await dropFlux2();
         if (model) await buildNet(true);
       } catch (e) {
@@ -1767,9 +2015,9 @@ export async function createLab({ onStatus = () => {} } = {}) {
       // moment Chrome drops frames (batchCeil < 8, or sched level < 0.7 while moving).
       let prevDone = null;
       const canPipeline = () =>
-        !SMALL_DEVICE &&
         !caps.software &&
         sched.batchCeil >= 8 &&
+        sched.stillScale >= 0.7 &&
         fdec.totalMs > 0 &&
         fdec.totalMs < 90 &&
         (sched.state !== 'moving' || sched.stats.level >= 0.7);
@@ -1816,13 +2064,14 @@ export async function createLab({ onStatus = () => {} } = {}) {
                         yes();
                       } else {
                         const st = sched.state,
-                          gap = SMALL_DEVICE
-                            ? 4
-                            : st === 'moving'
+                          gap =
+                            st === 'moving'
                               ? sched.stats.level < 0.6
                                 ? 4
                                 : 1
-                              : 2;
+                              : sched.stillScale < 0.7
+                                ? 4
+                                : 2;
                         setTimeout(yes, gap);
                       }
                     },
@@ -1922,7 +2171,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
     // the generator only, or the kept latents (a decoder change keeps them); the Conv step is the fence's
     // decoder pair, in the last slice (with kept latents, the only slice)
     const r = await onQueue(ctx, built, net.nG, queueItems(items), noise, (e, f) => {
-      // single fused Conv pass writes both fitted (offset 0) and raw (offset PREV_MAX_BATCH * 3072) colourings
+      // single fused Conv pass writes both fitted (offset 0) and raw (offset prevMaxBatch * 3072) colourings
       const stamp = f.pass(1),
         pass = e.beginComputePass(stamp ? { timestampWrites: stamp } : undefined);
       pass.setPipeline(prevPipe);
@@ -1931,7 +2180,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
       pass.end();
       ({ stored, storeTimed } = encodeSinks(e, f, items, (bi) => [
         { buffer: prevRGB, w: 32, off: bi * 3072 },
-        { buffer: prevRGB, w: 32, off: (PREV_MAX_BATCH + bi) * 3072 },
+        { buffer: prevRGB, w: 32, off: (prevMaxBatch + bi) * 3072 },
       ]));
     });
     if (r.gen && r.ms[0] !== undefined) rates.add('gen', r.ms[0], B, r.n[0]);
@@ -2034,12 +2283,128 @@ export async function createLab({ onStatus = () => {} } = {}) {
   const preview = (z, c, noise, keepId, sink) =>
     track(previewOnce, sched.context, z, c, noise, keepId, sink);
   const previewBatch = (items, noise) => track(previewBatchOnce, sched.context, items, noise);
+  // Lazily promotes scratch batch capacity in place via net.growBatch() once probeBatch proves the current cap is
+  // still gaining per-tile speedup AND live compositor health (stillScale >= 0.85), single-op latency, total-batch
+  // fluidity, device limits, and VRAM headroom all support the next tier. Never lets tiny decoder stages promote
+  // heavy generators (M/L) above 32; probes VRAM with yielding 128 MiB chunks to eliminate promotion rAF stalls.
+  function maybePromote(built, stKey) {
+    if (
+      caps.software ||
+      !stamps ||
+      !built.tuned ||
+      built.promoting ||
+      built.promoDone ||
+      !(opts.half && hasF16 && opts.gHalf) ||
+      opts.forceBatch != null ||
+      !model ||
+      sched.stillScale < 0.85 ||
+      !(stKey === 'gen' || stKey === 'dec128' || stKey === 'dec256')
+    )
+      return;
+    const tierCapOf = (b, bm, bf) => (stKey === 'dec256' ? bf : stKey === 'dec128' ? bm : b);
+    const curStageCap = tierCapOf(built.net.maxBatch, built.net.maxMidBatch, built.net.maxFullBatch);
+    if (sched.batchCeil < curStageCap) return;
+    const next = PROMO_TIERS.find(
+      ([b, bm, bf]) => b > built.net.maxBatch && tierCapOf(b, bm, bf) > curStageCap,
+    );
+    if (!next) {
+      built.promoDone = true;
+      return;
+    }
+    const [nB, nBM, nBF, hr] = next,
+      nextStageB = tierCapOf(nB, nBM, nBF),
+      capKey = batchCapKey();
+    const prevCap = caps.capped(capKey);
+    if ((prevCap && nB > prevCap.value) || noFit(`batch${nB}x${nBM}x${nBF}`)) {
+      built.promoDone = true;
+      return;
+    }
+    const info = fastganBatchInfo(device, model.man, { half: true, gHalf: true });
+    const smallMemCap = caps.small ? (caps.memGB ? caps.memGB * 24 : 32) : Infinity;
+    if (
+      !info.fitsLimits(nB, nBM, nBF) ||
+      (caps.budgetMB != null && info.extraMiB(nB, nBM, nBF) > caps.budgetMB * 0.35) ||
+      info.extraMiB(nB, nBM, nBF) > smallMemCap
+    ) {
+      built.promoDone = true;
+      return;
+    }
+    const iv = ivNow(),
+      sc = sched.stillScale,
+      opLim = Math.max(2.2, Math.min(8.5, Math.max(3.5, 0.8 * iv)) * sc),
+      batchLim = 65 * sc;
+    const fitsStage = (startOp, endOp, B) => {
+      const bMs = batchOpMs(built, B);
+      let m = 0,
+        tot = 0;
+      for (let i = startOp; i < endOp; i++) {
+        if (bMs[i] > m) m = bMs[i];
+        tot += bMs[i];
+      }
+      return m <= opLim && tot <= batchLim;
+    };
+    // Only allocate larger scratch if the promoted stage stays fluid under live opLim & batchLim
+    const stDepth = stKey === 'gen' ? 0 : +stKey.slice(3),
+      startOp = stKey === 'gen' ? 0 : built.net.nG,
+      endOp =
+        stKey === 'gen'
+          ? built.net.nG
+          : stDepth < 256 && built.net.stage(stDepth)
+            ? built.net.stage(stDepth).end
+            : built.opMs.length;
+    if (!fitsStage(startOp, endOp, nextStageB)) return;
+    // Never let tiny TAEF2 decoder stages (dec128/dec256) double a heavy generator's (M/L) scratch above 32
+    if (nB > 32 && stKey !== 'gen' && !fitsStage(0, built.net.nG, nB)) return;
+    built.promoting = true;
+    (async () => {
+      const curExtra = info.extraMiB(
+          built.net.maxBatch,
+          built.net.maxMidBatch,
+          built.net.maxFullBatch,
+        ),
+        need = Math.min(512, Math.max(0, info.extraMiB(nB, nBM, nBF) - curExtra) + hr);
+      // Probe bounded VRAM headroom with yielding 128 MiB chunks BEFORE holding the scheduler so rAF stays smooth.
+      if (!caps.small && caps.budgetMB == null && need > 0 && !(await caps.room(need, { yield: true }))) {
+        if (nets.get(netKey()) === built) {
+          caps.cap(capKey, built.net.maxBatch, `batch ${nB}/${nBM}/${nBF} did not have enough free VRAM`);
+          built.promoDone = true;
+        }
+        return;
+      }
+      if (nets.get(netKey()) !== built || built.net.maxBatch >= nB) return;
+      await reconfigure(async () => {
+        if (nets.get(netKey()) !== built || built.net.maxBatch >= nB) return;
+        const crashKey = caps.small ? `batch${nB}x${nBM}x${nBF}` : null;
+        if (crashKey) loading(crashKey);
+        let ok = false;
+        try {
+          ok = await built.net.growBatch(nB, nBM, nBF);
+        } finally {
+          if (crashKey) loaded(crashKey);
+        }
+        if (!ok) {
+          caps.cap(capKey, built.net.maxBatch, `batch ${nB}/${nBM}/${nBF} did not fit in GPU memory`);
+          built.promoDone = true;
+          return;
+        }
+        opts.maxBatch = built.net.maxBatch;
+        opts.maxMidBatch = built.net.maxMidBatch;
+        opts.maxFullBatch = built.net.maxFullBatch;
+        ensurePreview(built.net.maxBatch);
+        built.prevBG = makePrevBG(built.net);
+      });
+    })()
+      .catch(() => {})
+      .finally(() => {
+        built.promoting = false;
+      });
+  }
   // Saturation-aware auto-selector for a stage ('gen' | 'dec32' | 'dec64' | 'dec128' | 'dec256'):
-  // waits for gconvTune to finish, compares complete-stage median ms/tile directly (1 -> 2 -> 4 -> 8 -> 16 -> 32),
+  // waits for gconvTune to finish, compares complete-stage median ms/tile directly (1 -> 2 -> 4 -> ... -> 256),
   // and settles on the highest B that gives a real GPU throughput gain. Fast GPUs (measured tileMs < 12 ms at build,
-  // or >= 1.15x/1.25x gain at B=2/4) skip the B=1/2 startup dip on fast stages while still probing 8 -> 16 -> 32 (and
-  // full-res dec256 always probes from B=1 so mid-range GPUs never over-batch 256² convs).
-  function probeBatch(built, stKey, cap) {
+  // or >= 1.15x/1.25x gain at B=2/4) skip the B=1/2 startup dip on fast stages while still probing 8 -> 16 -> 32 -> ...
+  // (full-res dec256 always probes from B=1 so mid-range GPUs never over-batch 256² convs).
+  function probeBatch(built, stKey, cap, stageCap, allowPromote = false) {
     if (cap <= 1 || !stamps) return cap;
     if (!built.tuned) return Math.min(cap, 4);
     const medOf = (key, b, minN = 3) => {
@@ -2067,16 +2432,24 @@ export async function createLab({ onStatus = () => {} } = {}) {
         return mc <= 0.45 / bPrev;
       }
       if (prevFast && mc <= mp * 1.05) return true;
-      return mp / mc >= thr;
+      if (mp / mc >= thr) return true;
+      // Short stages (<= 2.5 ms total, e.g. taef2_32 at B=8/16) suffer 4-12% Chrome 0.1 ms timestamp quantization:
+      // collect >= 6 samples before rejecting and only reject on genuine per-tile regression.
+      if (mc * bCur <= 2.5) {
+        const pCur = built.probe[key] && built.probe[key][bCur];
+        if (!pCur || pCur.n < Math.max(minN, 6)) return null;
+        return mp / mc >= 1.0;
+      }
+      return false;
     };
-    if (!built.fastGPU && !SMALL_DEVICE && !caps.software) {
+    if (!built.fastGPU && !caps.software) {
       for (const k of stKey === 'gen' ? ['gen'] : ['gen', stKey]) {
         const m1 = medOf(k, 1, 3),
           heavyStage = k === 'gen' || k === 'dec128' || k === 'dec256',
           fastStage =
-            built.tileMs * built.scale < 14 &&
+            (built.decMs > 0 ? built.decMs * built.scale < 8 : built.tileMs * built.scale < 14) &&
             heavyStage &&
-            (fastOf(k, 1, 3) || (m1 != null && (k === 'gen' ? m1 < 6 : m1 < 8)));
+            (fastOf(k, 1, 3) || (m1 != null && m1 < 8));
         if (!fastStage) continue;
         if (gain(k, 1, 2, 1.15, 3) === true || gain(k, 1, 4, 1.25, 3) === true) {
           built.fastGPU = true;
@@ -2090,6 +2463,9 @@ export async function createLab({ onStatus = () => {} } = {}) {
       ? [
           [8, 16, 1.02, 4],
           [16, 32, 1.04, 4],
+          [32, 64, 1.04, 4],
+          [64, 128, 1.04, 4],
+          [128, 256, 1.04, 4],
         ]
       : [
           [1, 2, 1.08, 3],
@@ -2097,19 +2473,48 @@ export async function createLab({ onStatus = () => {} } = {}) {
           [4, 8, 1.04, 3],
           [8, 16, 1.02, 4],
           [16, 32, 1.04, 4],
+          [32, 64, 1.04, 4],
+          [64, 128, 1.04, 4],
+          [128, 256, 1.04, 4],
         ];
     if (fastSkip && cap <= 8) return cap;
     for (const [lo, hi, thr, minN] of ladder) {
       if (!ready(stKey, lo, minN)) return Math.min(cap, lo);
-      if (cap < hi) return lo;
+      if (cap < hi) {
+        if (allowPromote && lo === stageCap) {
+          const prevLo = lo >> 1;
+          if (prevLo >= 1 && gain(stKey, prevLo, lo, thr, Math.min(minN, prevLo < 4 ? 3 : minN)) === true)
+            maybePromote(built, stKey);
+        }
+        return lo;
+      }
       if (!ready(stKey, hi, minN)) return hi;
-      if (gain(stKey, lo, hi, thr, minN) === false) return lo;
+      const g = gain(stKey, lo, hi, thr, minN);
+      if (g === null) return hi;
+      if (g === false) {
+        // Periodic exponential-backoff re-probe so transient startup clock/compositor noise never locks out higher B forever.
+        const st = built.probe[stKey],
+          pLo = st && st[lo],
+          pHi = st && st[hi];
+        if (pLo && pHi) {
+          const rp = ((st.reprobe ??= {})[hi] ??= { at: pLo.n, gap: 20 });
+          if (pLo.n - rp.at >= rp.gap) {
+            rp.at = pLo.n;
+            rp.gap = Math.min(160, rp.gap * 2);
+            pHi.vals.length = 0;
+            pHi.n = 0;
+            pHi.fast = 0;
+            return hi;
+          }
+        }
+        return lo;
+      }
     }
     return Math.min(cap, ladder[ladder.length - 1][1]);
   }
   // Unified automatic runtime batch selector shared by flat maps and the globe:
-  // adapts to 3-tier depth capacity, user motion, measured GPU speed, single-op latency, live frame drops,
-  // first-wave responsiveness on slower GPUs, and measured per-stage GPU saturation (up to 32 on top hardware).
+  // adapts to 3-tier depth capacity, user motion, measured GPU speed, single-op latency, total-batch fluidity,
+  // live frame drops, first-wave responsiveness on slower GPUs, and measured per-stage GPU saturation (up to 256).
   function runtimeBatchCap({
     kind = 'image',
     depth = 256,
@@ -2123,53 +2528,54 @@ export async function createLab({ onStatus = () => {} } = {}) {
     const built = nets.get(netKey());
     if (!built) return 1;
     if (kind === 'image' && opts.decoder === 'flux2') return 1;
-    let cap =
+    const stageCap =
       kind === 'image' && depth === 256
         ? built.net.maxFullBatch
         : kind === 'image' && depth === 128
           ? built.net.maxMidBatch
           : built.net.maxBatch;
+    let cap = stageCap;
     if (cap <= 1) return 1;
     // Explicit ?batch=N override honours the requested batch directly (within the network's depth tier capacity).
     if (opts.forceBatch != null) return cap;
     const st = sched.state,
       lvl = sched.stats.level,
+      sc = sched.stillScale,
+      iv = ivNow(),
       liveTileMs = built.tileMs * built.scale;
     const isMoving = moving || zooming || st === 'moving';
-    // Fast discrete GPUs with clean frame pacing keep full adaptive batching during movement/zoom (slices are already
-    // cut to ~0.34-0.44x display interval and single-op latency is guarded by opLim below). Slower/integrated laptop
-    // GPUs prioritize silky 60 fps responsiveness while moving (strict B = 1, short 2.5 ms slices, zero queue backlog),
-    // B <= 4 while touched, and full adaptive batching once still.
-    const fastSmooth = !!built.fastGPU && sched.batchCeil >= 4;
+    // Fully continuous measurement-driven batch sizing (no hard-coded SMALL_DEVICE or !fastGPU cliffs):
+    // when moving has backed off to level ~0 (slow GPU or sustained moving stutter), drop cleanly to B = 1;
+    // otherwise single-op latency (opLim) and total-batch fluidity (batchLim) size every model & GPU continuously.
     if (isMoving) {
-      if (!fastSmooth) return 1;
-      if (kind === 'image' && depth >= 256) cap = Math.min(cap, fastMove ? 2 : 4);
-      else if (fastMove) cap = Math.min(cap, kind === 'image' && depth >= 128 ? 4 : 16);
-      else cap = Math.min(cap, kind === 'image' && depth >= 128 ? 16 : 32);
+      if (lvl < 0.1) return 1;
+      if (cursorMode) cap = Math.min(cap, 2);
+      if (kind === 'image' && depth >= 256)
+        cap = Math.min(cap, fastMove ? Math.max(2, built.net.maxFullBatch >> 1) : built.net.maxFullBatch);
+      else if (fastMove)
+        cap = Math.min(
+          cap,
+          kind === 'image' && depth >= 128
+            ? Math.max(4, built.net.maxMidBatch >> 2)
+            : Math.max(16, built.net.maxBatch >> 1),
+        );
     } else if (st === 'touched') {
-      cap = Math.min(cap, cursorMode ? 2 : fastSmooth ? 32 : 4);
+      if (cursorMode) cap = Math.min(cap, 2);
     }
-    // Gentle first-wave ramp on slower GPUs so center tiles pop in right away after resets
-    if (!built.fastGPU && liveTileMs > 25 && waveN < 2) return 1;
-    // Live frame-drop backoff (sched.js) + stage-aware GPU speed gate (don't cap fast 32/64 px stages by 256 px cost)
+    // Gentle first-wave ramp when a single tile itself takes > 25 ms so center tiles pop in right away after resets
+    if (liveTileMs > 25 && waveN < 2) return 1;
+    // Live frame-drop backoff (sched.js)
     cap = Math.min(cap, sched.batchCeil);
-    if (!built.fastGPU) {
-      if (liveTileMs > 120) cap = 1;
-      else if (liveTileMs > 55 && kind === 'image' && depth >= 128) cap = Math.min(cap, 2);
-    }
-    if (!stamps) cap = Math.min(cap, SMALL_DEVICE ? 1 : 4);
-    // Single-op latency guard over the ops this stage actually runs: kept-latent decodes skip generator ops 0..nG-1.
-    // Tighter opLim on !fastGPU laptops keeps still/touched batches from locking frames when the user starts panning.
-    const iv = sched.stats.interval || 1000 / 60,
-      opLim = built.fastGPU
-        ? isMoving
-          ? Math.min(7, Math.max(3.5, (lvl < 0.6 ? 0.45 : 0.6) * iv))
-          : st === 'touched'
-            ? Math.min(10, Math.max(5.5, 0.9 * iv))
-            : 12
+    if (!stamps) cap = Math.min(cap, liveTileMs > 40 ? 1 : liveTileMs > 20 ? 2 : 4);
+    // Universal single-op latency guard (opLim) and total-batch fluidity guard (batchLim) for ALL cap > 1 over the ops
+    // this stage actually runs (kept-latent decodes skip generator ops 0..nG-1). Automatically puts S at B=32/64 still
+    // & 16 moving, M at 16/4-8, L at 8/2-4, and laptops/phones at 1-4 from measured GPU cost alone.
+    const opLim = isMoving
+        ? Math.min(5.5, Math.max(2.2, (0.35 + 0.3 * lvl) * iv))
         : st === 'touched'
-          ? Math.min(5.5, Math.max(3.2, 0.4 * iv))
-          : Math.min(7.5, Math.max(4.5, 0.55 * iv)),
+          ? Math.max(2.0, Math.min(6.0, Math.max(2.8, 0.58 * iv)) * sc)
+          : Math.max(2.2, Math.min(8.5, Math.max(3.5, 0.8 * iv)) * sc),
+      batchLim = isMoving ? 26 * Math.max(0.35, lvl) : st === 'touched' ? 38 * sc : 65 * sc,
       startOp = kept && kind === 'image' ? built.net.nG : 0,
       endOp =
         kind === 'preview'
@@ -2179,13 +2585,17 @@ export async function createLab({ onStatus = () => {} } = {}) {
             : built.opMs.length;
     while (cap > 1) {
       const bMs = batchOpMs(built, cap);
-      let m = 0;
-      for (let i = startOp; i < endOp; i++) if (bMs[i] > m) m = bMs[i];
-      if (m <= opLim) break;
+      let m = 0,
+        tot = 0;
+      for (let i = startOp; i < endOp; i++) {
+        if (bMs[i] > m) m = bMs[i];
+        tot += bMs[i];
+      }
+      if (m <= opLim && tot <= batchLim) break;
       cap >>= 1;
     }
     const stageKey = kind === 'preview' ? 'gen' : `dec${depth}`;
-    return probeBatch(built, stageKey, cap);
+    return probeBatch(built, stageKey, cap, stageCap, st === 'still' && !isMoving);
   }
 
   // Class vector for a weighted mix of classes ({ index: weight }), scaled like the main demo's blend (norm sqrt(E)).
@@ -2211,6 +2621,8 @@ export async function createLab({ onStatus = () => {} } = {}) {
     noF16, // why FP16 can't run here ('' if it can)
     notes, // startup files that failed to load, and what the page does without them (sentences)
     gpuName,
+    gpuDevice,
+    gpuInfo,
     names,
     setModel,
     setOptions,

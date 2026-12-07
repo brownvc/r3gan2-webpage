@@ -1017,19 +1017,37 @@ for (const withIndex of [false, true]) {
   assert.equal(S.tiers[1].has(y), false);
   assert.equal(S.table.flagOf(y, PREVIEW), true);
   assert.equal(S.table.slotOf(x, 0), q);
-  // the dirty rows go up in one write each, then none
+  // the dirty 64-entry chunks go up in coalesced writes, then none
   S.table.clean();
   S.tiers[1].commit(y, S.tiers[1].take(y));
   writes.length = 0;
   S.syncTable();
   assert.deepEqual(
     writes.map((w) => w.slice(1)),
-    [[(flatAddr(y)[0] >> 9) * 512 * 32, (flatAddr(y)[0] >> 9) * 512 * 8, 512 * 8]],
+    [[(flatAddr(y)[0] >> 6) * 64 * 32, (flatAddr(y)[0] >> 6) * 64 * 8, 64 * 8]],
   );
   assert.equal(writes[0][0], S.tableBuffer);
   writes.length = 0;
   S.syncTable();
   assert.equal(writes.length, 0);
+  // contiguous dirty chunks merge into 1 writeBuffer; full clear uploads in 1 single writeBuffer
+  const y2 = tkey(9 + 64, 9), // adjacent 64-entry chunk in same row
+    yFar = tkey(9, 15); // non-contiguous chunk in a different row
+  put(t0, y);
+  put(t0, y2);
+  put(t0, yFar);
+  writes.length = 0;
+  S.syncTable();
+  assert.equal(writes.length, 2, 'two adjacent chunks coalesced into 1 write + 1 separate far chunk');
+  assert.equal(writes[0][3], 128 * 8, 'adjacent chunks merged to 128 entries');
+  assert.equal(writes[1][3], 64 * 8, 'far chunk kept at 64 entries');
+  S.clear();
+  writes.length = 0;
+  S.syncTable();
+  assert.equal(writes.length, 1, 'full clear uploads entire table in 1 coalesced writeBuffer');
+  assert.deepEqual(writes[0].slice(1), [0, 0, FLAT * 8]);
+  // restore y for the onScreen check below
+  put(t0, y);
   // onScreen: what the tiers keep
   S.onScreen = (kk) => kk === y;
   S.frame = 50;
@@ -1206,7 +1224,15 @@ for (const withIndex of [false, true]) {
   T6.commit(k, q, T6.gen(q));
   assert.equal(S.table.slotOf(k, 6), q);
   S.syncTable();
-  assert.deepEqual(writes, [[(e >> 9) * 512 * 36, (e >> 9) * 512 * 9, 512 * 9]]);
+  assert.deepEqual(writes, [[(e >> 6) * 64 * 36, (e >> 6) * 64 * 9, 64 * 9]]);
+  // tail chunk clamps to entries when entries is not a multiple of 64 (e.g. globe cell counts)
+  const TTail = tileTable(100, 2, cellAddr);
+  TTail.show(99, 0, 1);
+  assert.deepEqual(TTail.dirtySpans(), [[64, 36]], 'tail chunk clamps to remaining 36 entries');
+  TTail.clean();
+  TTail.show(0, 0, 1);
+  TTail.show(70, 0, 2);
+  assert.deepEqual(TTail.dirtySpans(), [[0, 100]], 'contiguous chunks including tail coalesce cleanly');
   // (k) a killed tier after resize() cannot commit dead slots into the live table
   const deadTier = S.tiers[6];
   S.resize(
@@ -1374,6 +1400,59 @@ for (const withIndex of [false, true]) {
     });
   }, /boom/);
   assert.equal(badCommits, 0, 'failed batch skips deferred commits');
+  // High-batch storage param buffer: 128 tiles x (2 tiers + 4 pyramid levels) = 768 targets (> old 512 uniform cap)
+  const SBig = T.store([
+    { name: 't16', px: 16, slots: 256 },
+    { name: 't32', px: 32, slots: 256 },
+  ]);
+  const encBig = dev.createCommandEncoder();
+  const bigSinks = Array.from({ length: 128 }, (_, i) => {
+    const s16 = SBig.tiers[0].take(i),
+      s32 = SBig.tiers[1].take(i),
+      t16 = SBig.tiers[0].target(s16, 0),
+      t32 = SBig.tiers[1].target(s32, 0);
+    return T.sink([t16, t32, ...P.targets(P.index.cells(i, 0, 1, 1), t16)]);
+  });
+  passes.length = 0;
+  writes.length = 0;
+  assert.equal(
+    T.batch(encBig, () => {
+      for (let i = 0; i < bigSinks.length; i++)
+        assert.equal(bigSinks[i].encode(encBig, [{ buffer: srcBuf, w: 32, off: i * 3072 }]), true);
+    }),
+    true,
+  );
+  assert.equal(passes.length, 3, '128 tiles x 6 targets still coalesce into 3 passes');
+  assert.equal(writes[0].data.length, 768 * 8, '768 storage param structs uploaded in one write');
+}
+
+// Continuous memory-budget adaptive sizing (budgetMB / memGB) in flatSizes & globeSizes: monotonic, integer slots,
+// zero cliff at memGB=8 (matches desktop), and compact footprint on constrained viewports (?capmb=256/512)
+{
+  const deskFlat = flatSizes({ W: 1600, H: 1000 });
+  assert.deepEqual(flatSizes({ W: 1600, H: 1000, memGB: 8 }), deskFlat, 'memGB=8 matches desktop flatSizes');
+  const f256 = flatSizes({ W: 780, H: 1688, budgetMB: 256 }),
+    f512 = flatSizes({ W: 780, H: 1688, budgetMB: 512 }),
+    f1024 = flatSizes({ W: 780, H: 1688, budgetMB: 1024 }),
+    f256_1 = flatSizes({ W: 780, H: 1688, budgetMB: 256, screens: 1 }),
+    fMob = flatSizes({ W: 390, H: 844, budgetMB: 256 }),
+    fMobDesk = flatSizes({ W: 390, H: 844 }),
+    fMob1 = flatSizes({ W: 390, H: 844, budgetMB: 256, screens: 1 });
+  assert.ok(f256.mib < f512.mib && f512.mib < f1024.mib, `flatSizes scales monotonically: ${f256.mib} < ${f512.mib} < ${f1024.mib}`);
+  assert.ok(f256_1.mib < f256.mib, `screens=1 < screens=2 under budgetMB=256: ${f256_1.mib} < ${f256.mib}`);
+  assert.ok(f256.mib < 240 && f256_1.mib < 170, `390x844@2x under budgetMB=256 fits cleanly: 2x=${f256.mib}, 1x=${f256_1.mib} MiB`);
+  assert.ok(fMob.mib < fMobDesk.mib && fMob1.mib < 130, `390x844@1x adapts down cleanly: ${fMob.mib} < ${fMobDesk.mib}, 1x=${fMob1.mib} MiB`);
+  assert.ok(f256.tiers.every((t) => Number.isInteger(t.slots) && t.slots > 0));
+  const m2 = flatSizes({ W: 1600, H: 1000, memGB: 2 }),
+    m4 = flatSizes({ W: 1600, H: 1000, memGB: 4 });
+  assert.ok(m2.mib < m4.mib && m4.mib < deskFlat.mib, `memGB scales smoothly: ${m2.mib} < ${m4.mib} < ${deskFlat.mib}`);
+  const deskGlobe = globeSizes({ level: 7, W: 1600, H: 1000 });
+  assert.deepEqual(globeSizes({ level: 7, W: 1600, H: 1000, memGB: 8 }), deskGlobe, 'memGB=8 matches desktop globeSizes');
+  const g256 = globeSizes({ level: 7, W: 1600, H: 1000, budgetMB: 256 }),
+    g512 = globeSizes({ level: 7, W: 1600, H: 1000, budgetMB: 512 }),
+    g1024 = globeSizes({ level: 7, W: 1600, H: 1000, budgetMB: 1024 });
+  assert.ok(g256.mib < g512.mib && g512.mib < g1024.mib, `globeSizes scales monotonically: ${g256.mib} < ${g512.mib} < ${g1024.mib}`);
+  assert.ok(g256.tiers.every((t) => Number.isInteger(t.slots) && t.slots > 0));
 }
 
 console.log('tiles.js: all checks passed');

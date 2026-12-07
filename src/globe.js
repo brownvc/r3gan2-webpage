@@ -437,291 +437,880 @@ export function classMix(points, p, soft, blocked, spacing) {
   return mix;
 }
 
-// Symmetric eigendecomposition (cyclic Jacobi with threshold skipping) of an n x n matrix A (row-major, overwritten):
-// eigenvalues on its diagonal, eigenvectors in the columns of the returned matrix.
-function jacobi(A, n) {
-  const Q = new Float64Array(n * n);
-  for (let i = 0; i < n; i++) Q[i * n + i] = 1;
-  for (let sweep = 0; sweep < 50; sweep++) {
-    let off = 0;
-    for (let i = 0; i < n; i++) {
-      const in_ = i * n;
-      for (let j = i + 1; j < n; j++) {
-        const v = A[in_ + j];
-        off += v * v;
+// Symmetric eigendecomposition (Householder tridiagonalization + implicit QL, EISPACK tred2/tql2) of an n x n
+// symmetric matrix A (row-major, overwritten in place with orthonormal eigenvectors as columns; eigenvalues written
+// to d[0..n-1]). Reusable scratch buffers avoid per-call heap allocations in directions().
+const _DIR_Z = 64,
+  _DIR_MAX_N = 64,
+  _DIR_MAX_M = 20,
+  _eigD = new Float64Array(_DIR_MAX_M),
+  _eigE = new Float64Array(_DIR_MAX_M);
+function eigSym(A, d, n) {
+  if (n <= 0) return;
+  if (n === 1) {
+    d[0] = A[0];
+    A[0] = 1;
+    return;
+  }
+  const e = _eigE;
+  for (let i = 0; i < n; i++) d[i] = A[(n - 1) * n + i];
+  for (let i = n - 1; i > 0; i--) {
+    let scale = 0,
+      h = 0;
+    for (let k = 0; k < i; k++) scale += Math.abs(d[k]);
+    if (scale === 0) {
+      e[i] = d[i - 1];
+      for (let j = 0; j < i; j++) {
+        d[j] = A[(i - 1) * n + j];
+        A[i * n + j] = 0;
+        A[j * n + i] = 0;
+      }
+    } else {
+      for (let k = 0; k < i; k++) {
+        d[k] /= scale;
+        h += d[k] * d[k];
+      }
+      let f = d[i - 1],
+        g = Math.sqrt(h);
+      if (f > 0) g = -g;
+      e[i] = scale * g;
+      h -= f * g;
+      d[i - 1] = f - g;
+      for (let j = 0; j < i; j++) e[j] = 0;
+      for (let j = 0; j < i; j++) {
+        f = d[j];
+        A[j * n + i] = f;
+        g = e[j] + A[j * n + j] * f;
+        for (let k = j + 1; k < i; k++) {
+          const akj = A[k * n + j];
+          g += akj * d[k];
+          e[k] += akj * f;
+        }
+        e[j] = g;
+      }
+      f = 0;
+      for (let j = 0; j < i; j++) {
+        e[j] /= h;
+        f += e[j] * d[j];
+      }
+      const hh = f / (h + h);
+      for (let j = 0; j < i; j++) e[j] -= hh * d[j];
+      for (let j = 0; j < i; j++) {
+        f = d[j];
+        g = e[j];
+        for (let k = j; k < i; k++) A[k * n + j] -= f * e[k] + g * d[k];
+        d[j] = A[(i - 1) * n + j];
+        A[i * n + j] = 0;
       }
     }
-    if (off < 1e-20) break;
-    const thresh = sweep < 3 ? (0.2 * Math.sqrt(off)) / (n * n) : 0;
-    for (let p = 0; p < n - 1; p++) {
-      const pn = p * n;
-      for (let q = p + 1; q < n; q++) {
-        const apq = A[pn + q];
-        if (Math.abs(apq) <= thresh || Math.abs(apq) < 1e-15) continue;
-        const app = A[pn + p],
-          aqq = A[q * n + q];
-        const th = (aqq - app) / (2 * apq),
-          t = (th >= 0 ? 1 : -1) / (Math.abs(th) + Math.sqrt(th * th + 1));
-        const c = 1 / Math.sqrt(t * t + 1),
-          s = t * c,
-          tau = s / (1 + c);
-        A[pn + p] = app - t * apq;
-        A[q * n + q] = aqq + t * apq;
-        A[pn + q] = A[q * n + p] = 0;
-        for (let k = 0; k < p; k++) {
-          const kn = k * n,
-            akp = A[kn + p],
-            akq = A[kn + q];
-          const np = akp - s * (akq + tau * akp),
-            nq = akq + s * (akp - tau * akq);
-          A[kn + p] = A[pn + k] = np;
-          A[kn + q] = A[q * n + k] = nq;
+    d[i] = h;
+  }
+  for (let i = 0; i < n - 1; i++) {
+    A[(n - 1) * n + i] = A[i * n + i];
+    A[i * n + i] = 1;
+    const h = d[i + 1];
+    if (h !== 0) {
+      for (let k = 0; k <= i; k++) d[k] = A[k * n + (i + 1)] / h;
+      for (let j = 0; j <= i; j++) {
+        let g = 0;
+        for (let k = 0; k <= i; k++) g += A[k * n + (i + 1)] * A[k * n + j];
+        for (let k = 0; k <= i; k++) A[k * n + j] -= g * d[k];
+      }
+    }
+    for (let k = 0; k <= i; k++) A[k * n + (i + 1)] = 0;
+  }
+  for (let j = 0; j < n; j++) {
+    d[j] = A[(n - 1) * n + j];
+    A[(n - 1) * n + j] = 0;
+  }
+  A[(n - 1) * n + (n - 1)] = 1;
+  e[0] = 0;
+  for (let i = 1; i < n; i++) e[i - 1] = e[i];
+  e[n - 1] = 0;
+  let f = 0,
+    tst1 = 0;
+  const eps = 2.220446049250313e-16;
+  for (let l = 0; l < n; l++) {
+    tst1 = Math.max(tst1, Math.abs(d[l]) + Math.abs(e[l]));
+    let m = l;
+    while (m < n - 1 && Math.abs(e[m]) > eps * tst1) m++;
+    if (m > l) {
+      let iter = 0;
+      do {
+        iter++;
+        let g = d[l],
+          p = (d[l + 1] - g) / (2 * e[l]);
+        let r = Math.sqrt(p * p + 1);
+        if (p < 0) r = -r;
+        d[l] = e[l] / (p + r);
+        d[l + 1] = e[l] * (p + r);
+        const dl1 = d[l + 1];
+        let h = g - d[l];
+        for (let i = l + 2; i < n; i++) d[i] -= h;
+        f += h;
+        p = d[m];
+        let c = 1,
+          c2 = 1,
+          c3 = 1,
+          el1 = e[l + 1],
+          s = 0,
+          s2 = 0;
+        for (let i = m - 1; i >= l; i--) {
+          c3 = c2;
+          c2 = c;
+          s2 = s;
+          g = c * e[i];
+          h = c * p;
+          const ei = e[i],
+            ap = Math.abs(p),
+            ae = Math.abs(ei);
+          r =
+            ap > ae
+              ? ap * Math.sqrt(1 + (ei / p) * (ei / p))
+              : ae === 0
+                ? 0
+                : ae * Math.sqrt(1 + (p / ei) * (p / ei));
+          if (r === 0) {
+            e[i + 1] = 0;
+            s = 0;
+            c = 1;
+            p = d[i];
+            d[i + 1] = h;
+          } else {
+            e[i + 1] = s * r;
+            s = ei / r;
+            c = p / r;
+            p = c * d[i] - s * g;
+            d[i + 1] = h + s * (c * g + s * d[i]);
+            for (let k = 0; k < n; k++) {
+              const kn = k * n;
+              h = A[kn + i + 1];
+              A[kn + i + 1] = s * A[kn + i] + c * h;
+              A[kn + i] = c * A[kn + i] - s * h;
+            }
+          }
         }
-        for (let k = p + 1; k < q; k++) {
-          const kn = k * n,
-            apk = A[pn + k],
-            akq = A[kn + q];
-          const np = apk - s * (akq + tau * apk),
-            nq = akq + s * (apk - tau * akq);
-          A[pn + k] = A[kn + p] = np;
-          A[kn + q] = A[q * n + k] = nq;
-        }
-        for (let k = q + 1; k < n; k++) {
-          const apk = A[pn + k],
-            aqk = A[q * n + k];
-          const np = apk - s * (aqk + tau * apk),
-            nq = aqk + s * (apk - tau * aqk);
-          A[pn + k] = A[k * n + p] = np;
-          A[q * n + k] = A[k * n + q] = nq;
-        }
-        for (let k = 0; k < n; k++) {
-          const kn = k * n,
-            qkp = Q[kn + p],
-            qkq = Q[kn + q];
-          Q[kn + p] = qkp - s * (qkq + tau * qkp);
-          Q[kn + q] = qkq + s * (qkp - tau * qkq);
-        }
+        p = (-s * s2 * c3 * el1 * e[l]) / dl1;
+        e[l] = s * p;
+        d[l] = c * p;
+      } while (Math.abs(e[l]) > eps * tst1 && iter < 40);
+    }
+    d[l] += f;
+    e[l] = 0;
+  }
+}
+
+// Reusable scratch buffers and per-axes Gram-block cache for directions() (single-threaded JS).
+const _dirG = new Float64Array(_DIR_MAX_N * _DIR_MAX_N),
+  _dirQ = new Float64Array(_DIR_MAX_M * _DIR_MAX_N),
+  _dirGQ = new Float64Array(_DIR_MAX_M * _DIR_MAX_N),
+  _dirH = new Float64Array(_DIR_MAX_M * _DIR_MAX_M),
+  _dirHw = new Float64Array(_DIR_MAX_M * _DIR_MAX_M),
+  _dirV = new Float64Array(3 * _DIR_Z),
+  _dirC = new Float64Array(9),
+  _dirCtC = new Float64Array(9),
+  _dirX = new Float64Array(9),
+  _dirQ3 = new Float64Array(9),
+  _dirD3 = new Float64Array(3),
+  _dirSeeds = new Int32Array(4),
+  _dirRCls = new Int32Array(_DIR_MAX_N),
+  _dirRRow = new Int32Array(_DIR_MAX_N),
+  _dirRS = new Float64Array(_DIR_MAX_N),
+  _dirRDiag = new Float64Array(_DIR_MAX_N),
+  _dirCStart = new Int32Array(64),
+  _dirCEnd = new Int32Array(64),
+  _dirAxesCache = new WeakMap();
+let _dirCls = new Int32Array(64),
+  _dirWts = new Float64Array(64);
+
+function _axesCache(axes) {
+  let c = _dirAxesCache.get(axes);
+  if (!c || c.U !== axes.U || c.lam !== axes.lambda) {
+    c = {
+      U: axes.U,
+      lam: axes.lambda,
+      ortho: new Int8Array(axes.trace.length),
+      pairs: new Map(),
+      mats: null,
+    };
+    _dirAxesCache.set(axes, c);
+  }
+  return c;
+}
+function _classOrtho(axes, cache, k) {
+  const st = cache.ortho[k];
+  if (st !== 0) return st > 0;
+  const U = axes.U,
+    base = k * 512;
+  for (let i = 0; i < 8; i++) {
+    const io = base + i * 64;
+    let d0 = 0;
+    for (let t = 0; t < 64; t++) d0 += U[io + t] * U[io + t];
+    if (Math.abs(d0 - 1) > 1e-4) {
+      cache.ortho[k] = -1;
+      return false;
+    }
+    for (let j = i + 1; j < 8; j++) {
+      const jo = base + j * 64;
+      let d = 0;
+      for (let t = 0; t < 64; t++) d += U[io + t] * U[jo + t];
+      if (Math.abs(d) > 1e-4) {
+        cache.ortho[k] = -1;
+        return false;
       }
     }
   }
-  return Q;
+  cache.ortho[k] = 1;
+  return true;
 }
-
-// Reusable scratch buffers for Block Lanczos inside directions() (single-threaded JS).
-const _DIR_Z = 64,
-  _DIR_MAX_M = 20,
-  _dirQ = new Float64Array(_DIR_MAX_M * _DIR_Z),
-  _dirMQ = new Float64Array(_DIR_MAX_M * _DIR_Z);
+function _pairGram(axes, cache, a, b) {
+  // Always a <= b: P[i * 8 + j] = dot(U_a[i], U_b[j]), independent of tile blend weights.
+  const key = a * 1048576 + b;
+  let P = cache.pairs.get(key);
+  if (P) return P;
+  if (cache.pairs.size >= 16384) cache.pairs.clear();
+  P = new Float32Array(64);
+  const U = axes.U,
+    ba = a * 512,
+    bb = b * 512;
+  for (let i = 0; i < 8; i++) {
+    const ao = ba + i * 64,
+      pi = i * 8;
+    for (let j = 0; j < 8; j++) {
+      const bo = bb + j * 64;
+      let d = 0;
+      for (let t = 0; t < 64; t++) d += U[ao + t] * U[bo + t];
+      P[pi + j] = d;
+    }
+  }
+  cache.pairs.set(key, P);
+  return P;
+}
+function _classMat(axes, cache, k) {
+  cache.mats ??= new Array(axes.trace.length);
+  let M = cache.mats[k];
+  if (M) return M;
+  // Packed upper triangle of 64x64 symmetric M_k = U_k diag(lambda_k) U_k^T (2080 floats, lazily built only for nc >= 7).
+  M = new Float32Array(2080);
+  const U = axes.U,
+    lam = axes.lambda,
+    lk = k * 8,
+    base = k * 512;
+  for (let j = 0; j < 8; j++) {
+    const lj = lam[lk + j];
+    if (!(lj > 0)) continue;
+    const uo = base + j * 64;
+    let idx = 0;
+    for (let a = 0; a < 64; a++) {
+      const lja = lj * U[uo + a];
+      for (let b = a; b < 64; b++) M[idx++] += lja * U[uo + b];
+    }
+  }
+  cache.mats[k] = M;
+  return M;
+}
+// Adaptive Block-4 Lanczos on an n x n symmetric matrix in _dirG (n <= 64); stops once top-3 Ritz residuals <= tol.
+function _blockLanczosSym(n, seedFromCols, seedBuf, seedOffs) {
+  const maxM = 16,
+    tol2 = 1e-4; // tol = 0.01 -> V med ~0.0009, p95 ~0.0066, share error <= 3e-5
+  let m = 0;
+  const addVec = (src, vOff) => {
+    const mo = m * n;
+    for (let t = 0; t < n; t++) _dirQ[mo + t] = src[vOff + t];
+    for (let pass = 0; pass < 2; pass++) {
+      for (let prev = 0; prev < m; prev++) {
+        const po = prev * n;
+        let d = 0;
+        for (let t = 0; t < n; t++) d += _dirQ[po + t] * _dirQ[mo + t];
+        for (let t = 0; t < n; t++) _dirQ[mo + t] -= d * _dirQ[po + t];
+      }
+    }
+    let n2 = 0;
+    for (let t = 0; t < n; t++) n2 += _dirQ[mo + t] * _dirQ[mo + t];
+    if (n2 > 1e-20) {
+      const inv = 1 / Math.sqrt(n2);
+      for (let t = 0; t < n; t++) _dirQ[mo + t] *= inv;
+      m++;
+      return true;
+    }
+    return false;
+  };
+  const matvecBlock = (from, to) => {
+    if (to - from === 4) {
+      const q0 = from * n,
+        q1 = (from + 1) * n,
+        q2 = (from + 2) * n,
+        q3 = (from + 3) * n;
+      for (let i = 0; i < n; i++) {
+        const ino = i * n;
+        let a0 = 0,
+          a1 = 0,
+          a2 = 0,
+          a3 = 0;
+        for (let t = 0; t < n; t++) {
+          const g = _dirG[ino + t];
+          a0 += g * _dirQ[q0 + t];
+          a1 += g * _dirQ[q1 + t];
+          a2 += g * _dirQ[q2 + t];
+          a3 += g * _dirQ[q3 + t];
+        }
+        _dirGQ[q0 + i] = a0;
+        _dirGQ[q1 + i] = a1;
+        _dirGQ[q2 + i] = a2;
+        _dirGQ[q3 + i] = a3;
+      }
+    } else {
+      for (let j = from; j < to; j++) {
+        const qo = j * n;
+        for (let i = 0; i < n; i++) {
+          const ino = i * n;
+          let a0 = 0;
+          for (let t = 0; t < n; t++) a0 += _dirG[ino + t] * _dirQ[qo + t];
+          _dirGQ[qo + i] = a0;
+        }
+      }
+    }
+  };
+  if (seedFromCols) {
+    for (let k = 0; k < 4; k++) {
+      const sk = seedOffs[k];
+      if (sk < 0 || !(_dirG[sk * n + sk] > 0)) break;
+      addVec(_dirG, sk * n);
+    }
+  } else {
+    for (let k = 0; k < 4; k++) {
+      if (seedOffs[k] < 0) break;
+      addVec(seedBuf, seedOffs[k]);
+    }
+  }
+  if (!m) return { m: 0, i0: -1, i1: -1, i2: -1, ev0: 0, ev1: 0, ev2: 0 };
+  matvecBlock(0, m);
+  const updateH = (oldM, newM) => {
+    for (let i = 0; i < newM; i++) {
+      const io = i * n;
+      for (let j = i < oldM ? oldM : i; j < newM; j++) {
+        const jo = j * n;
+        let d = 0;
+        for (let t = 0; t < n; t++) d += _dirQ[io + t] * _dirGQ[jo + t];
+        _dirH[i * _DIR_MAX_M + j] = _dirH[j * _DIR_MAX_M + i] = d;
+      }
+    }
+  };
+  updateH(0, m);
+  let i0 = -1,
+    i1 = -1,
+    i2 = -1,
+    ev0 = -1,
+    ev1 = -1,
+    ev2 = -1;
+  const solveH = () => {
+    for (let i = 0; i < m; i++) {
+      const so = i * _DIR_MAX_M,
+        doff = i * m;
+      for (let j = 0; j < m; j++) _dirHw[doff + j] = _dirH[so + j];
+    }
+    eigSym(_dirHw, _eigD, m);
+    i0 = i1 = i2 = -1;
+    ev0 = ev1 = ev2 = -1;
+    for (let i = 0; i < m; i++) {
+      const l = _eigD[i];
+      if (l > ev0) {
+        ev2 = ev1;
+        i2 = i1;
+        ev1 = ev0;
+        i1 = i0;
+        ev0 = l;
+        i0 = i;
+      } else if (l > ev1) {
+        ev2 = ev1;
+        i2 = i1;
+        ev1 = l;
+        i1 = i;
+      } else if (l > ev2) {
+        ev2 = l;
+        i2 = i;
+      }
+    }
+  };
+  const converged = () => {
+    // Exact Parseval residual: ||G v - ev v||^2 = ||G v||^2 - ev^2 for unit Ritz vector v.
+    for (let a = 0; a < 3; a++) {
+      const idx = a === 0 ? i0 : a === 1 ? i1 : i2,
+        ev = a === 0 ? ev0 : a === 1 ? ev1 : ev2;
+      if (idx < 0 || !(ev > 1e-12)) continue;
+      let gv2 = 0;
+      for (let t = 0; t < n; t++) {
+        let s = 0;
+        for (let j = 0; j < m; j++) s += _dirHw[j * m + idx] * _dirGQ[j * n + t];
+        gv2 += s * s;
+      }
+      if (gv2 - ev * ev > tol2 * ev * ev) return false;
+    }
+    return true;
+  };
+  let cursor = 0;
+  const limM = Math.min(maxM, n);
+  while (cursor < m && m < limM) {
+    if (m >= 8) {
+      solveH();
+      if (converged()) return { m, i0, i1, i2, ev0, ev1, ev2 };
+    }
+    const end = m;
+    for (let j = cursor; j < end && m < limM; j++) addVec(_dirGQ, j * n);
+    cursor = end;
+    if (m === end) break;
+    matvecBlock(end, m);
+    updateH(end, m);
+  }
+  solveH();
+  return { m, i0, i1, i2, ev0, ev1, ev2 };
+}
 
 // The three strongest noise directions of a class mix, as 3 rows of 64 (Float32Array(192)), and the share of the
 // output's variation they carry. The mix's metric is M = sum_k w_k U_k diag(lambda_k) U_k^T = B^T B over the stored
-// top-8 factors: for 1-2 classes (r <= 16) we diagonalise the tiny r x r Gram matrix B B^T directly; for larger blends
-// (high border blend) we run Block Lanczos (block size 4, up to 20 Krylov vectors, 20-30x faster than 64x64 Jacobi).
+// top-8 factors:
+//  - Single orthonormal class: direct top-3 rows of U_k (zero eigensolve).
+//  - 2..6 classes (r <= 48): assemble the r x r Gram matrix B B^T from lazily cached class-pair inner products
+//    P_{a,b} = U_a U_b^T (independent of tile weights), then solve via Householder QL (r <= 12) or adaptive Block-4
+//    Lanczos on G (seeded with G's top-4 columns, one Krylov power ahead of basis seeds).
+//  - 7+ classes: assemble the 64x64 metric M from lazily cached per-class upper-triangle M_k, then adaptive Block-4
+//    Lanczos on M.
 // They are then turned by the orthogonal map that brings them closest to the reference basis R0 (orthogonal Procrustes).
 export function directions(mix, axes, R0) {
   const Z = _DIR_Z,
-    keys = Object.keys(mix),
-    nc = keys.length;
-  if (!nc) return { V: Float32Array.from(R0), share: 0 };
-  const r = nc * 8,
-    B = new Float64Array(r * Z),
     U = axes.U,
-    lam = axes.lambda;
-  let tr = 0,
-    row = 0;
-  for (let ci = 0; ci < nc; ci++) {
-    const k = +keys[ci],
-      w = mix[keys[ci]];
-    tr += w * axes.trace[k];
-    for (let j = 0; j < 8; j++) {
-      const s = Math.sqrt(Math.max(0, w * lam[k * 8 + j])),
-        o = (k * 8 + j) * Z,
-        bo = row++ * Z;
-      for (let t = 0; t < Z; t++) B[bo + t] = U[o + t] * s;
+    lam = axes.lambda,
+    trace = axes.trace;
+  let nc = 0,
+    tr = 0,
+    domI = 0,
+    domW = -1;
+  for (const key in mix) {
+    const w = mix[key];
+    if (!(w > 0)) continue;
+    if (nc >= _dirCls.length) {
+      const nextC = new Int32Array(_dirCls.length * 2),
+        nextW = new Float64Array(_dirWts.length * 2);
+      nextC.set(_dirCls);
+      nextW.set(_dirWts);
+      _dirCls = nextC;
+      _dirWts = nextW;
     }
+    const k = +key;
+    tr += w * trace[k];
+    _dirCls[nc] = k;
+    _dirWts[nc] = w;
+    if (w > domW) {
+      domW = w;
+      domI = nc;
+    }
+    nc++;
   }
-  const V = new Float64Array(3 * Z);
-  let ev;
-  if (r <= 16) {
-    // Tiny Gram matrix B B^T (8x8 or 16x16)
-    const G = new Float64Array(r * r);
-    for (let i = 0; i < r; i++) {
-      const io = i * Z;
-      for (let j = i; j < r; j++) {
-        const jo = j * Z;
-        let d = 0;
-        for (let t = 0; t < Z; t++) d += B[io + t] * B[jo + t];
-        G[i * r + j] = G[j * r + i] = d;
+  if (!nc) return { V: Float32Array.from(R0), share: 0 };
+  const cache = _axesCache(axes),
+    V = _dirV;
+  let ev0 = -1,
+    ev1 = -1,
+    ev2 = -1;
+
+  if (nc === 1 && _classOrtho(axes, cache, _dirCls[0])) {
+    const k = _dirCls[0],
+      w = _dirWts[0],
+      lk = k * 8,
+      base = k * 512;
+    let i0 = 0,
+      i1 = 1,
+      i2 = 2,
+      l0 = lam[lk],
+      l1 = lam[lk + 1],
+      l2 = lam[lk + 2];
+    if (l1 > l0) {
+      let t = l0;
+      l0 = l1;
+      l1 = t;
+      t = i0;
+      i0 = i1;
+      i1 = t;
+    }
+    if (l2 > l1) {
+      let t = l1;
+      l1 = l2;
+      l2 = t;
+      t = i1;
+      i1 = i2;
+      i2 = t;
+    }
+    if (l1 > l0) {
+      let t = l0;
+      l0 = l1;
+      l1 = t;
+      t = i0;
+      i0 = i1;
+      i1 = t;
+    }
+    for (let j = 3; j < 8; j++) {
+      const lj = lam[lk + j];
+      if (lj > l2) {
+        if (lj > l0) {
+          l2 = l1;
+          i2 = i1;
+          l1 = l0;
+          i1 = i0;
+          l0 = lj;
+          i0 = j;
+        } else if (lj > l1) {
+          l2 = l1;
+          i2 = i1;
+          l1 = lj;
+          i1 = j;
+        } else {
+          l2 = lj;
+          i2 = j;
+        }
       }
     }
-    const Q = jacobi(G, r);
-    ev = Array.from({ length: r }, (_, i) => [G[i * r + i], i])
-      .sort((a, b) => b[0] - a[0])
-      .slice(0, 3);
-    for (let a = 0; a < Math.min(3, ev.length); a++) {
-      const [l, idx] = ev[a],
-        f = 1 / Math.sqrt(Math.max(l, 1e-30)),
-        vo = a * Z;
+    ev0 = w * l0;
+    ev1 = w * l1;
+    ev2 = w * l2;
+    const o0 = base + i0 * Z,
+      o1 = base + i1 * Z,
+      o2 = base + i2 * Z;
+    for (let t = 0; t < Z; t++) {
+      V[t] = U[o0 + t];
+      V[Z + t] = U[o1 + t];
+      V[2 * Z + t] = U[o2 + t];
+    }
+  } else if (nc <= 6) {
+    let r = 0;
+    for (let ci = 0; ci < nc; ci++) {
+      _dirCStart[ci] = r;
+      const k = _dirCls[ci],
+        w = _dirWts[ci],
+        lk = k * 8;
+      for (let j = 0; j < 8; j++) {
+        const wl = w * lam[lk + j];
+        if (wl > 0) {
+          _dirRCls[r] = k;
+          _dirRRow[r] = j;
+          _dirRDiag[r] = wl;
+          _dirRS[r] = Math.sqrt(wl);
+          r++;
+        }
+      }
+      _dirCEnd[ci] = r;
+    }
+    if (!r) return { V: Float32Array.from(R0), share: 0 };
+    for (let a = 0; a < nc; a++) {
+      const ka = _dirCls[a],
+        sa = _dirCStart[a],
+        ea = _dirCEnd[a];
+      if (sa === ea) continue;
+      if (_classOrtho(axes, cache, ka)) {
+        for (let i = sa; i < ea; i++) {
+          const ir = i * r;
+          for (let j = sa; j < ea; j++) _dirG[ir + j] = 0;
+          _dirG[ir + i] = _dirRDiag[i];
+        }
+      } else {
+        const P = _pairGram(axes, cache, ka, ka);
+        for (let i = sa; i < ea; i++) {
+          const ir = i * r,
+            ri = _dirRRow[i] * 8,
+            si = _dirRS[i];
+          for (let j = i; j < ea; j++) {
+            const v = si * _dirRS[j] * P[ri + _dirRRow[j]];
+            _dirG[ir + j] = _dirG[j * r + i] = v;
+          }
+        }
+      }
+      for (let b = a + 1; b < nc; b++) {
+        const kb = _dirCls[b],
+          sb = _dirCStart[b],
+          eb = _dirCEnd[b];
+        if (sb === eb) continue;
+        if (ka <= kb) {
+          const P = _pairGram(axes, cache, ka, kb);
+          for (let i = sa; i < ea; i++) {
+            const ir = i * r,
+              ri = _dirRRow[i] * 8,
+              si = _dirRS[i];
+            for (let j = sb; j < eb; j++) {
+              const v = si * _dirRS[j] * P[ri + _dirRRow[j]];
+              _dirG[ir + j] = _dirG[j * r + i] = v;
+            }
+          }
+        } else {
+          const P = _pairGram(axes, cache, kb, ka);
+          for (let i = sa; i < ea; i++) {
+            const ir = i * r,
+              ri = _dirRRow[i],
+              si = _dirRS[i];
+            for (let j = sb; j < eb; j++) {
+              const v = si * _dirRS[j] * P[_dirRRow[j] * 8 + ri];
+              _dirG[ir + j] = _dirG[j * r + i] = v;
+            }
+          }
+        }
+      }
+    }
+    if (r <= 12) {
+      eigSym(_dirG, _eigD, r);
+      let i0 = -1,
+        i1 = -1,
+        i2 = -1;
+      for (let i = 0; i < r; i++) {
+        const l = _eigD[i];
+        if (l > ev0) {
+          ev2 = ev1;
+          i2 = i1;
+          ev1 = ev0;
+          i1 = i0;
+          ev0 = l;
+          i0 = i;
+        } else if (l > ev1) {
+          ev2 = ev1;
+          i2 = i1;
+          ev1 = l;
+          i1 = i;
+        } else if (l > ev2) {
+          ev2 = l;
+          i2 = i;
+        }
+      }
+      V.fill(0);
+      const f0 = i0 >= 0 ? 1 / Math.sqrt(Math.max(ev0, 1e-30)) : 0,
+        f1 = i1 >= 0 ? 1 / Math.sqrt(Math.max(ev1, 1e-30)) : 0,
+        f2 = i2 >= 0 ? 1 / Math.sqrt(Math.max(ev2, 1e-30)) : 0;
       for (let j = 0; j < r; j++) {
-        const q = Q[j * r + idx] * f,
-          bo = j * Z;
-        for (let t = 0; t < Z; t++) V[vo + t] += q * B[bo + t];
+        const sj = _dirRS[j],
+          jr = j * r,
+          c0 = i0 >= 0 ? _dirG[jr + i0] * f0 * sj : 0,
+          c1 = i1 >= 0 ? _dirG[jr + i1] * f1 * sj : 0,
+          c2 = i2 >= 0 ? _dirG[jr + i2] * f2 * sj : 0,
+          uo = (_dirRCls[j] * 8 + _dirRRow[j]) * Z;
+        for (let t = 0; t < Z; t++) {
+          const u = U[uo + t];
+          V[t] += c0 * u;
+          V[Z + t] += c1 * u;
+          V[2 * Z + t] += c2 * u;
+        }
+      }
+    } else {
+      let s0 = -1,
+        s1 = -1,
+        s2 = -1,
+        s3 = -1,
+        d0 = -1,
+        d1 = -1,
+        d2 = -1,
+        d3 = -1;
+      for (let i = 0; i < r; i++) {
+        const d = _dirG[i * r + i];
+        if (d > d0) {
+          d3 = d2;
+          s3 = s2;
+          d2 = d1;
+          s2 = s1;
+          d1 = d0;
+          s1 = s0;
+          d0 = d;
+          s0 = i;
+        } else if (d > d1) {
+          d3 = d2;
+          s3 = s2;
+          d2 = d1;
+          s2 = s1;
+          d1 = d;
+          s1 = i;
+        } else if (d > d2) {
+          d3 = d2;
+          s3 = s2;
+          d2 = d;
+          s2 = i;
+        } else if (d > d3) {
+          d3 = d;
+          s3 = i;
+        }
+      }
+      _dirSeeds[0] = s0;
+      _dirSeeds[1] = s1;
+      _dirSeeds[2] = s2;
+      _dirSeeds[3] = s3;
+      const res = _blockLanczosSym(r, true, null, _dirSeeds);
+      const { m, i0, i1, i2 } = res;
+      ev0 = res.ev0;
+      ev1 = res.ev1;
+      ev2 = res.ev2;
+      if (!m) return { V: Float32Array.from(R0), share: 0 };
+      V.fill(0);
+      const f0 = i0 >= 0 ? 1 / Math.sqrt(Math.max(ev0, 1e-30)) : 0,
+        f1 = i1 >= 0 ? 1 / Math.sqrt(Math.max(ev1, 1e-30)) : 0,
+        f2 = i2 >= 0 ? 1 / Math.sqrt(Math.max(ev2, 1e-30)) : 0;
+      for (let t = 0; t < r; t++) {
+        let y0 = 0,
+          y1 = 0,
+          y2 = 0;
+        for (let j = 0; j < m; j++) {
+          const qvt = _dirQ[j * r + t],
+            jm = j * m;
+          if (i0 >= 0) y0 += _dirHw[jm + i0] * qvt;
+          if (i1 >= 0) y1 += _dirHw[jm + i1] * qvt;
+          if (i2 >= 0) y2 += _dirHw[jm + i2] * qvt;
+        }
+        const st = _dirRS[t],
+          c0 = y0 * f0 * st,
+          c1 = y1 * f1 * st,
+          c2 = y2 * f2 * st,
+          uo = (_dirRCls[t] * 8 + _dirRRow[t]) * Z;
+        for (let k = 0; k < Z; k++) {
+          const u = U[uo + k];
+          V[k] += c0 * u;
+          V[Z + k] += c1 * u;
+          V[2 * Z + k] += c2 * u;
+        }
       }
     }
   } else {
-    // Block Lanczos on M = B^T B (64x64) with block size 4, up to 20 orthonormal Krylov vectors
-    const tmp = new Float64Array(r);
-    const matvec = (src, sOff, dst, dOff) => {
-      for (let j = 0; j < r; j++) {
-        const bo = j * Z;
-        let d = 0;
-        for (let t = 0; t < Z; t++) d += B[bo + t] * src[sOff + t];
-        tmp[j] = d;
+    // nc >= 7: assemble exact 64x64 M = sum_ci w_ci M_{k_ci} from lazily cached upper-triangle M_k
+    _dirG.fill(0, 0, Z * Z);
+    for (let ci = 0; ci < nc; ci++) {
+      const w = _dirWts[ci],
+        Mk = _classMat(axes, cache, _dirCls[ci]);
+      let idx = 0;
+      for (let a = 0; a < Z; a++) {
+        const a64 = a * Z;
+        for (let b = a; b < Z; b++) _dirG[a64 + b] += w * Mk[idx++];
       }
-      dst.fill(0, dOff, dOff + Z);
-      for (let j = 0; j < r; j++) {
-        const tj = tmp[j];
-        if (!tj) continue;
-        const bo = j * Z;
-        for (let t = 0; t < Z; t++) dst[dOff + t] += tj * B[bo + t];
-      }
-    };
-    let m = 0;
-    const addVec = (vec, vOff) => {
-      const mo = m * Z;
-      for (let t = 0; t < Z; t++) _dirQ[mo + t] = vec[vOff + t];
-      for (let pass = 0; pass < 2; pass++)
-        for (let prev = 0; prev < m; prev++) {
-          const po = prev * Z;
-          let d = 0;
-          for (let t = 0; t < Z; t++) d += _dirQ[po + t] * _dirQ[mo + t];
-          for (let t = 0; t < Z; t++) _dirQ[mo + t] -= d * _dirQ[po + t];
-        }
-      let n2 = 0;
-      for (let t = 0; t < Z; t++) n2 += _dirQ[mo + t] * _dirQ[mo + t];
-      if (n2 > 1e-20) {
-        const inv = 1 / Math.sqrt(n2);
-        for (let t = 0; t < Z; t++) _dirQ[mo + t] *= inv;
-        m++;
-        return true;
-      }
-      return false;
-    };
-    // Seed up to 4 linearly independent starting vectors from the largest-norm rows of B
-    const norms = new Float64Array(r),
-      order = new Int32Array(r);
-    for (let j = 0; j < r; j++) {
-      const bo = j * Z;
-      let s = 0;
-      for (let t = 0; t < Z; t++) s += B[bo + t] * B[bo + t];
-      norms[j] = s;
-      order[j] = j;
     }
-    order.sort((a, b) => norms[b] - norms[a]);
-    for (let idx = 0; idx < r && m < 4; idx++) {
-      const j = order[idx];
-      if (!(norms[j] > 0)) break;
-      addVec(B, j * Z);
+    for (let a = 0; a < Z; a++) {
+      const a64 = a * Z;
+      for (let b = a + 1; b < Z; b++) _dirG[b * Z + a] = _dirG[a64 + b];
     }
-    let cursor = 0;
-    while (cursor < m && m < _DIR_MAX_M) {
-      const end = m;
-      for (let j = cursor; j < end; j++) matvec(_dirQ, j * Z, _dirMQ, j * Z);
-      for (let j = cursor; j < end && m < _DIR_MAX_M; j++) addVec(_dirMQ, j * Z);
-      cursor = end;
+    // Seed with up to 4 top nonzero rows (dominant class first, then any remaining classes)
+    let sn = 0;
+    const dk = _dirCls[domI],
+      dlk = dk * 8,
+      dBase = dk * 512;
+    for (let j = 0; j < 8 && sn < 4; j++) if (lam[dlk + j] > 0) _dirSeeds[sn++] = dBase + j * Z;
+    for (let ci = 0; ci < nc && sn < 4; ci++) {
+      if (ci === domI) continue;
+      const k = _dirCls[ci],
+        lk = k * 8,
+        base = k * 512;
+      for (let j = 0; j < 8 && sn < 4; j++) if (lam[lk + j] > 0) _dirSeeds[sn++] = base + j * Z;
     }
-    for (let j = cursor; j < m; j++) matvec(_dirQ, j * Z, _dirMQ, j * Z);
+    while (sn < 4) _dirSeeds[sn++] = -1;
+    const res = _blockLanczosSym(Z, false, U, _dirSeeds);
+    const { m, i0, i1, i2 } = res;
+    ev0 = res.ev0;
+    ev1 = res.ev1;
+    ev2 = res.ev2;
     if (!m) return { V: Float32Array.from(R0), share: 0 };
-    const H = new Float64Array(m * m);
-    for (let i = 0; i < m; i++) {
-      const io = i * Z;
-      for (let j = i; j < m; j++) {
-        const jo = j * Z;
-        let d = 0;
-        for (let t = 0; t < Z; t++) d += _dirQ[io + t] * _dirMQ[jo + t];
-        H[i * m + j] = H[j * m + i] = d;
-      }
-    }
-    const Qh = jacobi(H, m);
-    ev = Array.from({ length: m }, (_, i) => [H[i * m + i], i])
-      .sort((a, b) => b[0] - a[0])
-      .slice(0, 3);
-    for (let a = 0; a < Math.min(3, ev.length); a++) {
-      const idx = ev[a][1],
-        vo = a * Z;
+    V.fill(0);
+    for (let a = 0; a < 3; a++) {
+      const idx = a === 0 ? i0 : a === 1 ? i1 : i2;
+      if (idx < 0) continue;
+      const vo = a * Z;
       for (let j = 0; j < m; j++) {
-        const q = Qh[j * m + idx],
+        const q = _dirHw[j * m + idx],
           qo = j * Z;
         for (let t = 0; t < Z; t++) V[vo + t] += q * _dirQ[qo + t];
       }
     }
   }
   // Orthogonal Procrustes: Q3 = argmin |Q3 V - R0| over orthogonal maps; with C = R0 V^T = X S Y^T, Q3 = X Y^T.
-  const C = new Float64Array(9);
-  for (let a = 0; a < 3; a++)
+  for (let a = 0; a < 3; a++) {
+    const ao = a * Z;
     for (let b = 0; b < 3; b++) {
+      const bo = b * Z;
       let d = 0;
-      for (let t = 0; t < Z; t++) d += R0[a * Z + t] * V[b * Z + t];
-      C[a * 3 + b] = d;
+      for (let t = 0; t < Z; t++) d += R0[ao + t] * V[bo + t];
+      _dirC[a * 3 + b] = d;
     }
-  const CtC = new Float64Array(9);
+  }
   for (let a = 0; a < 3; a++)
     for (let b = 0; b < 3; b++)
-      for (let k = 0; k < 3; k++) CtC[a * 3 + b] += C[k * 3 + a] * C[k * 3 + b];
-  const Y = jacobi(CtC, 3),
-    X = new Float64Array(9);
+      _dirCtC[a * 3 + b] =
+        _dirC[a] * _dirC[b] + _dirC[3 + a] * _dirC[3 + b] + _dirC[6 + a] * _dirC[6 + b];
+  eigSym(_dirCtC, _dirD3, 3);
+  let gCount = 0,
+    g0 = -1,
+    g1 = -1;
   for (let j = 0; j < 3; j++) {
     // X's column j = C y_j / s_j (an orthonormal completion if s_j is ~0)
-    const s = Math.sqrt(Math.max(CtC[j * 3 + j], 0));
-    for (let a = 0; a < 3; a++) {
-      let d = 0;
-      for (let k = 0; k < 3; k++) d += C[a * 3 + k] * Y[k * 3 + j];
-      X[a * 3 + j] = s > 1e-9 ? d / s : 0;
+    const s = Math.sqrt(Math.max(_dirD3[j], 0)),
+      inv = s > 1e-9 ? 1 / s : 0,
+      y0 = _dirCtC[j],
+      y1 = _dirCtC[3 + j],
+      y2 = _dirCtC[6 + j],
+      x0 = (_dirC[0] * y0 + _dirC[1] * y1 + _dirC[2] * y2) * inv,
+      x1 = (_dirC[3] * y0 + _dirC[4] * y1 + _dirC[5] * y2) * inv,
+      x2 = (_dirC[6] * y0 + _dirC[7] * y1 + _dirC[8] * y2) * inv;
+    _dirX[j] = x0;
+    _dirX[3 + j] = x1;
+    _dirX[6 + j] = x2;
+    if (x0 * x0 + x1 * x1 + x2 * x2 >= 0.25) {
+      if (gCount === 0) g0 = j;
+      else if (gCount === 1) g1 = j;
+      gCount++;
     }
   }
-  const good = [];
-  for (let j = 0; j < 3; j++) if (Math.hypot(X[j], X[3 + j], X[6 + j]) >= 0.5) good.push(j);
-  if (good.length === 0) {
-    X.fill(0);
-    X[0] = X[4] = X[8] = 1;
+  if (gCount === 0) {
+    _dirX.fill(0);
+    _dirX[0] = _dirX[4] = _dirX[8] = 1;
   } else {
-    if (good.length === 1) {
-      const g0 = good[0],
-        g1 = (g0 + 1) % 3,
-        u = [X[g0], X[3 + g0], X[6 + g0]];
-      const ax =
-        Math.abs(u[0]) <= Math.abs(u[1]) && Math.abs(u[0]) <= Math.abs(u[2])
-          ? [1, 0, 0]
-          : Math.abs(u[1]) <= Math.abs(u[2])
-            ? [0, 1, 0]
-            : [0, 0, 1];
-      const d = ax[0] * u[0] + ax[1] * u[1] + ax[2] * u[2],
-        v = [ax[0] - d * u[0], ax[1] - d * u[1], ax[2] - d * u[2]],
-        vn = Math.hypot(...v) || 1;
-      X[g1] = v[0] / vn;
-      X[3 + g1] = v[1] / vn;
-      X[6 + g1] = v[2] / vn;
-      good.push(g1);
+    if (gCount === 1) {
+      g1 = (g0 + 1) % 3;
+      const u0 = _dirX[g0],
+        u1 = _dirX[3 + g0],
+        u2 = _dirX[6 + g0],
+        au0 = Math.abs(u0),
+        au1 = Math.abs(u1),
+        au2 = Math.abs(u2);
+      let ax0 = 0,
+        ax1 = 0,
+        ax2 = 0;
+      if (au0 <= au1 && au0 <= au2) ax0 = 1;
+      else if (au1 <= au2) ax1 = 1;
+      else ax2 = 1;
+      const d = ax0 * u0 + ax1 * u1 + ax2 * u2,
+        v0 = ax0 - d * u0,
+        v1 = ax1 - d * u1,
+        v2 = ax2 - d * u2,
+        vn = Math.sqrt(v0 * v0 + v1 * v1 + v2 * v2) || 1;
+      _dirX[g1] = v0 / vn;
+      _dirX[3 + g1] = v1 / vn;
+      _dirX[6 + g1] = v2 / vn;
+      gCount = 2;
     }
-    if (good.length === 2) {
-      const j = [0, 1, 2].find((x) => !good.includes(x)),
+    if (gCount === 2) {
+      const j = 3 - g0 - g1,
         o1 = (j + 1) % 3,
         o2 = (j + 2) % 3;
-      X[j] = X[3 + o1] * X[6 + o2] - X[6 + o1] * X[3 + o2];
-      X[3 + j] = X[6 + o1] * X[o2] - X[o1] * X[6 + o2];
-      X[6 + j] = X[o1] * X[3 + o2] - X[3 + o1] * X[o2];
+      _dirX[j] = _dirX[3 + o1] * _dirX[6 + o2] - _dirX[6 + o1] * _dirX[3 + o2];
+      _dirX[3 + j] = _dirX[6 + o1] * _dirX[o2] - _dirX[o1] * _dirX[6 + o2];
+      _dirX[6 + j] = _dirX[o1] * _dirX[3 + o2] - _dirX[3 + o1] * _dirX[o2];
     }
   }
-  const Q3 = new Float64Array(9);
-  for (let a = 0; a < 3; a++)
-    for (let b = 0; b < 3; b++)
-      Q3[a * 3 + b] =
-        X[a * 3] * Y[b * 3] + X[a * 3 + 1] * Y[b * 3 + 1] + X[a * 3 + 2] * Y[b * 3 + 2];
+  for (let a = 0; a < 3; a++) {
+    const a3 = a * 3,
+      x0 = _dirX[a3],
+      x1 = _dirX[a3 + 1],
+      x2 = _dirX[a3 + 2];
+    for (let b = 0; b < 3; b++) {
+      const b3 = b * 3;
+      _dirQ3[a3 + b] = x0 * _dirCtC[b3] + x1 * _dirCtC[b3 + 1] + x2 * _dirCtC[b3 + 2];
+    }
+  }
   const out = new Float32Array(3 * Z);
-  for (let a = 0; a < 3; a++)
-    for (let t = 0; t < Z; t++)
-      out[a * Z + t] = Q3[a * 3] * V[t] + Q3[a * 3 + 1] * V[Z + t] + Q3[a * 3 + 2] * V[2 * Z + t];
-  return { V: out, share: ev.length >= 3 && tr > 0 ? (ev[0][0] + ev[1][0] + ev[2][0]) / tr : 0 };
+  for (let a = 0; a < 3; a++) {
+    const q0 = _dirQ3[a * 3],
+      q1 = _dirQ3[a * 3 + 1],
+      q2 = _dirQ3[a * 3 + 2],
+      ao = a * Z;
+    for (let t = 0; t < Z; t++) out[ao + t] = q0 * V[t] + q1 * V[Z + t] + q2 * V[2 * Z + t];
+  }
+  return { V: out, share: tr > 0 && ev2 >= 0 ? (ev0 + ev1 + ev2) / tr : 0 };
 }
 
 // The cells by place, so that a frame visits only those that can be on screen (cellsNear), not all 163,842 (level 7).
@@ -817,20 +1406,27 @@ export function tierFor(cellPx, inView, caps, px) {
   return t;
 }
 
+const _SQRT3 = Math.sqrt(3);
 export function tileZ(V, p, psi, z0, own = false) {
   // A typical sample: the seed's z0 (N(0, I)) with its part along the 3 directions replaced by the noise point at
   // length sqrt 3, a typical length for 3 of z's dimensions. (All of z's length 8 in 3 directions is 8 sigma out.)
   // own: at the length z0 itself has along the 3 directions, so the tile stays an exact N(0, I) sample.
-  const s = [0, 1, 2].map((a) => {
-    let x = 0;
-    for (let t = 0; t < 64; t++) x += V[a * 64 + t] * z0[t];
-    return x;
-  });
-  const L = own ? Math.hypot(...s) : Math.sqrt(3),
-    d = s.map((x, a) => L * p[a] - x);
+  let s0 = 0,
+    s1 = 0,
+    s2 = 0;
+  for (let t = 0; t < 64; t++) {
+    const zt = z0[t];
+    s0 += V[t] * zt;
+    s1 += V[64 + t] * zt;
+    s2 += V[128 + t] * zt;
+  }
+  const L = own ? Math.sqrt(s0 * s0 + s1 * s1 + s2 * s2) : _SQRT3,
+    d0 = L * p[0] - s0,
+    d1 = L * p[1] - s1,
+    d2 = L * p[2] - s2;
   const z = new Float32Array(64);
   for (let t = 0; t < 64; t++)
-    z[t] = psi * (z0[t] + d[0] * V[t] + d[1] * V[64 + t] + d[2] * V[128 + t]);
+    z[t] = psi * (z0[t] + d0 * V[t] + d1 * V[64 + t] + d2 * V[128 + t]);
   return z;
 }
 

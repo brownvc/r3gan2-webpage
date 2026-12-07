@@ -322,6 +322,18 @@ assert.equal(createCaps(desktop, adapter(), fakeDevice(4096)).can('glevel8').ok,
   await p;
   assert.equal(await c.room(0.3), true);
   assert.equal(depth, 0);
+  // room({ yield: true }): uses <=128 MiB chunks, balances error scope synchronously per chunk, cleans up on OOM
+  const dy = fakeDevice(300),
+    cy = createCaps(desktop, adapter(), dy, FEATS);
+  assert.equal(await cy.room(256, { yield: true }), true);
+  assert.equal(dy.log.made, 2, '256 MiB yielding probe uses two 128 MiB chunks');
+  assert.ok(dy.log.biggest <= 128 * 2 ** 20);
+  assert.equal(dy.log.destroyed, 2);
+  assert.equal(await cy.room(400, { yield: true }), false);
+  assert.equal(dy.log.made, dy.log.destroyed, 'failed yielding probe destroys every chunk');
+  assert.equal(await cy.room(256, { yield: true }), true);
+  assert.equal(await c.room(300, { yield: true }), true);
+  assert.equal(depth, 0, 'yielding room() leaves zero open error scopes');
 }
 
 console.log('caps.js: all checks passed');
