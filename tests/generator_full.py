@@ -8,7 +8,7 @@ def check(good, msg):
     global ok; ok &= bool(good); print(f'{"ok  " if good else "FAIL"} {msg}')
 with sync_playwright() as p:
     b = p.chromium.launch(channel='chrome', headless=not __import__('os').environ.get('HEADED'), args=['--enable-unsafe-webgpu'])
-    pg = b.new_context(viewport={'width': 1300, 'height': 900}).new_page(); errs = []
+    pg = b.new_context(service_workers='block', viewport={'width': 1300, 'height': 900}).new_page(); errs = []
     pg.on('pageerror', lambda e: errs.append(str(e)[:200])); pg.on('console', lambda m: errs.append(m.text[:200]) if m.type == 'error' and 'favicon' not in m.text and '404' not in m.text else None)
     pg.goto('http://localhost:8768/generator.html', wait_until='load'); pg.set_default_timeout(300000)
     pg.wait_for_selector('#loadgate', timeout=30000); pg.click('#loadgate')
@@ -37,8 +37,9 @@ with sync_playwright() as p:
     with pg.expect_download() as dl: pg.evaluate("document.getElementById('save').click()")
     png = Image.open(dl.value.path()).convert('RGB'); ex = png.getextrema()
     check(png.size == (256, 256) and max(hi - lo for lo, hi in ex) > 30 and 'flux2' in dl.value.suggested_filename, f'Save gives the full decode as a PNG: {dl.value.suggested_filename}, {png.size}, channel ranges {ex}')
-    # the check against PyTorch, with the full decoder for every frame (FP32 generator: the FP16 one's latent is ~0.08 off)
-    pg.evaluate("(() => { for (const [id, on] of [['gh16', false], ['full', true]]) { const f = document.getElementById(id); f.checked = on; f.dispatchEvent(new Event('change')); } })()"); pg.wait_for_timeout(2500)
+    # the check against PyTorch, with the full decoder for every frame (FP32 generator: the FP16 one's latent is ~0.08 off; FP32
+    # decoder: the FP16 decoder box, on by default, is FLUX.2's too now, and FP16 FLUX.2 is up to 2 of 255 levels off)
+    pg.evaluate("(() => { for (const [id, on] of [['gh16', false], ['th16', false], ['full', true]]) { const f = document.getElementById(id); f.checked = on; f.dispatchEvent(new Event('change')); } })()"); pg.wait_for_timeout(2500)
     pg.evaluate("document.getElementById('check').click()"); pg.wait_for_function(f"/full FLUX.2 decoder[^\\n]*check vs PyTorch/.test({LOG})")
     line = [l for l in pg.evaluate(LOG).splitlines() if 'check vs PyTorch' in l][-1]; m = re.search(r'image max\|diff\| ([\d.e+-]+)', line)
     check(m and float(m.group(1)) < 1 / 510 and 'WGSL' in line, f'check against PyTorch: {line}')

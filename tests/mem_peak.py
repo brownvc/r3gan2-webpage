@@ -38,7 +38,7 @@ def measure(pg, cdp, start, done):
     return pj, pgpu, ps
 
 with sync_playwright() as p:
-    ctx = p.chromium.launch_persistent_context(str(HERE / '.profile'), channel='chrome', headless=not os.environ.get('HEADED'),
+    ctx = p.chromium.launch_persistent_context(str(HERE / '.profile'), service_workers='block', channel='chrome', headless=not os.environ.get('HEADED'),
                                                viewport={'width': 1300, 'height': 900}, args=['--enable-unsafe-webgpu'])
     ctx.set_default_timeout(600000); ctx.add_init_script(GPU)
     rows = []

@@ -22,7 +22,7 @@ def check(good, msg):
     global ok; ok &= bool(good); print(f'{"ok  " if good else "FAIL"} {msg}')
 with sync_playwright() as p:
     b = p.chromium.launch(channel='chrome', headless=not __import__('os').environ.get('HEADED'), args=['--enable-unsafe-webgpu'])
-    ctx = b.new_context(viewport={'width': 1600, 'height': 1000}); ctx.add_init_script(INIT); pg = ctx.new_page()
+    ctx = b.new_context(service_workers='block', viewport={'width': 1600, 'height': 1000}); ctx.add_init_script(INIT); pg = ctx.new_page()
     URL = args[0] if args else 'http://localhost:8768/map.html'
     pg.goto(URL + '?zoom=280', wait_until='load')
     pg.wait_for_function('window.__v2 && __v2.viewTotal > 0 && __v2.left === 0', timeout=300000)
@@ -72,7 +72,8 @@ with sync_playwright() as p:
     fresh(1); f0 = caught()  # zoomed out, the map no longer refines: the decode under way is dropped
     pg.mouse.move(800, 500); pg.mouse.wheel(0, 1500); pg.wait_for_timeout(2500); f1 = F()
     check(not f1['held'] and f1['cancelled'] > f0['cancelled'], f"zooming out drops the decode under way: held {f1['held']}, cancelled {f0['cancelled']} -> {f1['cancelled']}")
-    check('stopped' not in pg.inner_text('#cfgnote'), f"no failure note: {pg.inner_text('#cfgnote')!r}")
+    said = pg.evaluate("document.getElementById('dechelp').textContent")  # the FLUX.2 line: a failure's reason stays there
+    check('stopped' not in said, f"no failure note: {said!r}")
     b.close()
     print('map_refine.py:', 'all passed' if ok else 'FAILED')
     sys.exit(0 if ok else 1)

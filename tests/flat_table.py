@@ -24,7 +24,7 @@ MODE, NAME = sys.argv[1], sys.argv[2]
 URL = (sys.argv[3] if len(sys.argv) > 3 else 'http://localhost:8768/').rstrip('/') + '/map.html?'
 DIR = os.path.join(HERE, '.flat_table', NAME)
 BASE = 'flux=0&nf=0&n=1&mini=0'
-HIDE = '#stats, #mini, #gmini, #minicap, #rail, #railtab, #pathwin { display: none !important; } #over { visibility: hidden !important; }'
+HIDE = '#stats, #gpucard, #mini, #gmini, #minicap, #rail, #railtab, #pathwin { display: none !important; } #over { visibility: hidden !important; }'
 WRAP = '(() => { const r = document.getElementById("wrap").getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; })()'
 READY = 'window.__v2 && __v2.viewTotal > 0 && __v2.left === 0 && __v2.made > 0 && __v2.named'
 READY_PV = 'window.__v2 && __v2.viewTotal > 0 && __v2.left === 0 && __v2.previews > 0 && __v2.named'  # Conv only: nothing is decoded
@@ -43,7 +43,7 @@ def shot(pg):
 
 with sync_playwright() as p:
     b = p.chromium.launch(channel='chrome', headless=not os.environ.get('HEADED'), args=['--enable-unsafe-webgpu'])
-    c = b.new_context(viewport={'width': 1200, 'height': 800}); errs = []
+    c = b.new_context(service_workers='block', viewport={'width': 1200, 'height': 800}); errs = []
     pg = c.new_page(); pg.set_default_timeout(180000)
     pg.on('console', lambda m: errs.append(m.text) if (m.type == 'error' and 'favicon' not in m.text) or (m.type == 'warning' and 'WebGPU error' in m.text) else None)
     pg.on('pageerror', lambda e: errs.append(str(e)))

@@ -15,7 +15,7 @@ SETL = "(n) => { const s = document.getElementById('size'); s.value = n; s.dispa
 
 with sync_playwright() as p:
     b = p.chromium.launch(channel='chrome', headless=not os.environ.get('HEADED'), args=['--enable-unsafe-webgpu'])
-    pg = b.new_context(viewport={'width': 1200, 'height': 800}).new_page(); pg.set_default_timeout(180000)
+    pg = b.new_context(service_workers='block', viewport={'width': 1200, 'height': 800}).new_page(); pg.set_default_timeout(180000)
     pg.goto(URL, wait_until='load')
     pg.wait_for_function('window.__v2 && __v2.named')
     pg.evaluate(HOOK); pg.evaluate(SETL, 20)
@@ -27,7 +27,7 @@ with sync_playwright() as p:
       (function tick() { const g = window.__g, v = window.__v2; g.f++;
         if (v && v.layout === 'globe') { if (v.gla && g.gla < 0) g.gla = g.f; if (v.named && !v.gla) g.bad++; }
         if (g.f < 600) requestAnimationFrame(tick); })(); })()"""
-    pg2 = b.new_context(viewport={'width': 1200, 'height': 800}, device_scale_factor=3).new_page(); pg2.set_default_timeout(180000)
+    pg2 = b.new_context(service_workers='block', viewport={'width': 1200, 'height': 800}, device_scale_factor=3).new_page(); pg2.set_default_timeout(180000)
     cdp = pg2.context.new_cdp_session(pg2); cdp.send('Emulation.setCPUThrottlingRate', {'rate': 8})  # slow frames: the readout (every 250 ms) can come before the atlas is made
     pg2.add_init_script(f"window.addEventListener('DOMContentLoaded', () => {GHOOK})")
     pg2.goto(URL.split('?')[0] + '?layout=globe&flux=0&nf=0', wait_until='load')

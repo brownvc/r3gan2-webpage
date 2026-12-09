@@ -1023,7 +1023,7 @@ def t10(page):
 def t11(page):
     # the noise globe's latents are kept apart from the map's: with every latent in view made first (lead=inf) on a view
     # of ~940 tiles, its 162 tiles once pushed ~230 of the map's out of the lab's 1,024 before their decodes
-    pg, errs, perrs = page(URL + '?flux=0&zoom=32&lead=inf&ng=1')  # 1200 x 800 at 32 px a tile
+    pg, errs, perrs = page(URL + '?flux=0&zoom=32&lead=inf')  # 1200 x 800 at 32 px a tile; the noise globe shows by default
     pg.wait_for_function(f'{FILLED} && window.__noise && __noise.tiles > 0', timeout=240000); pg.wait_for_timeout(3000)
     k = pg.evaluate(f"({{ made: {V}.made, latents: {V}.previews, gen: {V}.gen, noise: __noise.tiles, ids: {L}.keptIds.map(String) }})")
     ng = sum(1 for i in k['ids'] if i.startswith('ng'))
@@ -1144,7 +1144,7 @@ SECTIONS = {'t1': t1, 't2': t2, 't3': t3, 't4': t4, 't5': t5, 't6': t6, 't7': t7
 
 with sync_playwright() as p:
     b = p.chromium.launch(channel='chrome', headless=not __import__('os').environ.get('HEADED'), args=['--enable-unsafe-webgpu'])
-    c = b.new_context(viewport={'width': 1200, 'height': 800}); c.add_init_script(COUNT)
+    c = b.new_context(service_workers='block', viewport={'width': 1200, 'height': 800}); c.add_init_script(COUNT)
     def page(url, before=None):  # -> the page, its errors (console errors, WebGPU error warnings, page errors), its page errors alone; before(pg): before it loads
         pg = c.new_page(); errs, perrs = [], []
         if before: before(pg)

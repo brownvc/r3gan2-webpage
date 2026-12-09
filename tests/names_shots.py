@@ -68,7 +68,7 @@ def ink(img, f, name):
 
 if __name__ == '__main__':
     with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(os.path.join(HERE, '.profile'), channel='chrome', headless=not __import__('os').environ.get('HEADED'), viewport={'width': 1200, 'height': 800},
+        ctx = p.chromium.launch_persistent_context(os.path.join(HERE, '.profile'), service_workers='block', channel='chrome', headless=not __import__('os').environ.get('HEADED'), viewport={'width': 1200, 'height': 800},
                                                    args=['--enable-unsafe-webgpu'])
         pg = ctx.pages[0] if ctx.pages else ctx.new_page(); pg.set_default_timeout(60000)
         os.makedirs(DIR, exist_ok=True); bad = 0

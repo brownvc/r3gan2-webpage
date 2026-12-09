@@ -88,7 +88,7 @@ def steady(fr):  # the frames' shown ids -> (seconds, names seen, median a frame
 
 with sync_playwright() as p:
     b = p.chromium.launch(channel='chrome', headless=not os.environ.get('HEADED'), args=['--enable-unsafe-webgpu'])
-    ctx = b.new_context(viewport={'width': 1200, 'height': 800})
+    ctx = b.new_context(service_workers='block', viewport={'width': 1200, 'height': 800})
     errors = []
     def page(q, tiles=False):
         pg = ctx.new_page(); pg.set_default_timeout(240000)
@@ -114,7 +114,7 @@ with sync_playwright() as p:
         if not ok: check(False, '1 steady: the globe at zoom 16 is named and exposes __globe.names')
         else:
             # the readout hidden: its box grows and shrinks as its lines change (an overlay moving, not the turn)
-            pg.add_style_tag(content='#stats { display: none !important; }'); pg.wait_for_timeout(400)
+            pg.add_style_tag(content='#stats, #gpucard { display: none !important; }'); pg.wait_for_timeout(400)
             pg.evaluate(REC); x, y = centre(pg); x0 = x - 300
             pg.mouse.move(x0, y); pg.mouse.down(); pg.evaluate('window.__rec.on = true'); t0 = time.time()
             while (t := time.time() - t0) < 5: pg.mouse.move(x0 + 120 * t, y)
@@ -231,7 +231,7 @@ with sync_playwright() as p:
         pg, ok = page('zoom=16')
         if not ok: check(False, '7 fades: the globe at zoom 16 is named')
         else:
-            pg.add_style_tag(content='#stats { display: none !important; }'); pg.wait_for_timeout(400)
+            pg.add_style_tag(content='#stats, #gpucard { display: none !important; }'); pg.wait_for_timeout(400)
             pg.evaluate(FREC); pg.evaluate('window.__frec.on = true'); pg.keyboard.down('ArrowLeft')
             shots = os.environ.get('FADE_SHOTS')  # a folder: 6 shots of the turning globe, then one at rest
             box = pg.evaluate('(() => { const r = document.getElementById("globe").getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; })()')

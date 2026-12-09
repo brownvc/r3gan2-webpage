@@ -67,7 +67,7 @@ def wait(pg, cond, timeout=600000):
 
 def flat_view(b, W, H, ratio, sds):
     for sd in sds:  # a context each: a page closed may hold its GPU memory (a 1 GB store at ratio 2) a while
-        ctx = b.new_context(viewport={'width': W, 'height': H}, device_scale_factor=ratio)
+        ctx = b.new_context(service_workers='block', viewport={'width': W, 'height': H}, device_scale_factor=ratio)
         tag = f'flat, ratio {ratio}, {sd} device px a tile'
         pg, errs = page(ctx, f'{FLAT}&zoom={sd / ratio}')
         done = wait(pg, FILLED)
@@ -96,7 +96,7 @@ GLOBER = "({ s: __globe.sizes, inView: __globe.inView, made: __globe.made, left:
 GFILLED = 'window.__globe && __globe.inView > 20 && __globe.left === 0 && __globe.made > 20 && __globe.sizes.short === 0'
 
 def t2(b):
-    ctx = b.new_context(viewport={'width': 1000, 'height': 700})
+    ctx = b.new_context(service_workers='block', viewport={'width': 1000, 'height': 700})
     for z in (20, 80, 110, 140):
         tag = f'globe level 5, {z} px a cell'
         pg, errs = page(ctx, f'{GLOBE}&zoom={z}')
@@ -120,14 +120,14 @@ def t2(b):
 
 def t3(b):
     for z, want in ((100, 128), (140, 256)):
-        ctx = b.new_context(viewport={'width': 1200, 'height': 800})
+        ctx = b.new_context(service_workers='block', viewport={'width': 1200, 'height': 800})
         pg, errs = page(ctx, f'{FLAT}&zoom={z}')
         done = wait(pg, FILLED); r = pg.evaluate(FLATR)
         check(done and r['made'] == r['total'] and r['depths'] == {str(want): r['made']},
               f"no wasted decode, flat at {z} px a tile: {r['made']} decodes for the {r['total']} tiles in view, by depth {r['depths']} (all {want})")
         check(not errs, f'no wasted decode, flat at {z} px: no errors: {errs[:3]}')
         pg.close(); ctx.close()
-    ctx = b.new_context(viewport={'width': 1000, 'height': 700})
+    ctx = b.new_context(service_workers='block', viewport={'width': 1000, 'height': 700})
     pg, errs = page(ctx, f'{GLOBE}&zoom=100')
     done = wait(pg, GFILLED); pg.wait_for_timeout(1000); r = pg.evaluate(GLOBER)  # __v2.depths: as of the readout, every 250 ms
     check(done and r['remade'] == 0 and r['made'] >= r['inView'] and r['depths'] == {'128': r['made']},
@@ -140,7 +140,7 @@ def t4(b):
     # zoomed back in to hi about a point near a corner, so the view holds both; released, only the tiles without `px` px
     # are decoded, each once, to its depth
     for hi, lo, px in ((80, 50, 128), (160, 100, 256)):
-        ctx = b.new_context(viewport={'width': 1200, 'height': 800})
+        ctx = b.new_context(service_workers='block', viewport={'width': 1200, 'height': 800})
         pg, errs = page(ctx, f'{FLAT}&zoom={hi}')
         tag = f'zoom in across {[p for p in PX if p < px][-1]} px ({lo} -> {hi} px a tile)'
         ok = wait(pg, FILLED)
@@ -176,7 +176,7 @@ def t5(b):
                                      ('globe level 5 at 110 px a cell', URL + '?layout=globe&glevel=5&nf=0&zoom=110', GFILLED, False),
                                      ('globe level 5 at 140 px a cell', URL + '?layout=globe&glevel=5&nf=0&zoom=140', GFILLED, True)]:
         # a context each: the decoder, once fetched, is read from the browser's storage, with no request to see
-        ctx = b.new_context(viewport={'width': 1200, 'height': 800}); pg = ctx.new_page(); got, errs = [], []
+        ctx = b.new_context(service_workers='block', viewport={'width': 1200, 'height': 800}); pg = ctx.new_page(); got, errs = [], []
         pg.on('request', lambda r: got.append(r.url) if r.method == 'GET' and 'vae_dec.bin' in r.url else None)
         pg.on('pageerror', lambda e: errs.append(str(e)))
         pg.goto(url, wait_until='load')
@@ -192,7 +192,7 @@ def t5(b):
 
 def t6(b):
     # the readout's time to finish prices the globe's cells still to make at the depth the view asks for (__v2.finishDepth)
-    ctx = b.new_context(viewport={'width': 1000, 'height': 700})
+    ctx = b.new_context(service_workers='block', viewport={'width': 1000, 'height': 700})
     for z, want in ((40, 64), (80, 128), (140, 256)):
         pg, errs = page(ctx, f'{GLOBE}&zoom={z}')
         ok = wait(pg, 'window.__globe && __globe.inView > 20 && window.__v2 && __v2.layout === "globe"', 300000); pg.wait_for_timeout(1500)
@@ -207,7 +207,7 @@ def t7(b):
     # (flat 100, 110, 130, 180 device px a tile; globe level 7 at 180 px a cell) is drawn from an image at least as large
     # as the tile and no smaller than that: 128 px up to 128 device px, 256 past it, with no fallback.
     # Read once the view draws (the size follows from the zoom and the stores).
-    ctx = b.new_context(viewport={'width': 1600, 'height': 1000}, device_scale_factor=2)
+    ctx = b.new_context(service_workers='block', viewport={'width': 1600, 'height': 1000}, device_scale_factor=2)
     for view, sd in [('flat', 100), ('flat', 110), ('flat', 130), ('flat', 180), ('globe', 180)]:
         tag = f'1600 x 1000 at ratio 2, {view} at {sd} device px'
         if view == 'flat':

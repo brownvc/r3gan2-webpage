@@ -1,6 +1,6 @@
 """An unreliable connection (Playwright's page.route drops or cuts requests short), and a GPU without FP16.
     python tests/flaky_net.py [base-url]        (page on :8768; profile tests/.profile, as quick.py's)
-  - FLUX.2's file checks: one dropped check is tried again; a failed ask is not remembered (the next ask tries again)
+  - FLUX.2's file checks: one dropped check is tried again; a failed ask gives a guess and is not remembered (the next ask tries again)
   - a download cut short: an error, nothing stored, and the next ask downloads it again
   - a model's small files (weights.json, embed.bin) load from browser storage with the network gone
   - preview.json failing twice: the map's notice line says so
@@ -37,7 +37,7 @@ def drop_heads(pg, pattern, n):
 ASK_FULL = "async () => (await import('/src/lab.js')).fullDecoderAt()"
 
 with sync_playwright() as p:
-    ctx = p.chromium.launch_persistent_context(str(HERE / '.profile'), channel='chrome', headless=not os.environ.get('HEADED'),
+    ctx = p.chromium.launch_persistent_context(str(HERE / '.profile'), service_workers='block', channel='chrome', headless=not os.environ.get('HEADED'),
                                                viewport={'width': 1200, 'height': 800}, args=['--enable-unsafe-webgpu'])
     ctx.set_default_timeout(180000)
     def page():
@@ -47,7 +47,7 @@ with sync_playwright() as p:
     pg = page(); seen = drop_heads(pg, '**/vae_dec.json', 1); at = pg.evaluate(ASK_FULL)
     check(at == {'base': ''}, f'one dropped check of vae_dec.json is tried again: {at} after {seen[0]} checks'); pg.close()
     pg = page(); seen = drop_heads(pg, '**/vae_dec.json', 2); a1 = pg.evaluate(ASK_FULL); a2 = pg.evaluate(ASK_FULL)
-    check(a1 is None and a2 == {'base': ''}, f'a check that failed twice is not remembered: first ask {a1}, next ask {a2}'); pg.close()
+    check(isinstance(a1, dict) and 'base' in a1 and a2 == {'base': ''}, f'a check that failed twice gives a guess (maybe there) and is not remembered: first ask {a1}, next ask {a2}'); pg.close()
 
     # 1c. a download cut short: the server announces the full size, then sends half
     body = (ROOT / 'data' / 'classes.json').read_bytes()
@@ -79,11 +79,11 @@ with sync_playwright() as p:
     def no_preview(route): asked[0] += 1; route.abort('internetdisconnected')
     pg.route('**/data/preview.json*', no_preview)
     pg.goto(BASE + 'map.html?flux=0&nf=0', wait_until='load')
-    try: pg.wait_for_function("document.getElementById('cfgnote').textContent.includes('preview.json')", timeout=120000)
+    try: pg.wait_for_function("document.getElementById('startnote').textContent.includes('preview.json')", timeout=120000)
     except Exception: pass
-    note = pg.inner_text('#cfgnote')
+    note = pg.inner_text('#startnote')
     check('preview.json' in note and asked[0] >= 2, f'preview.json failing ({asked[0]} tries): the notice says "{note}"')
-    if SHOTS: pg.locator('#cfgnote').locator('xpath=..').screenshot(path=os.path.join(SHOTS, 'task-34-notice.png'))
+    if SHOTS: pg.locator('#startnote').locator('xpath=..').screenshot(path=os.path.join(SHOTS, 'task-34-notice.png'))
     try: pg.wait_for_function("window.__v2 && __v2.made > 0", timeout=120000)
     except Exception: pass
     F16 = """() => ['th16', 'gh16'].map((id) => { const b = document.getElementById(id), d = b.getAttribute('aria-describedby');

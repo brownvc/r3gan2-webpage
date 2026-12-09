@@ -21,7 +21,7 @@ def check(cond, what):
 
 with sync_playwright() as p:
     b = p.chromium.launch(channel='chrome', headless=not os.environ.get('HEADED'), args=['--enable-unsafe-webgpu'])
-    c = b.new_context(viewport={'width': 800, 'height': 600}); errs = []
+    c = b.new_context(service_workers='block', viewport={'width': 800, 'height': 600}); errs = []
     pg = c.new_page(); pg.set_default_timeout(120000)
     pg.on('console', lambda m: errs.append(f'{m.type}: {m.text}') if m.type in ('error', 'warning') else None)
     pg.on('pageerror', lambda e: errs.append(str(e)))

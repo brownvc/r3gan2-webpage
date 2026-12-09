@@ -69,7 +69,7 @@ def check(ok, msg):
     global fails; fails += not ok; print(('ok   ' if ok else 'FAIL ') + msg)
 with sync_playwright() as p:
     b = p.chromium.launch(channel='chrome', headless=not __import__('os').environ.get('HEADED'), args=['--enable-unsafe-webgpu'])
-    pg = b.new_context(viewport={'width': 800, 'height': 600}).new_page(); pg.goto('http://localhost:8768/README.md'); pg.bring_to_front(); pg.set_default_timeout(600000)
+    pg = b.new_context(service_workers='block', viewport={'width': 800, 'height': 600}).new_page(); pg.goto('http://localhost:8768/README.md'); pg.bring_to_front(); pg.set_default_timeout(600000)
     try: r = pg.evaluate(JS)
     except Exception as e: print('FAIL the page threw:', str(e)[:1500]); sys.exit(1)
     if r['probeIdle'] > 30: print(f"NOTE this window is being held back by the browser (an idle GPU job took {r['probeIdle']:.0f} ms: is it covered?): the timing checks below mean nothing in this run")

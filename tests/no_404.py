@@ -37,7 +37,7 @@ def check(c, rel, ready):
 
 with sync_playwright() as p:
     b = p.chromium.launch(channel='chrome', headless=True, args=['--enable-unsafe-webgpu'])
-    c = b.new_context(viewport={'width': 1200, 'height': 800})
+    c = b.new_context(service_workers='block', viewport={'width': 1200, 'height': 800})
     failed = sum(not check(c, rel, ready) for rel, ready in PAGES)
     b.close()
 print('all passed' if not failed else f'{failed} failed')

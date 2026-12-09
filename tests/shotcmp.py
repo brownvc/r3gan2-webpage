@@ -2,7 +2,7 @@
 import io, json, os
 import numpy as np
 from PIL import Image
-HIDE = '#stats, #mini, #gmini, #minicap, #rail, #railtab, #pathwin { display: none !important; }'
+HIDE = '#stats, #gpucard, #mini, #gmini, #minicap, #rail, #railtab, #pathwin { display: none !important; }'
 FLAT_READY = 'window.__v2 && __v2.viewTotal > 0 && __v2.left === 0 && __v2.made > 0 && __v2.named'
 GLOBE_READY = 'window.__globe && __globe.on && __globe.left === 0 && __globe.made > 20'
 WRAP = '(() => { const r = document.getElementById("wrap").getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; })()'

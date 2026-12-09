@@ -522,7 +522,7 @@ let last = performance.now(),
   speedSeen = true,
   looping = false;
 function loop(t) {
-  const dt = Math.min(0.1, (t - last) / 1000);
+  const dt = Math.max(0, Math.min(0.1, (t - last) / 1000));
   last = t; // a hidden tab pauses rather than jumping ahead
   stepPanels(dt);
   if (speedSeen) requestAnimationFrame(loop);
@@ -546,8 +546,16 @@ startLoop();
 // when it starts to play; it plays only while on screen. (No autoplay attribute: with it the browser fetches and
 // decodes the video from page load.) Reduced motion: it waits for its play button.
 const video = document.querySelector('.map-video video');
-if (video && matchMedia('(prefers-reduced-motion: reduce)').matches) video.controls = true;
-else if (video && 'IntersectionObserver' in window) {
+if (video && matchMedia('(prefers-reduced-motion: reduce)').matches) {
+  video.controls = true;
+  const link = video.closest('a.map-video');
+  if (link) {
+    const box = document.createElement('div');
+    box.className = link.className;
+    box.append(video);
+    link.replaceWith(box);
+  }
+} else if (video && 'IntersectionObserver' in window) {
   const vo = new IntersectionObserver(
     (es) => {
       if (es.some((e) => e.isIntersecting)) {
@@ -570,12 +578,13 @@ if (!navigator.gpu) {
   demo.outerHTML =
     '<p class="nogpu">The live sample generator needs WebGPU, which this browser does not offer. Current Chrome, Edge and Safari have it, on computers and most phones.</p>';
 } else {
-  const shared = new URLSearchParams(location.search); // a link copied from the generator carries its state
+  const shared = new URLSearchParams(location.search),
+    hasShared = shared.has('m') || shared.has('model'); // a link copied from the generator carries its state
   // Loaded when it nears the screen (a link to the generator's state: at once), so the page itself starts no GPU work.
   const go = () => {
-    if (!demo.src) demo.src = shared.has('m') ? `generator.html?${shared}` : 'generator.html';
+    if (!demo.src) demo.src = hasShared ? `generator.html?${shared}` : 'generator.html';
   };
-  if (shared.has('m') || !('IntersectionObserver' in window)) go();
+  if (hasShared || !('IntersectionObserver' in window)) go();
   else {
     const io = new IntersectionObserver(
       (es) => {
@@ -588,14 +597,27 @@ if (!navigator.gpu) {
     );
     io.observe(demo);
   }
+  let ro = null;
+  const syncTheme = () => {
+    const doc = demo.contentDocument,
+      theme = document.documentElement.getAttribute('data-bs-theme');
+    if (doc?.documentElement && theme) doc.documentElement.setAttribute('data-bs-theme', theme);
+  };
+  new MutationObserver(syncTheme).observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['data-bs-theme'],
+  });
   demo.addEventListener('load', () => {
+    ro?.disconnect();
     // same origin: the frame takes its page's height, so the page scrolls, not the frame
-    const body = demo.contentDocument && demo.contentDocument.body;
+    const doc = demo.contentDocument;
+    if (!doc?.body) return;
+    syncTheme();
     // rounded up: fractional layout heights (e.g. at 125% display scale) would otherwise leave a sliver to scroll
-    const root = demo.contentDocument.documentElement;
-    if (body)
-      new ResizeObserver(() => {
-        demo.style.height = `${Math.ceil(root.getBoundingClientRect().height)}px`;
-      }).observe(body);
+    const root = doc.documentElement;
+    ro = new ResizeObserver(() => {
+      demo.style.height = `${Math.ceil(root.getBoundingClientRect().height)}px`;
+    });
+    ro.observe(doc.body);
   });
 }

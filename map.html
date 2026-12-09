@@ -7,7 +7,8 @@
     <title>R3GAN2 ImageNet GANdscape</title>
     <!-- Brown Visual Computing project-page look, as index.html: lab fonts, shared stylesheet, brand bar (project.js). -->
     <link rel="stylesheet" href="https://use.typekit.net/diw5pgv.css" />
-    <link rel="stylesheet" href="https://visual.cs.brown.edu/projects/shared/project.css" />
+    <!-- Offline (a talk from a local server): fall back to a copy of the shared stylesheet beside this page. -->
+    <link rel="stylesheet" href="https://visual.cs.brown.edu/projects/shared/project.css" onerror="this.onerror=null;this.href='project.css'" />
     <script>
       (function () {
         var t;
@@ -96,6 +97,7 @@
         left: 50%;
         top: 50%;
         transform: translate(-50%, -50%);
+        z-index: 10;
         max-width: calc(100% - 40px);
         padding: 10px 16px;
         border-radius: 8px;
@@ -104,22 +106,130 @@
         font-weight: 600;
         text-align: center;
       }
+      #status button {
+        margin-left: 6px;
+        padding: 2px 12px;
+        border: 0;
+        border-radius: 6px;
+        background: #e8b04a;
+        color: #212529;
+        font-weight: 600;
+        cursor: pointer;
+      } /* Retry (stopped) */
       #status:empty {
         display: none;
+      }
+      /* Top left: the hardware card (the GPU's name, this page's GPU work, images a second) above the grey readout. */
+      #hudstack {
+        position: absolute;
+        top: 12px;
+        left: 12px;
+        z-index: 4;
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        pointer-events: none;
+      }
+      #gpucard,
+      #stats {
+        pointer-events: auto;
+        box-sizing: border-box;
+        width: 272px;
+        border-radius: 8px;
+        background: rgba(33, 37, 41, 0.82);
+        color: rgba(255, 255, 255, 0.8);
+        font-variant-numeric: tabular-nums lining-nums;
+      }
+      #gpucard {
+        padding: 7px 12px 8px;
+        font-size: 12.5px;
+        line-height: 1.3;
+      }
+      #gpucard[hidden] {
+        display: none;
+      }
+      #gpucard .ghead,
+      #gpucard .gsub {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      #gpucard .gdev {
+        color: #fff;
+        font-weight: 600;
+        font-size: 13px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      #gpucard .gutil {
+        flex: none;
+        font-weight: 600;
+        font-size: 13px;
+        color: #ff6b6b;
+      }
+      #gpucard .gutil.idle {
+        color: rgba(255, 255, 255, 0.55);
+      }
+      #gpucard .gsub {
+        margin-top: 1px;
+        font-size: 11.5px;
+        color: rgba(255, 255, 255, 0.68);
+        white-space: nowrap;
+      }
+      #gpucard .gprec {
+        flex: none;
+        color: rgba(255, 255, 255, 0.55);
+      }
+      #gpuspd {
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      } /* its longest text is cut short, never wider than the card */
+      #gpuchart {
+        display: block;
+        width: 100%;
+        height: 44px;
+        margin-top: 6px;
+        border-radius: 4px;
+        background: rgba(0, 0, 0, 0.24);
+      }
+      /* Subtle top-center badge while idle Preview showcase mode is active. */
+      #previewpill {
+        position: absolute;
+        top: 12px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 5;
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        padding: 5px 12px;
+        border-radius: 999px;
+        background: rgba(33, 37, 41, 0.84);
+        border: 1px solid rgba(239, 68, 68, 0.42);
+        color: rgba(255, 255, 255, 0.9);
+        font-size: 12.5px;
+        white-space: nowrap;
+        pointer-events: none;
+      }
+      #previewpill[hidden] {
+        display: none;
+      }
+      #previewpill .pdot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: #ef4444;
+        box-shadow: 0 0 8px rgba(239, 68, 68, 0.85);
       }
       /* Readout: this view (tiles, how many left), what has been made and how fast, and while the view fills the time to
      finish it with each method, fastest first. Labels left, numbers right-aligned in their columns. */
       #stats {
-        position: absolute;
-        top: 12px;
-        left: 12px;
         padding: 6px 12px 7px;
-        border-radius: 8px;
-        background: rgba(33, 37, 41, 0.82);
-        color: rgba(255, 255, 255, 0.8);
         font-size: 14px;
         line-height: 1.4;
-        font-variant-numeric: tabular-nums lining-nums;
         white-space: nowrap;
       }
       #stats:empty {
@@ -190,12 +300,9 @@
       @media (max-height: 560px) {
         #pathwin {
           width: 152px;
+          min-width: 152px;
         }
       }
-      #stats {
-        box-sizing: border-box;
-        width: 272px;
-      } /* fixed: the widest it gets (265 px), so it never jumps as rows come and go */
       #stats .head {
         color: #fff;
         font-weight: 600;
@@ -302,10 +409,6 @@
         font-size: 12.5px;
         color: rgba(255, 255, 255, 0.85);
         background: rgba(33, 37, 41, 0.82);
-      }
-      #minicap .shift {
-        font-size: 11.5px;
-        color: rgba(255, 255, 255, 0.6);
       }
       #minisize {
         position: absolute;
@@ -453,6 +556,7 @@
         position: absolute;
         top: 12px;
         right: 12px;
+        z-index: 8;
         width: 330px;
         max-width: calc(100% - 24px);
         max-height: calc(100% - 48px); /* the attribution below */
@@ -668,15 +772,6 @@
       .nofit {
         opacity: 0.4;
       } /* killed the tab last time here (caps.js); still clickable, to try again */
-      .seg.tog button[aria-pressed='true'][data-pending] {
-        background: var(--bg);
-        color: var(--accent);
-        border-style: dashed;
-      } /* chosen, not active yet: unfilled, in the accent colour */
-      .seg.tog button[aria-pressed='true'][data-pending]::before {
-        content: '… ';
-        content: '… ' / '';
-      } /* on, but its decoder not loaded yet (FLUX.2): pending, not ticked */
       .segsub {
         display: flex;
         margin-top: 4px;
@@ -879,10 +974,34 @@
       }
 
       @media (max-width: 700px) {
+        #gpucard,
         #stats {
           width: 234px;
-          font-size: 12px;
         } /* clear of the minimap, top right here */
+        #gpucard {
+          padding: 6px 10px 7px;
+          font-size: 11.5px;
+        }
+        #gpucard .gdev,
+        #gpucard .gutil {
+          font-size: 12px;
+        }
+        #gpucard .gsub {
+          font-size: 10.5px;
+        }
+        #gpuchart {
+          height: 36px;
+          margin-top: 5px;
+        }
+        #stats {
+          font-size: 12px;
+        }
+        #previewpill {
+          top: auto;
+          bottom: 8px;
+          font-size: 11.5px;
+          padding: 4px 10px;
+        }
         .rail {
           top: auto;
           bottom: 30px;
@@ -974,10 +1093,31 @@
       <canvas id="over"></canvas>
       <canvas id="globe" hidden></canvas>
       <canvas id="labels" hidden></canvas>
-      <div
-        id="stats"
-        title="Tiles made so far, and the time to fill this view: here, and with three well-known models at their compute per image"
-      ></div>
+      <div id="hudstack">
+        <div id="gpucard" hidden>
+          <div class="ghead">
+            <span id="gpudev" class="gdev"></span>
+            <span id="gpuutil" class="gutil idle"></span>
+          </div>
+          <div class="gsub">
+            <span id="gpuspd"></span>
+            <span id="gpuprec" class="gprec"></span>
+          </div>
+          <canvas
+            id="gpuchart"
+            width="248"
+            height="44"
+            aria-label="This page’s GPU work over the last 15 seconds"
+          ></canvas>
+        </div>
+        <div
+          id="stats"
+          title="Tiles made so far, and the time to fill this view: here, and with three well-known models at their compute per image"
+        ></div>
+      </div>
+      <div id="previewpill" hidden role="status" aria-live="polite">
+        <span class="pdot" aria-hidden="true"></span>Preview mode · move mouse to stop
+      </div>
       <div id="pathwin" hidden role="region" aria-label="Path animation">
         <div id="pathbar" title="Drag to move">Path</div>
         <canvas
@@ -1008,15 +1148,17 @@
         title="Minimap: drag a rectangle to view it, or click to go there (M hides it)"
         aria-label="Minimap"
       ></canvas>
-      <div id="minicap" hidden>
-        <span id="minicapt">Noise: spin to change</span><br /><span class="shift"
-          >+ Shift: all classes (careful!)</span
-        >
+      <div
+        id="minicap"
+        hidden
+        title="Each cell is this tile with its noise turned within the three directions that change its class’s images most. The percentage is their share of the variation of the class’s 8 strongest noise directions, measured at ψ = 1. N turns it off."
+      >
+        <span id="minicapt">Noise globe: drag to spin</span><br /><span id="minivar"></span>
       </div>
       <canvas
         id="gmini"
         hidden
-        title="The noise globe: spin it to move the named class along its strongest noise directions; Shift-spin moves every class (N turns it off)"
+        title="The noise globe: spin it to move the named class along its strongest noise directions (N turns it off)"
         aria-label="Noise globe"
       ></canvas>
       <button
@@ -1169,17 +1311,23 @@
                 </td>
                 <td>Path to animate</td>
               </tr>
-              <tr id="noiserow" hidden>
-                <th>Noise</th>
-                <td class="c"><span class="how">spin</span></td>
-                <td
-                  title="Spinning the noise globe changes the noise of the class it names; with Shift held, of every class"
-                >
-                  Shift: every class
+              <tr>
+                <th>Preview</th>
+                <td class="c">
+                  <button
+                    class="k"
+                    id="preview"
+                    aria-pressed="false"
+                    title="Idle showcase mode: smoothly cruises and zooms around the map (V key; move mouse to stop)"
+                  >
+                    V
+                  </button>
                 </td>
+                <td>Idle showcase</td>
               </tr>
             </table>
             <p class="note" id="cfgnote"></p>
+            <p class="note" id="startnote"></p>
           </section>
 
           <section>
@@ -1344,7 +1492,7 @@
               <p class="help" id="dechelp"></p>
               <h3>Precision</h3>
               <div class="checks">
-                <label><input id="th16" type="checkbox" /> FP16 TAEF2 decoder</label>
+                <label><input id="th16" type="checkbox" /> FP16 decoder</label>
                 <label><input id="gh16" type="checkbox" /> FP16 generator (less accurate)</label>
               </div>
               <div class="checks">
@@ -1362,6 +1510,14 @@
                 </tr>
               </table>
               <div class="fills" id="fills" role="group" aria-label="Fill order"></div>
+              <h3>Reset</h3>
+              <button
+                class="plain"
+                id="resetall"
+                title="Reload this page with every setting at its default. The tiles made, the view, the path and the noise spins are cleared"
+              >
+                Reset to defaults
+              </button>
             </details>
           </section>
         </div>
@@ -1408,20 +1564,20 @@
         rng,
         Z,
         fmt,
-        SMALL_DEVICE,
         fullDecoderAt,
         fetchRetry,
         explainOff,
         PRESENT_MS,
-      } from './src/lab.js?v=20261205a';
-      import { tryAgain } from './src/caps.js?v=20261205a';
-      import { Path, Playhead } from './src/path.js?v=20261201a';
+        sentence,
+      } from './src/lab.js?v=20261208h';
+      import { tryAgain } from './src/caps.js?v=20261208a';
+      import { Path, Playhead } from './src/path.js?v=20261207p';
       import {
         createGlobeView,
         anchorLevelAt,
         globeFiles,
         createNamer,
-      } from './src/globeview.js?v=20261205a';
+      } from './src/globeview.js?v=20261209d';
       import {
         globeSizes,
         flatSizes,
@@ -1437,8 +1593,8 @@
         REFINED,
         STALE,
         STALE_OLD,
-      } from './src/tiles.js?v=20261202a';
-      import { createNoiseGlobe } from './src/noiseglobe.js?v=20261205a';
+      } from './src/tiles.js?v=20261207o';
+      import { createNoiseGlobe, axesFiles } from './src/noiseglobe.js?v=20261209e';
       import { createLabels } from './src/labels.js?v=20261204b';
       const $ = (id) => document.getElementById(id);
 
@@ -1572,7 +1728,9 @@
             G.caps.can('glevel8').ok ? 8 : 7,
             (G.caps.capped('glevel') || { value: 8 }).value,
           );
-        let NG = null; // the noise globe (noiseglobe.js), for every layout; off unless its button (or N) turns it on
+        let NG = null, // the noise globe (noiseglobe.js), for every layout; off unless its button (or N) turns it on
+          nfWanted = Q.get('nf') !== '0', // whether the noise field is wanted (survives swaps past models without noiseaxes)
+          ngBootDone = false; // prevents showConfig() from writing nf=0 into the URL before startup init finishes
         // The flat maps' tiles: FS, their store, and FP, the far-zoom pyramid (tiles.js), built once below (tile storage) at
         // the sizes in flatSized.
         let FS = null,
@@ -1635,7 +1793,8 @@
           (FS ? FS.gpuMB + FP.gpuMB : 0) +
           Math.max(namesFit, namesMiB()) +
           [...gvs.values()].reduce((n, v) => n + v.gpuMB, 0) +
-          (NG && NG.tiles ? NG.tiles.gpuMB : 0);
+          (NG && NG.tiles ? NG.tiles.gpuMB : 0) +
+          G.batchMiB; // the batches' activation buffers (lab.js): GPU memory held as the tiles' is
         // Left alone with nothing under way, the page draws 4 times a second, not 60: a finished map costs next to nothing.
         // wake(): something changed or may be about to (any input, a tile arriving, work in flight); the frames run at full
         // rate for IDLE_DRAW ms, and draw only what changed (frame). An input is itself a reason to draw for IDLE_DRAW ms
@@ -1648,7 +1807,9 @@
           wake = () => {
             activeAt = performance.now();
           };
-        const input = () => {
+        const input = (e) => {
+          // Passive mouse hover does not alter the rendered canvas; only drags/buttons/wheel/keys/touch wake draws.
+          if (e && e.type === 'pointermove' && e.pointerType === 'mouse' && !e.buttons) return;
           inputAt = activeAt = performance.now();
         };
         for (const ev of [
@@ -1665,28 +1826,42 @@
           addEventListener(ev, input, { passive: true, capture: true });
         document.addEventListener('visibilitychange', input);
         let zg = null; // the zoom's goal on the flat maps while it glides there: { s, mx, my } (see zoomGoal)
-        const startable = (c) => avail[c] && !nofit[c]; // one that killed the tab last time loads only on a click
-        let first =
-          MODELS[Q.get('m')] && startable(Q.get('m'))
-            ? Q.get('m')
-            : Object.keys(MODELS).find(startable) || Object.keys(MODELS).find((c) => avail[c]);
+        // The model to start with: the link's, else the smallest here. Never one that killed the tab last time (caps.js: it
+        // loads only on a click) nor a larger one. When that leaves none, the page stops and says so: Retry is the click.
+        const codes = Object.keys(MODELS),
+          tooBig = codes.findIndex((c) => nofit[c]), // the smallest that didn't fit
+          startable = (c) => avail[c] && (tooBig < 0 || codes.indexOf(c) < tooBig);
+        const first =
+          MODELS[Q.get('m')] && startable(Q.get('m')) ? Q.get('m') : codes.find((c) => avail[c]);
         if (!first) throw new Error('The models aren’t available here.');
+        if (!startable(first)) {
+          tryAgain(first);
+          stopped(`${MODELS[first].label} didn’t fit here last time.`);
+          return;
+        }
         // The model's weights download and its networks build (seconds) while the page sets up the rest beside them, the
         // names among it (namesStep); awaited (ready) before the tiles' stores, which are made beside the model in GPU memory,
         // and before the panel shows (its controls switch the model).
         const ready = (async () => {
-          await G.setModel(first);
+          // Optional ?batch=1..256 (pow2) URL override for benchmarking; omitted means fully automatic per device.
+          const qBatch = +Q.get('batch'),
+            forceBatch = [1, 2, 4, 8, 16, 32, 64, 128, 256].includes(qBatch) ? qBatch : null;
+          const startDec =
+            avail.flux2 && !nofit.flux2 && Q.get('dec') === 'flux2' ? 'flux2' : 'taef2';
           const start = {
             half: G.hasF16 && Q.get('h16') !== '0',
             gHalf: G.hasF16 && Q.get('g16') !== '0',
-            decoder: avail.flux2 && !nofit.flux2 && Q.get('dec') === 'flux2' ? 'flux2' : 'taef2',
+            forceBatch,
           };
-          try {
-            await G.setOptions(start);
-          } catch (e) {
-            $('cfgnote').textContent =
-              'The FLUX.2 decoder could not start here, so the map uses TAEF2.';
-            await G.setOptions({ ...start, decoder: 'taef2' });
+          await G.setModel(first, start);
+          if (startDec === 'flux2') {
+            try {
+              await G.setOptions({ decoder: 'flux2' });
+            } catch (e) {
+              $('startnote').textContent =
+                'The FLUX.2 decoder could not start here, so the map uses TAEF2.';
+              await G.setOptions({ decoder: 'taef2' });
+            }
           }
           status('');
         })();
@@ -1695,7 +1870,13 @@
         // weights load; the view it opens with takes it: setGlobe)
         const globeStart = Q.get('layout') === 'globe' && gAvail[first],
           gfP = globeStart ? globeFiles(GD, first) : null;
+        let globeBoot = globeStart;
         if (gfP) gfP.catch(() => {}); // (the view awaits it: a failure stops the globe there)
+        // The model's noise directions too (2 MB; noiseglobe.js): the noise field is under every tile, so the first tiles
+        // wait for them (the end of main)
+        const axesP =
+          Q.get('nf') !== '0' && gAvail[first] ? { code: first, files: axesFiles(GD, first) } : null;
+        if (axesP) axesP.files.catch(() => {}); // (the noise globe awaits it, and says what failed)
         // The panel can be hidden to a small tab; this browser remembers which (storage may be unavailable: then it is open).
         let railOpen = true;
         try {
@@ -1717,8 +1898,11 @@
         $('hiderail').onclick = () => setRail(false, true);
         $('railtab').onclick = () => setRail(true, true); // (shown once the model is ready: setRail below)
         // The GPU line: the GPU, then "Tiles held:" the map's (flat maps and names), the globe's (every level kept), the noise
-        // globe's and, with Use more GPU memory, the latents' ceiling, each fixed when built (tiles.js; GB from 1,000 MB). Where
-        // the screenfuls tried first (SCREENS) did not fit, a sentence says so. The exact MB of each part are the hover title.
+        // globe's and, with Use more GPU memory, the latents' ceiling, each fixed when built (tiles.js; GB from 1,000 MB). Then
+        // the batches' memory (G.batchMiB: it changes when the lab builds a network or promotes its batches; hud redraws
+        // the line then). Where the screenfuls tried first (SCREENS) did not fit, a sentence says so. The exact MB of
+        // each part are the hover title.
+        let batchShown = 0; // the batches' MiB the line last showed
         const gpuLine = () => {
           const ls = [...gvs.keys()].sort(),
             mb = [...gvs.values()].reduce((n, v) => n + v.gpuMB, 0),
@@ -1732,7 +1916,10 @@
             fcap = flatSized && flatSized.screens < S0 && G.caps.capped('screensflat');
           const sz = (m) => (m >= 1000 ? `${(m / 1024).toFixed(1)} GB` : `${fmt(m)} MB`),
             lat = bigMem && LAT0,
-            nm = FS ? namesMiB() : 0; // (before the flat maps exist, the names' memory is not yet defined)
+            nm = FS ? namesMiB() : 0, // (before the flat maps exist, the names' memory is not yet defined)
+            bt = G.batchMiB,
+            bo = G.options;
+          batchShown = bt;
           // [name, MB, the exact breakdown for the hover]
           const held = [
             ...(FS
@@ -1758,16 +1945,24 @@
               ? [
                   [
                     'latents up to',
-                    G.latKeep / 8,
-                    `up to ${fmt(G.latKeep)} latents, ${fmt(G.latKeep / 8)} MB`,
+                    (G.latKeep * G.latBytes) / 2 ** 20,
+                    `up to ${fmt(G.latKeep)} latents, ${fmt((G.latKeep * G.latBytes) / 2 ** 20)} MB`,
                   ],
                 ]
               : []),
           ];
-          $('gpu').title = held.map((h) => h[2]).join('; ');
+          $('gpu').title =
+            held.map((h) => h[2]).join('; ') +
+            (bt
+              ? `${held.length ? '; ' : ''}batches of up to ${bo.maxBatch} tiles (${bo.maxMidBatch} at 128 px, ${bo.maxFullBatch} at 256 px): ${fmt(bt)} MB of the network’s working memory`
+              : '');
           $('gpu').textContent =
             `GPU: ${G.gpuName}${G.caps.software ? ' (drawing in software: slow)' : ''}.${G.hasF16 ? '' : ' FP16 not available here.'}` +
             (held.length ? ` Tiles held: ${held.map(([name, m]) => `${name} ${sz(m)}`).join(', ')}.` : '') +
+            (bt ? ` Batches of up to ${bo.maxBatch} tiles: ${sz(bt)}.` : '') +
+            (G.batchHeld
+              ? ' Tiles are made one at a time: a build with batches didn’t finish here last time.'
+              : '') +
             (fcap
               ? ` Keeping ${SW[S0]} of the map’s tiles ${fcap.why}, so it keeps ${SW[flatSized.screens]}.`
               : '') +
@@ -1820,7 +2015,9 @@
             'The 2D Hilbert layout didn’t load: the network failed, or a content blocker is blocking class-square.json. Reload to try again.',
           );
         if (notes.length)
-          $('cfgnote').textContent = [$('cfgnote').textContent, ...notes].filter(Boolean).join(' ');
+          $('startnote').textContent = [$('startnote').textContent, ...notes]
+            .filter(Boolean)
+            .join(' '); // #startnote: what stays for the visit; #cfgnote: passing messages, cleared by the next change
         const blocked = new Set(BLOCKED.map((n) => G.names.indexOf(n)).filter((k) => k >= 0));
         const AG = ATLAS ? ATLAS.grid : 0; // the square is AG x AG regions; a cell of -1 is empty
         const atlasCells = ATLAS
@@ -1845,7 +2042,8 @@
           layout: Q.get('layout') === 'endless' || !ATLAS ? 'endless' : 'all', // Map layout switch (All classes by default): the flat one, kept while the globe shows
         };
         // Morphing on the globe: anchors every 1, 2, 4 or 8 tiles (its tiling's coarser levels), its own setting (gspan=)
-        let gspan = 2 ** clamp(Math.round(Math.log2(+Q.get('gspan') || look.span)), 0, 3);
+        const gspanIn = +Q.get('gspan');
+        let gspan = 2 ** clamp(Math.round(Math.log2(gspanIn > 0 ? gspanIn : look.span)), 0, 3);
         function regionFromURL() {
           // region=<tiles>; older links carry size (0..1, geometric) or density (= 1 - size)
           if (Q.has('region')) return +Q.get('region') || 15;
@@ -2146,9 +2344,19 @@
           for (let k = 0; k < Z; k++) z[k] *= s;
           return z;
         }
+        function tileMix(i, j) {
+          // the mix a tile is made with (All classes: a tile past the edge takes the edge's). The one the look-ahead
+          // warms too (warmAhead), so its directions are the tile's own.
+          const mix = classMix(i, j);
+          if (look.layout === 'all' && !Object.keys(mix).length) {
+            const e = AG * LC - 1;
+            return classMix(clamp(i, 0, e), clamp(j, 0, e));
+          }
+          return mix;
+        }
         function tileInputs(i, j) {
           // -> { z, mix: { class: weight } }
-          const mix = classMix(i, j);
+          const mix = tileMix(i, j);
           // the noise globe, when on: the tile's noise along its classes' 3 directions is the globe's point for it (it applies psi)
           if (NG && NG.on)
             return { z: NG.z(baseZ(i, j, 1), mix, NG.field(fieldPt(i + 0.5, j + 0.5))), mix };
@@ -2385,7 +2593,14 @@
         // 512 x 512 tiles, 9 MiB
         const FLAT_TABLE = 512 * 512,
           flatAt = (w, h, screens) => {
-            const z = flatSizes({ W: w, H: h, screens, small: SMALL_DEVICE });
+            const z = flatSizes({
+              W: w,
+              H: h,
+              screens,
+              budgetMB: G.caps.budgetMB,
+              memGB: G.caps.memGB,
+              small: G.caps.small,
+            });
             return {
               ...z,
               mib: z.mib + (FLAT_TABLE * 4 * tableRec(z.tiers.length)) / 2 ** 20,
@@ -2962,7 +3177,7 @@
           cs.forEach((l, n) => Sp.set(n, l.x - o, l.y - o, l.c, l.a, l.b));
           spC.dyn = dyn;
           spC.CA = CA;
-          if (canvasUp) depthNow();
+          if (canvasUp && W && H) depthNow();
           gpuLine(); // (at load: before the first frame, below)
         }
         // What the fit counts for the names (namesFit, __v2.namesMem), worked out before any is made: an upper bound for all of
@@ -3140,7 +3355,7 @@
           refinedN = 0,
           fits = null,
           refAt = null,
-          refSeen = 0; // refAt: the tile being refined
+          refSeen = -1e9; // refAt: the tile being refined
         // The full decoder, checked for room and loaded once. When refining fails it stops and its button goes off (a note
         // says why); pressing the button again is a fresh try.
         const refineReady = () =>
@@ -3148,14 +3363,22 @@
             (fits ??= G.caps.check('flux2').then((c) => {
               if (!c.ok)
                 throw Object.assign(
-                  new Error(`Zoomed in, tiles stay with TAEF2: the full decoder ${c.why}.`),
+                  new Error(`FLUX.2 is off: the full decoder ${c.why}. Click FLUX.2 to retry.`),
                   { note: true },
                 );
-            })).then(() => G.loadFull()),
+            })).then(() =>
+              G.loadFull((s) => {
+                fullSaid = s;
+                fullNote();
+              }),
+            ),
           );
         // fullLoading: the full decoder is being loaded (its button shows it busy); p: the load, redrawn when it starts and
-        // when it settles (loaded or failed)
-        let fullLoading = false;
+        // when it settles (loaded or failed). fullSaid: the load's latest step, as the lab words it ("Downloading … 120 /
+        // 199 MB"); fullWhy: why refining stopped, until FLUX.2 is pressed again. Shown in the FLUX.2 line (fullNote).
+        let fullLoading = false,
+          fullSaid = '',
+          fullWhy = '';
         function loadingFull(p) {
           if (G.full.wgsl) return p;
           fullLoading = true;
@@ -3168,12 +3391,29 @@
         function refineFailed(e) {
           fullOff = true;
           refineOn = false;
+          if (!e.note) console.error(e);
+          // the reason stays in the FLUX.2 line, by its button, until that is pressed again
+          fullWhy = e.note ? e.message : `FLUX.2 stopped. ${sentence(e)} Click FLUX.2 to retry.`;
           showConfig();
-          if (e.note) $('cfgnote').textContent = e.message;
-          else {
-            console.error(e);
-            $('cfgnote').textContent = `Refining with the full decoder stopped: ${e.message || e}`;
-          }
+        }
+        // The FLUX.2 line under the decoders: why it isn't offered, why it stopped (until pressed again), its load as it
+        // goes, and otherwise, while on, what it waits for; so its states can be told apart without a hover.
+        function fullNote() {
+          $('dechelp').textContent = !avail.flux2
+            ? `The full FLUX.2 decoder ${whyNot.flux2 || 'isn’t available here'}.`
+            : fullWhy
+              ? fullWhy
+              : fullLoading
+                ? fullSaid || 'Loading the FLUX.2 decoder…'
+                : nofit.flux2 || warn.flux2
+                  ? `The full FLUX.2 decoder ${nofit.flux2 || warn.flux2}.`
+                  : !decoders().flux2 || G.options.decoder === 'flux2'
+                    ? ''
+                    : convOnly
+                      ? 'FLUX.2 is idle while TAEF2 is off.'
+                      : G.full.wgsl
+                        ? 'Zoom in close and FLUX.2 refines the tiles in view.'
+                        : 'Zoom in close and FLUX.2 loads (200 MB), then refines the tiles in view.';
         }
         // pressed: a button or finger is down (it keeps the frames coming, see wake)
         let pressed = 0;
@@ -3249,12 +3489,24 @@
             resume: () => G.fullResume(),
             run: () => {
               G.fullResume();
+              const ctx = G.sched.context; // this job, taken now: generate is called later, outside run() (lab.js: generate)
               return refineReady()
                 .then(() => {
+                  if (
+                    ep !== gen.epoch ||
+                    at.stale ||
+                    !refineCan() ||
+                    !refView ||
+                    bi < refView[0] ||
+                    bi > refView[1] ||
+                    bj < refView[2] ||
+                    bj > refView[3]
+                  )
+                    throw new Error('cancelled');
                   // from the latent kept for the tile, if it still is; stored on the GPU, as every tile is (makeTile)
                   // late: a refine may be held for as long as the page is in use, so its slots are taken when its image is stored
                   const { z, mix } = tileInputs(bi, bj);
-                  p = place(k, bi, bj, SZ, 2, () => ep === gen.epoch && !at.stale, [], 0, true);
+                  p = place(k, bi, bj, () => SZ, 2, () => ep === gen.epoch && !at.stale, [], 0, true);
                   return G.generate(
                     z,
                     Float32Array.from(G.classVec(mix)),
@@ -3262,6 +3514,8 @@
                     'flux2',
                     KEEP_LAT ? k : undefined,
                     p.sink,
+                    undefined,
+                    ctx,
                   );
                 })
                 .then((r) => {
@@ -3334,23 +3588,33 @@
         // (tiles.js: sink), not now.
         function place(k, i, j, tiers, level, live, srcs = [], from = 0, late = false) {
           let targets = null,
+            used = null,
             cells = null;
           const take = () => {
-            targets = tiers.map((T, t) => T.target(T.take(k), srcs[t] || 0));
+            used = typeof tiers === 'function' ? tiers() : tiers;
+            targets = used.map((T, t) => T.target(T.take(k), srcs[t] || 0));
             cells = PI.cells(i, j, level, drawNo); // cells: null if it is already made past this level
             return cells ? [...targets, ...FP.targets(cells, targets[from])] : targets; // the squares: from its 16 px copy
           };
           return {
             sink: G.tiles.sink(late ? take : take(), live),
             commit() {
-              if (!targets) return false;
-              const ok = tiers.map((T, t) => T.commit(k, targets[t].slot, targets[t].gen));
-              if (ok[from] && cells && cells.every((c) => c.held())) PI.mark(i, j, level);
+              if (
+                !targets ||
+                !used ||
+                !used.every((T, t) => !T.dead && T.owns(targets[t].slot, targets[t].gen))
+              ) {
+                this.cancel();
+                return false;
+              }
+              const ok = used.map((T, t) => T.commit(k, targets[t].slot, targets[t].gen));
+              if (ok[from] && cells && cells.length && cells.every((c) => c.held())) PI.mark(i, j, level);
               wake();
               return ok.every(Boolean);
             },
             cancel() {
-              if (targets) tiers.forEach((T, t) => T.cancel(k, targets[t].slot, targets[t].gen));
+              if (targets && used)
+                used.forEach((T, t) => T.cancel(k, targets[t].slot, targets[t].gen));
             },
           };
         }
@@ -3376,10 +3640,11 @@
         // decoded; a decode shows at every size, and the tile's raw preview goes. store() -> whether every size took the
         // decode: if not, the tile stays as it was counted, so it is made again.
         function storePreview(k, p) {
-          p.commit();
+          if (!p.commit()) return false;
           for (const T of [T64, T128, T256]) T.drop(k); // a decode it replaces (Conv alone: see remake), drawn from them otherwise
           FS.table.flag(k, PREVIEW | PREV_ONLY, true);
           FS.table.flag(k, REFINED | STALE | STALE_OLD, false);
+          return true;
         }
         function store(k, p) {
           if (!p.commit()) return false;
@@ -3440,63 +3705,72 @@
         // the size is not recorded, so the next change of the window's size tries again (grewAt: not every frame until then).
         // force (Use more GPU memory switched): every try of SCREENS, smaller than what is held too.
         let growing = false,
+          growP = null,
           grewAt = -1;
         async function grow(force = false) {
-          growing = true;
-          const w = W,
-            h = H,
-            at = sizedAt;
-          try {
-            let fit = true;
-            const more = (z) =>
-              z.pages > FP.pages || z.tiers.some((t, i) => t.slots > FS.tiers[i].cap);
-            const tries = SCREENS()
-              .map((s) => flatAt(w, h, s))
-              .filter((z) => force || more(z));
-            if (tries.length) {
-              tries.push(flatSized);
-              // each try's textures are in use at once: a frame may be drawn before the check comes back
-              let rebuilt = false; // a texture was made anew, by a try that fitted or by one that did not
-              fit = await G.caps.fit(
-                tries.map((z) => ({
-                  mib: z.mib,
-                  make: () => {
-                    const made = FS.resize(flatSpecs(z)),
-                      pyr = FP.resize(z.pages);
-                    tiersNow();
-                    if (made.length || pyr) rebuilt = true;
-                    return { fresh: made, pyr };
-                  },
-                })),
-                (x) => {
-                  for (const T of x.fresh) T.bad = true;
-                  if (x.pyr) FP.bad = true;
-                },
-                Math.max(0, heldMiB() - FS.gpuMB - FP.gpuMB),
-              );
-              if (fit) {
-                flatSized = tries[fit.index];
-                if (flatSized.screens < SCREENS()[0])
-                  G.caps.cap(
-                    'screensflat',
-                    flatSized.screens,
-                    G.caps.needs(flatAt(w, h, SCREENS()[0]).mib),
-                  );
-              } else {
-                FS.shed();
-                if (FP.bad) FP.resize(16);
-                tiersNow();
-              }
-              if (rebuilt) regenerate();
-              gpuLine();
-            }
-            if (fit) {
-              sizedW = Math.max(sizedW, w);
-              sizedH = Math.max(sizedH, h);
-            } else grewAt = at;
-          } finally {
-            growing = false;
+          if (growP) {
+            if (!force) return growP;
+            await growP.catch(() => {});
           }
+          const run = (async () => {
+            growing = true;
+            const w = W,
+              h = H,
+              at = sizedAt;
+            try {
+              let fit = true;
+              const more = (z) =>
+                z.pages > FP.pages || z.tiers.some((t, i) => t.slots > FS.tiers[i].cap);
+              const tries = SCREENS()
+                .map((s) => flatAt(w, h, s))
+                .filter((z) => force || more(z));
+              if (tries.length) {
+                tries.push(flatSized);
+                // each try's textures are in use at once: a frame may be drawn before the check comes back
+                let rebuilt = false; // a texture was made anew, by a try that fitted or by one that did not
+                fit = await G.caps.fit(
+                  tries.map((z) => ({
+                    mib: z.mib,
+                    make: () => {
+                      const made = FS.resize(flatSpecs(z)),
+                        pyr = FP.resize(z.pages);
+                      tiersNow();
+                      if (made.length || pyr) rebuilt = true;
+                      return { fresh: made, pyr };
+                    },
+                  })),
+                  (x) => {
+                    for (const T of x.fresh) T.bad = true;
+                    if (x.pyr) FP.bad = true;
+                  },
+                  Math.max(0, heldMiB() - FS.gpuMB - FP.gpuMB),
+                );
+                if (fit) {
+                  flatSized = tries[fit.index];
+                  if (flatSized.screens < SCREENS()[0])
+                    G.caps.cap(
+                      'screensflat',
+                      flatSized.screens,
+                      G.caps.needs(flatAt(w, h, SCREENS()[0]).mib),
+                    );
+                } else {
+                  FS.shed();
+                  if (FP.bad) FP.resize(16);
+                  tiersNow();
+                }
+                if (rebuilt) regenerate();
+                gpuLine();
+              }
+              if (fit) {
+                sizedW = Math.max(sizedW, w);
+                sizedH = Math.max(sizedH, h);
+              } else grewAt = at;
+            } finally {
+              growing = false;
+              if (growP === run) growP = null;
+            }
+          })();
+          return (growP = run);
         }
         // A move to a screen with another pixel ratio keeps the CSS size, so the observer above does not fire.
         const watchDpr = () =>
@@ -3562,7 +3836,7 @@
           want = [],
           paused = false,
           held = false; // genN: generator passes for the flat maps' own tiles
-        const byDepth = {}; // decodes made to each depth (32, 64, 128, 256 px; makeTile), for the readout's rows
+        const byDepth = {}; // decodes made to each depth (32, 64, 128, 256 px; makeTiles), for the readout's rows
         let latFirst = !!G.preview && Q.get('lat') !== '0',
           latRaw = !!G.preview && Q.get('raw') === '1'; // raw: the Conv toggle off
         // The three decoders, each on or off (Decoders and precision). Latents always come first (latFirst); Conv on colours
@@ -3570,7 +3844,9 @@
         // tiles in view at close zoom (a link's dec=flux2 makes it the decoder instead, for every tile). TAEF2 off
         // (convOnly): the latents are all there is, and FLUX.2, if on, is idle.
         // FLUX.2 refining: on unless the link says flux=0; where it may not fit (warn, nofit: caps.js) only on a click or flux=1
-        let refineOn = Q.get('flux') === '1' || (Q.get('flux') !== '0' && !warn.flux2 && !nofit.flux2),
+        // fluxSet: the reader's own choice, '1' or '0' (the link's flux, then each click on FLUX.2), null with none
+        let fluxSet = ['0', '1'].includes(Q.get('flux')) ? Q.get('flux') : null,
+          refineOn = fluxSet === '1' || (fluxSet !== '0' && !warn.flux2 && !nofit.flux2),
           convOnly = !!G.preview && Q.get('dec') === 'none' && latFirst;
         // Latents first: a decode waits until the latents have reached LEAD further from the view's centre, as a fraction of
         // the view's half-diagonal (lead=; 'inf': every latent in view first). 0, the default: each tile is decoded right
@@ -3589,8 +3865,90 @@
           ? { frames: 0, tiles: 0, labels: 0, mini: 0, miniCalls: 0, total: 0 }
           : null;
         if (prof) window.__prof = prof;
-        const pending = new Set(),
-          discard = new Set(); // discard: tiles in flight whose result is stale (see remakeClasses)
+        const pending = new Map(), // k -> { stale }: tiles in flight (stale: invalidated by epoch/spin, aborts on next slice)
+          doneSince = new Set(); // tiles finished since want was collected (far out: since farWant)
+        let tNear = 0,
+          tNearFull = 0,
+          tFar = 0,
+          tFarFull = 0,
+          pvReady = false,
+          panSpeed = 0, // smoothed screen-space pan velocity (CSS px/s)
+          panTileSpeed = 0, // peak/smoothed pan velocity in tiles/s (for crisp zoomed-out trails)
+          farLeft = -1,
+          farZeros = 0,
+          farOld = 0, // far out: the tiles in view showing an image made for older settings (oldAt)
+          wantEmpty = 0,
+          nearLeft = 0,
+          viewTotal = 0,
+          drawnBy = '', // drawnBy: what drew the last frame (pyramid or table), for the tests
+          retint = [], // keys whose squares are still to draw again, farthest first (popped from the end)
+          brushTrail = [], // recent tile-space brush anchors [{ x, y, t }] for unbroken fast pan/cursor ribbons
+          lookTimer = 0,
+          gspanTimer = 0,
+          softTimer = 0,
+          truncTimer = 0,
+          noiseTimer = 0;
+        // Idle Preview Showcase mode: smoothly cruises at wide zoom to display live generation speed, occasionally zooms
+        // in to browse high-res samples, then zooms back out. Any mouse move / pointer / wheel / key stops it immediately.
+        const pvMode = {
+          on: false,
+          phase: 'cruise',
+          phaseT: 0,
+          phaseDur: 6,
+          ang: 0.45,
+          tTotal: 0,
+          startS: 0,
+          targetS: 0,
+          startX: 0,
+          startY: 0,
+          targetX: 0,
+          targetY: 0,
+          graceUntil: 0,
+          anchor: null,
+          moving: false,
+          globeLat: 0.4,
+          spinNoise: false,
+          spinDir: 1,
+          closeups: 0,
+          peakPx: 400,
+          curveBias: 0.25,
+          curveFreq: 0.6,
+          gStartPx: 84,
+          spinClasses: null,
+          pattern: '',
+          pts: null,
+          arcS: new Float32Array(65),
+          recent: [],
+        };
+        // keep=1, a link option with no control: a model switch, a precision change or a slider's new value keeps the map
+        // on screen and replaces each tile as its new version arrives (dimmed till then where the image itself changes),
+        // as before the map was cleared for them. Without it they clear the tiles and start again from the centre.
+        const KEEP = Q.get('keep') === '1';
+        const sliderBusy = () =>
+          !KEEP && !!(lookTimer || gspanTimer || softTimer || truncTimer || noiseTimer); // (keep=1: tiles keep coming while a slider moves)
+        const isPanning = () => drag || !!pinch || !!(vx || vy) || arrows.size > 0 || (pvMode.on && pvMode.moving);
+        function resetScan() {
+          want = [];
+          nearLeft = 0;
+          farLeft = -1;
+          farZeros = 0;
+          farOld = 0;
+          doneSince.clear();
+          tNear = 0;
+          tNearFull = 0;
+          tFar = 0;
+          tFarFull = 0;
+          pvReady = false;
+        }
+        function clearInflight() {
+          for (const tok of pending.values()) tok.stale = true;
+          pending.clear();
+          resetScan();
+          wantEmpty = 0;
+          if (refining) G.fullCancel();
+          brushTrail.length = 0;
+          lastBrushAt = -1e9;
+        }
         // The size a view at sd device px a tile asks for (-1: 16 px, to 3: 256 px): the smallest at least as large as the
         // tile on screen, so none is drawn magnified; each size's px is its switch point (tiles.js: bandWeight).
         const tierOf = (sd) => {
@@ -3633,132 +3991,288 @@
         }
         // Tiles start in the order of want (see the frame loop). Previews and decodes each have their own number in flight.
         // A decode whose kind is full is passed over, so the latents behind it can start; a latent that cannot start holds
-        // everything behind it, so no decode starts ahead of a latent before it in the order (the lead holds). So does a tile
-        // showing an image made for older settings (want's old: first in the order), so every such tile is started again
-        // before any tile that has nothing gets its latent.
+        // everything behind it, so no decode starts ahead of a latent before it in the order (the lead holds). A tile
+        // showing an image made for older settings (want's isOld) also stops lookahead past it, so outer previews never
+        // overtake stale tiles at closer radii.
         let lastWheel = -1e9;
         let motionReady = false; // the input state and the view exist (set at the end of main): the sources below may be asked
+        let waveN = 0,
+          waveEp = -1; // tiles started in the current epoch, for gentle first-wave ramp on slower GPUs
         // The map's tiles, as a source of the scheduler (sched.js), which decides how many may be in flight (fewer while the
-        // view moves, see there): the next tile of `want` that may start now. can.preview: a latent may; can.image: a decode.
+        // view moves, see there): the next tile (or adaptive batch of tiles) of `want` that may start now.
         function nextTile(can) {
-          if (!motionReady || globeOn || gvBusy) return null; // the globe makes its own tiles (gvBusy: it is being built)
+          if (!motionReady || globeOn || gvBusy || switching || paused || sliderBusy()) return null; // the globe makes its own tiles (gvBusy: it is being built)
+          if (waveEp !== gen.epoch) {
+            waveEp = gen.epoch;
+            waveN = 0;
+          }
           const needPv = latFirst && (farLeft >= 0 ? farZeros > 0 : wantEmpty > 0); // any wanted tile still to get its latent
+          const d = G.depthFor(SZ[viewTier + 1].shape.px),
+            flux = G.options.decoder === 'flux2',
+            fluxMs = flux ? G.rates.msPer('flux2') || 0 : 0,
+            fluxLim =
+              flux &&
+              ((G.sched.stillScale ?? 1) < 0.7 ||
+                G.sched.level < 0.6 ||
+                (fluxMs > 0 && fluxMs > 180) ||
+                (G.caps.budgetMB != null && G.caps.budgetMB < 1024))
+                ? 1
+                : 2,
+            fluxBusy = flux && inflight >= fluxLim,
+            cursorMode = FILLS[fill][0] === 'cursor',
+            now = performance.now(),
+            panning = isPanning(),
+            zooming = !panning && ((zg && Math.abs(zg.s / view.s - 1) > 0.012) || now - lastWheel < 160);
+          // nothing made yet: its latent first (Conv alone: also evicted or stale previews)
+          const isPv = (i, j, k) =>
+            latFirst &&
+            (convOnly
+              ? !(latRaw ? R16 : T16).has(k) || !madeAt(i, j)
+              : !T16.has(k) && !madeAt(i, j));
+          const decCount = (pv) => {
+            if (pv) {
+              if (farLeft >= 0) {
+                if (farZeros > 0) farZeros--;
+              } else if (wantEmpty > 0) wantEmpty--;
+            }
+            if (farLeft < 0 && (!pv || convOnly) && nearLeft > 0) nearLeft--;
+          };
           for (let n = 0; n < want.length; ) {
-            const [, i, j, , old] = want[n],
+            const [i, j, isOld0] = want[n],
               k = tkey(i, j);
             if (pending.has(k) || doneSince.has(k)) {
               want.splice(n, 1);
               continue;
             } // doneSince: finished since want was collected
-            const pv = latFirst && (convOnly || !T16.has(k)) && !madeAt(i, j); // nothing made yet: its latent first (Conv alone: also a latent made for older settings, see remake)
-            if (pv ? !can.preview : !can.image) {
-              if (pv || old || !needPv) return null; // no decode may start and no wanted tile needs a latent: nothing more can start
+            const pv = isPv(i, j, k);
+            if (!pv && convOnly) {
+              want.splice(n, 1);
+              continue;
+            }
+            if (pv ? !can.preview : !can.image || fluxBusy) {
+              if (pv) {
+                if (flux && LEAD === 0 && can.image && !fluxBusy && !isOld0) {
+                  n++;
+                  continue;
+                }
+                return null;
+              }
+              if (isOld0 || !needPv) return null; // never skip stale old tiles to paint fresh empty areas behind them
               n++;
               continue;
             }
             want.splice(n, 1);
-            pending.add(k);
-            return { kind: pv ? 'preview' : 'image', run: () => makeTile(i, j, k, pv) };
+            decCount(pv);
+            const tok0 = { stale: false };
+            pending.set(k, tok0);
+            const keep0 = latFirst && KEEP_LAT ? k : undefined,
+              kept0 = keep0 !== undefined && G.hasLatent(keep0);
+            // the fill's first tile alone, the soonest it can show (the noise globe waits for it: begun, below)
+            const bMax = (waveN === 0 ? () => 1 : G.runtimeBatchCap)({
+              kind: pv ? 'preview' : 'image',
+              depth: pv ? 32 : d,
+              moving: panning,
+              fastMove: panning && (panSpeed > 420 || panTileSpeed > 32),
+              zooming,
+              cursorMode,
+              waveN,
+              kept: kept0,
+            });
+            const batch = [{ i, j, k, tok: tok0 }];
+            if (bMax > 1) {
+              // Look ahead across a bounded radial window (4 * bMax) to assemble full compatible batches without
+              // fragmenting into ragged 2/3/5/7 sizes when previews and decodes interleave at similar distances.
+              let m = n,
+                lookEnd = Math.min(want.length, n + Math.max(16, 4 * bMax));
+              while (batch.length < bMax && m < lookEnd) {
+                const [ni, nj, nisOld] = want[m],
+                  nk = tkey(ni, nj);
+                if (pending.has(nk) || doneSince.has(nk)) {
+                  want.splice(m, 1);
+                  lookEnd--;
+                  continue;
+                }
+                if (nisOld !== isOld0) {
+                  if (isOld0) break;
+                  m++;
+                  continue;
+                }
+                const npv = isPv(ni, nj, nk);
+                if (!npv && convOnly) {
+                  want.splice(m, 1);
+                  lookEnd--;
+                  continue;
+                }
+                const nkeep = latFirst && KEEP_LAT ? nk : undefined;
+                if (npv !== pv || (nkeep !== undefined && G.hasLatent(nkeep)) !== kept0) {
+                  m++;
+                  continue;
+                }
+                want.splice(m, 1);
+                lookEnd--;
+                decCount(npv);
+                const ntok = { stale: false };
+                pending.set(nk, ntok);
+                batch.push({ i: ni, j: nj, k: nk, tok: ntok });
+              }
+            }
+            waveN += batch.length;
+            return { kind: pv ? 'preview' : 'image', n: batch.length, run: () => makeTiles(batch, pv, d) };
           }
           return null;
         }
-        // A tile is written to its place (slots in the store, squares in the pyramid) by the store pass in the submit that
-        // makes it; nothing of it comes back but its fence. It is shown from the moment that store pass is encoded (shown):
-        // the GPU runs submits in order, so every frame drawn after it draws the image the store pass wrote. (Shown at its
-        // fence, a tile would reach the screen a frame and a queue's depth later.) The fence then only counts it. A latent
-        // preview goes to the two smallest sizes in both colourings (the store pass's source 1 is the raw one: r16 and r32),
-        // and to the pyramid in the one showing; a decode to every size.
-        // A decode goes as deep as the size the view draws from needs (lab.js: depthFor): to every size up to its depth,
-        // and the tile gives up its larger sizes, which an older decode may have left; zoomed in later, it is decoded again
-        // from its kept latent, deeper.
-        // A tile shown whose class's noise is spun before its fence (discard) counts as not decoded, as any tile shown then
-        // does (remakeClasses), and stays drawn till it is made again.
-        function makeTile(i, j, k, pv) {
-          if (pv) inflightP++;
-          else inflight++; // for the readout's clocks
+        const classPool = [];
+        let warmAhead = () => {}; // set once the noise globe is there (below)
+        // Each tile is written to its place (slots in the store, squares in the pyramid) by the store pass in the submit
+        // that makes it; nothing comes back but its fence. Shown from the moment its store pass is encoded: the GPU runs
+        // submits in order, so every frame drawn after draws the stored image. A latent preview goes to the two smallest
+        // sizes in both colourings (source 1 is raw: r16/r32), and to the pyramid in the one showing; a decode goes up
+        // to depth d (dropping larger sizes an older decode may have left). A stale tile (tok.stale) aborts on the next slice.
+        function makeTiles(batch, pv, d) {
+          const B = batch.length;
+          warmAhead(gen.epoch); // the next works' noise directions, while the GPU runs this one
+          if (pv) inflightP += B;
+          else inflight += B;
           const ep = gen.epoch,
             dec = G.options.decoder,
-            { z, mix } = tileInputs(i, j),
-            c = Float32Array.from(G.classVec(mix)),
-            keep = latFirst && KEEP_LAT ? k : undefined;
-          const raw = latRaw,
-            live = () => ep === gen.epoch && !discard.has(k),
+            raw = latRaw,
             sizes = SZ,
-            d = G.depthFor(sizes[viewTier + 1].shape.px);
-          const p = pv
-            ? place(k, i, j, [T16, T32, R16, R32], 1, live, [0, 0, 1, 1], raw ? 2 : 0)
-            : place(
-                k,
-                i,
-                j,
-                sizes.filter((T) => T.shape.px <= d),
-                2,
-                live,
-              );
-          let shown = false;
-          const show = () => {
-            // its store pass is encoded (live: the sink wrote nothing otherwise)
-            if (pv) {
-              // kept unless the tile was decoded meanwhile
-              if ((T16.has(k) && !FS.table.flagOf(k, PREV_ONLY)) || madeAt(i, j) >= 2) return false;
-              storePreview(k, p);
-              if (raw !== latRaw) retint.push(k); // Conv was switched meanwhile: its squares in the pyramid, again
-              return true;
+            decSizes = pv ? null : sizes.filter((T) => T.shape.px <= d);
+          let cSlab = classPool.pop(),
+            pvDone = null;
+          if (!cSlab || cSlab.length < B * 64) cSlab = new Float32Array(Math.max(32, B) * 64);
+          const releasePv = () => {
+            if (!pvDone) return;
+            const list = pvDone;
+            pvDone = null;
+            let released = 0;
+            for (let m = 0; m < list.length; m++) {
+              const r = list[m];
+              if (pending.get(r.k) === r.tok) {
+                pending.delete(r.k);
+                released++;
+              }
             }
-            if (!store(k, p)) return false;
-            for (const T of sizes) if (T.shape.px > d) T.drop(k);
-            if (dec === 'flux2') FS.table.flag(k, REFINED, true);
-            return true;
+            if (released) {
+              if (ep === gen.epoch && !convOnly) pvReady = true;
+              wake();
+              pump();
+            }
           };
-          const sink = {
-            encode(e, srcs, stamp) {
-              const ok = p.sink.encode(e, srcs, stamp);
-              if (ok) shown = show();
-              return ok;
-            },
-          };
-          return (
-            pv
-              ? G.preview(z, c, NOISE, keep, sink)
-              : G.generate(z, c, NOISE, undefined, keep, sink, d)
-          )
+          const items = batch.map(({ i, j, k, tok }, bi) => {
+            const keep = latFirst && KEEP_LAT ? k : undefined,
+              live = pv
+                ? () =>
+                    ep === gen.epoch &&
+                    !tok.stale &&
+                    !((T16.has(k) && !FS.table.flagOf(k, PREV_ONLY)) || madeAt(i, j) >= 2)
+                : () => ep === gen.epoch && !tok.stale;
+            // Compute tileInputs + classVec lazily so kept-latent decodes skip ~50% of CPU input work
+            const inputs = () => {
+              const { z, mix } = tileInputs(i, j),
+                c = cSlab.subarray(bi * 64, (bi + 1) * 64);
+              c.set(G.classVec(mix));
+              return { z, c };
+            };
+            const p = pv
+              ? place(k, i, j, [T16, T32, R16, R32], 1, live, [0, 0, 1, 1], raw ? 2 : 0)
+              : place(k, i, j, decSizes, 2, live);
+            const rec = { k, tok, p, shown: false };
+            const show = () => {
+              if (pv) {
+                if ((T16.has(k) && !FS.table.flagOf(k, PREV_ONLY)) || madeAt(i, j) >= 2)
+                  return false;
+                if (!storePreview(k, p)) return false;
+                if (raw !== latRaw) retint.push(k); // Conv was switched meanwhile: its squares in the pyramid, again
+                return true;
+              }
+              if (!store(k, p)) return false;
+              for (const T of sizes) if (T.shape.px > d) T.drop(k);
+              if (dec === 'flux2') FS.table.flag(k, REFINED, true);
+              return true;
+            };
+            rec.sink = {
+              live,
+              encode(e, srcs, stamp) {
+                const ok = p.sink.encode(e, srcs, stamp);
+                if (ok)
+                  G.tiles.defer(() => {
+                    rec.shown = show();
+                    if (pv && rec.shown) {
+                      if (!pvDone) {
+                        pvDone = [rec];
+                        Promise.resolve().then(releasePv);
+                      } else pvDone.push(rec);
+                    }
+                  });
+                return ok;
+              },
+            };
+            return { inputs, keepId: keep, sink: rec.sink, rec };
+          });
+          const run =
+            B === 1
+              ? pv
+                ? G.preview(items[0].inputs, null, NOISE, items[0].keepId, items[0].sink)
+                : G.generate(items[0].inputs, null, NOISE, undefined, items[0].keepId, items[0].sink, d)
+              : pv
+                ? G.previewBatch(items, NOISE)
+                : G.generateBatch(items, NOISE, d);
+          return run
             .then((r) => {
               fails = 0;
-              if (r.gen) genN++;
-              discard.delete(k);
-              if (!shown) p.cancel();
-              if (pv) {
-                previews++;
-                return;
+              if (r.gen) genN += B === 1 ? 1 : r.batch || B;
+              for (const { rec } of items) {
+                if (!rec.shown) {
+                  rec.p.cancel();
+                  continue;
+                }
+                if (pv) previews++;
+                else {
+                  made++;
+                  byDepth[d] = (byDepth[d] || 0) + 1;
+                  if (dec === 'flux2') madeFlux++;
+                }
               }
-              made++;
-              byDepth[d] = (byDepth[d] || 0) + 1;
-              if (dec === 'flux2') madeFlux++;
             })
             .catch((e) => {
-              if (!shown) p.cancel();
+              for (const { rec } of items) if (!rec.shown) rec.p.cancel();
               failed(e);
             })
             .finally(() => {
-              pending.delete(k);
-              doneSince.add(k);
-              if (pv) inflightP--;
-              else inflight--;
+              if (classPool.length < 8) classPool.push(cSlab);
+              for (const { rec } of items) {
+                if (pending.get(rec.k) === rec.tok) {
+                  pending.delete(rec.k);
+                  if (!pv && rec.shown && ep === gen.epoch && !rec.tok.stale) doneSince.add(rec.k);
+                }
+              }
+              if (pv) inflightP -= B;
+              else inflight -= B;
             });
         }
         G.sched.source({ name: 'map', priority: 1, next: nextTile });
         function pump() {
           G.sched.poke();
         } // there is new work, or a new order
-        function regenerate() {
-          // new settings: forget every tile; the visible ones are made again at once
+        let ord = null,
+          sorter = null;
+        function resetTiles(keepLat = false) {
           gen.epoch++;
+          clearInflight();
+          retint = [];
+          if (ord) ord.at = 0;
+          FS.clear();
+          FP.clear(); // the table's records and bits with the stores
+          if (!keepLat) G.dropLatents(true);
+          wake();
+        }
+        function regenerate() {
+          // new settings: forget every tile; the visible ones are made again at once, strictly from the centre
           derive();
           clearSites();
           anchors.clear();
-          FS.clear();
-          FP.clear(); // the table's records and bits with the stores
-          G.dropLatents(); // their tiles' inputs have changed
+          resetTiles(false);
         }
 
         // The link follows the settings and the view. Some browsers allow only 100 link updates in 30 s and throw past that:
@@ -3773,10 +4287,16 @@
         // ---- the panel ----
         function showConfig() {
           const o = G.options,
-            m = MODELS[G.model];
+            activeModel = pendingModel || G.model,
+            m = MODELS[activeModel];
           document.querySelectorAll('.mbtn').forEach((b) => {
-            b.setAttribute('aria-pressed', String(b.dataset.m === G.model));
-            b.disabled = !avail[b.dataset.m] || switching || (globeOn && !gAvail[b.dataset.m]);
+            b.setAttribute('aria-pressed', String(b.dataset.m === activeModel));
+            b.disabled =
+              !avail[b.dataset.m] ||
+              switching ||
+              gvBusy ||
+              memBusy ||
+              (globeOn && !gAvail[b.dataset.m]);
             b.classList.toggle('nofit', !!nofit[b.dataset.m]);
             b.title = !avail[b.dataset.m]
               ? `${MODELS[b.dataset.m].label}: ${whyNot[b.dataset.m] || 'not available here'}`
@@ -3793,7 +4313,8 @@
               switching || (d === 'conv' && !G.preview) || (d === 'flux2' && !avail.flux2);
             if (d === 'flux2') {
               b.classList.toggle('nofit', !!nofit.flux2);
-              // on, but its decoder not loaded yet: pending, not ticked (aria-pressed stays the choice), busy while it loads
+              // on, but its decoder not loaded yet: pending (it looks on, as chosen: a look of its own read as off), busy
+              // while it loads; what it is waiting for is in the line under the decoders (fullNote)
               const pend = on.flux2 && !G.full.wgsl;
               b.toggleAttribute('data-pending', pend);
               b.setAttribute('aria-busy', String(pend && fullLoading));
@@ -3810,33 +4331,39 @@
                       : '');
             }
           });
-          $('dechelp').textContent = !avail.flux2
-            ? `The full FLUX.2 decoder ${whyNot.flux2 || 'isn’t available here'}.`
-            : nofit.flux2 || warn.flux2
-              ? `The full FLUX.2 decoder ${nofit.flux2 || warn.flux2}.`
-              : '';
+          fullNote();
           $('th16').checked = o.half && G.hasF16;
-          $('th16').disabled = !G.hasF16 || o.decoder === 'flux2' || switching;
+          $('th16').disabled = !G.hasF16 || switching;
           $('gh16').checked = o.gHalf && G.hasF16;
           $('gh16').disabled = !G.hasF16 || switching;
           const q = new URLSearchParams(location.search);
-          q.set('m', G.model);
+          // m: the model in use. One still loading (pendingModel) is written only once its switch has succeeded: a tab
+          // killed mid-switch must not reload into the model that killed it
+          if (G.model) q.set('m', G.model);
           q.set('dec', convOnly ? 'none' : o.decoder);
-          q.set('flux', refineOn ? 1 : 0);
+          // flux: the reader's choice only (the link's, or a click: fluxSet). FLUX.2 off by this device's default, or after
+          // a failure, is not written, so a reload or a bookmark tries it again
+          if (fluxSet === null) q.delete('flux');
+          else q.set('flux', fluxSet);
           q.set('h16', o.half ? 1 : 0);
           q.set('g16', o.gHalf ? 1 : 0);
+          q.delete('f16'); // (older links: FP16 FLUX.2 is the decoder box now, h16)
           q.set('span', look.span);
           q.set('gspan', gspan);
           q.set('glevel', glevel);
           q.set('region', look.region);
           q.set('soft', look.soft);
-          q.set('layout', globeOn ? 'globe' : look.layout);
+          q.set('layout', globeOn || globeBoot ? 'globe' : look.layout);
+          if (!globeOn && !globeBoot) q.delete('rot');
           q.set('lat', latFirst ? 1 : 0);
           if (latRaw) q.set('raw', 1);
           else q.delete('raw');
           q.set('n', noiseSeed);
           q.set('ns', noiseStr);
-          if (NG) NG.writeURL(q);
+          if (NG && ngBootDone) {
+            NG.writeURL(q);
+            if (nfWanted && !gAvail[activeModel]) q.delete('nf');
+          }
           if (miniOff) q.set('mini', 0);
           else q.delete('mini');
           if (psi !== 1) q.set('psi', psi);
@@ -3845,15 +4372,15 @@
           if (bigMem) q.set('mem', 1);
           else q.delete('mem');
           $('bigmem').checked = bigMem;
-          $('bigmem').disabled = switching || memBusy;
+          $('bigmem').disabled = switching || memBusy || gvBusy || growing;
           $('trunc').value = psi;
           $('truncv').textContent = psi === 1 ? '1 (as trained)' : psi.toFixed(2);
           if (document.activeElement !== $('nseed')) $('nseed').value = noiseSeed;
           $('nstr').value = noiseStr;
           $('nstrv').textContent = noiseStr === 1 ? '1 (as trained)' : String(noiseStr);
           if (NG) {
-            $('ngon').setAttribute('aria-pressed', NG.shown);
-            $('ngon').disabled = switching || !NG.on;
+            $('ngon').setAttribute('aria-pressed', String(NG.shown));
+            $('ngon').disabled = switching || gvBusy || memBusy || !gAvail[activeModel];
           } // NG: not on the first call
           for (const k of ['size', 'density', 'mode', 'fog']) q.delete(k); // older parameters
           putURL(q);
@@ -3928,7 +4455,9 @@
           document.querySelectorAll('.lbtn').forEach((b) => {
             const l = b.dataset.l;
             b.setAttribute('aria-pressed', String(l === (globeOn ? 'globe' : look.layout)));
-            b.disabled = (l === 'all' && !ATLAS) || (l === 'globe' && (!gAvail[G.model] || gvBusy));
+            b.disabled =
+              (l === 'all' && !ATLAS) ||
+              (l === 'globe' && (!gAvail[G.model] || gvBusy || switching || memBusy));
             if (l === 'globe' && !gAvail[G.model])
               b.title = `The globe for ${MODELS[G.model] ? MODELS[G.model].label : 'this model'} isn’t available here.`;
             else if (l === 'globe' && gvWhy) b.title = gvWhy; // its tiles did not fit in the GPU's memory (setGlobe)
@@ -3940,7 +4469,6 @@
           $('size').disabled = globeOn && gvBusy;
           $('fillk').disabled = globeOn;
           if (gv) showFill();
-          $('noiserow').hidden = !(NG && NG.shown);
           $('globenote').hidden = !globeOn;
           if (globeOn && gv)
             $('globenote').textContent =
@@ -3955,6 +4483,7 @@
             (b.onclick = () => {
               const l = b.dataset.l;
               if (b.disabled || gvBusy || l === (globeOn ? 'globe' : look.layout)) return;
+              stopPreview();
               if (l === 'globe') {
                 setGlobe(true);
                 return;
@@ -3974,6 +4503,7 @@
                 regenerate();
                 [view.x, view.y] = home();
                 vx = vy = 0;
+                zg = null;
               }
               showLook();
             }),
@@ -3998,12 +4528,6 @@
           get NOISE() {
             return NOISE;
           },
-          get held() {
-            return held;
-          },
-          get paused() {
-            return paused || switching;
-          },
           wake,
           get idle() {
             return performance.now() - activeAt > IDLE_DRAW;
@@ -4019,6 +4543,15 @@
           },
           get convOnly() {
             return convOnly;
+          },
+          get sliderBusy() {
+            return sliderBusy();
+          },
+          get keep() {
+            return KEEP;
+          },
+          get switching() {
+            return switching || paused;
           },
           get arrows() {
             return arrows;
@@ -4036,7 +4569,6 @@
           blocked,
           sh,
           NG,
-          gen,
           fresh,
           fail: failed,
           ok: () => {
@@ -4081,80 +4613,144 @@
           $('minion').disabled = globeOn;
         };
         // ---- the noise globe: one for every layout. The flat maps are its host unless the globe shows. ----
-        NG = createNoiseGlobe({ G, Q, $, GD, sh, held: heldMiB });
+        NG = createNoiseGlobe({ G, Q, $, GD, sh, held: heldMiB, axes: axesP });
+        // Look-ahead (noiseglobe.js: warmer): the head of want, near view or far, as it is when each task runs. A tile
+        // whose latent is kept needs no inputs. A tile in flight is no longer in want, and its work computes its inputs
+        // only in its first step(), which can come after the look-ahead's first task: where two tiles' mixes share
+        // a cache key (equal to 1/1000), the later tile's mix may then be the one the entry is computed from. Harmless
+        // (a rounding-level difference, and the map and the noise globe read the same entry), but not identical to
+        // a fill without the look-ahead.
+        warmAhead = NG.warmer(
+          (m) => {
+            if (globeOn || m >= want.length) return undefined;
+            const k = tkey(want[m][0], want[m][1]);
+            return pending.has(k) || doneSince.has(k) || (latFirst && KEEP_LAT && G.hasLatent(k))
+              ? null
+              : k;
+          },
+          (m) => tileMix(want[m][0], want[m][1]),
+        );
         let spunAt = 0,
           spunWait = false;
-        // These classes' noise turned (null: every class's): on the flat maps, only the tiles holding them count as not
+        // These classes' noise turned: on the flat maps, only the tiles holding them count as not
         // decoded and are made again (each stays drawn till then); everything else keeps its image. A tile holds a class if
         // one of the four anchors round it does. A spin calls this on every pointer event: it runs at most every 120 ms.
         let spunSet = new Set(),
-          spunAll = false,
           spunTiles = 0;
         function remakeClasses(cs) {
           const sets = cs.map((c) => classAnchors.get(c)).filter(Boolean);
           spunTiles = 0;
           if (!sets.length) return;
-          const holds = (i, j) => {
-            const a = Math.floor(i / SPAN),
-              b = Math.floor(j / SPAN),
-              k0 = tkey(a, b),
-              k1 = tkey(a + 1, b),
-              k2 = tkey(a, b + 1),
-              k3 = tkey(a + 1, b + 1);
-            for (const S of sets) if (S.has(k0) || S.has(k1) || S.has(k2) || S.has(k3)) return true;
-            return false;
-          };
           const mark = (k) => {
-            const [i, j] = tij(k);
-            if (!holds(i, j)) return;
             FS.table.flag(k, PREV_ONLY, true);
             FS.table.flag(k, REFINED, false);
-            if (refAt && refAt.k === k) refAt.stale = true;
+            if (refAt && refAt.k === k) {
+              refAt.stale = true;
+              if (refining) G.fullCancel();
+            }
             spunTiles++;
           };
-          for (const k of T16.keys()) mark(k);
-          for (const T of SZ.slice(1))
-            for (const k of T.keys()) if (!FS.table.flagOf(k, PREV_ONLY)) mark(k);
-          for (const k of pending) {
-            const [i, j] = tij(k);
-            if (holds(i, j)) discard.add(k);
-          }
-          // Simplification: every tile of every block held (512 x 512 each; a few blocks in normal use). Per-block lists of
-          // made tiles would be the fix if a much-explored map makes spins slow.
-          for (const B of blocks.values())
-            for (let t = 0; t < B.done.length; t++) {
-              // Conv alone: its latent is made again; else its decode
-              if (
-                B.done[t] &&
-                (convOnly || B.done[t] === 2) &&
-                holds(B.a * BLK + (t % BLK), B.b * BLK + Math.floor(t / BLK))
-              ) {
-                B.done[t] = convOnly ? 0 : 1;
-                setOld(B, t);
-              }
+          const cancelKey = (k) => {
+            const tok = pending.get(k);
+            if (tok) {
+              tok.stale = true;
+              pending.delete(k);
             }
-          G.dropLatents(); // kept for the old noise
+          };
+          let anchorCount = 0;
+          for (const S of sets) anchorCount += S.size;
+          // Fast path: a tile (i, j) has non-zero bilinear weight on anchor (p, q) iff
+          // i in ((p-1)*SPAN, (p+1)*SPAN) and j in ((q-1)*SPAN, (q+1)*SPAN) (at i=(p-1)*SPAN, tx=0 so weight on p is 0).
+          // Iterating only those anchor neighbourhoods avoids scanning 262,144 block entries per spin.
+          if (anchorCount * 4 * SPAN * SPAN <= Math.max(65536, blocks.size * 65536)) {
+            const seen = new Set();
+            for (const S of sets)
+              for (const ak of S) {
+                const [p, q] = tij(ak),
+                  i0 = (p - 1) * SPAN + 1,
+                  i1 = (p + 1) * SPAN,
+                  j0 = (q - 1) * SPAN + 1,
+                  j1 = (q + 1) * SPAN;
+                for (let j = j0; j < j1; j++)
+                  for (let i = i0; i < i1; i++) {
+                    const k = tkey(i, j);
+                    if (seen.has(k)) continue;
+                    seen.add(k);
+                    if (stored(k)) mark(k);
+                    cancelKey(k);
+                    const B = blockAt(i, j);
+                    if (B) {
+                      const t = (j - B.b * BLK) * BLK + i - B.a * BLK;
+                      if (B.done[t] && (convOnly || B.done[t] === 2)) {
+                        B.done[t] = convOnly ? 0 : 1;
+                        setOld(B, t);
+                      }
+                    }
+                  }
+              }
+          } else {
+            const holds = (i, j) => {
+              const a = Math.floor(i / SPAN),
+                b = Math.floor(j / SPAN),
+                tx = i !== a * SPAN,
+                ty = j !== b * SPAN,
+                k0 = tkey(a, b),
+                k1 = tx ? tkey(a + 1, b) : -1,
+                k2 = ty ? tkey(a, b + 1) : -1,
+                k3 = tx && ty ? tkey(a + 1, b + 1) : -1;
+              for (const S of sets)
+                if (S.has(k0) || (tx && S.has(k1)) || (ty && S.has(k2)) || (tx && ty && S.has(k3)))
+                  return true;
+              return false;
+            };
+            const marked = new Set();
+            for (const T of SZ)
+              for (const k of T.keys()) {
+                if (marked.has(k)) continue;
+                const [i, j] = tij(k);
+                if (!holds(i, j)) continue;
+                marked.add(k);
+                mark(k);
+              }
+            for (const k of [...pending.keys()]) {
+              const [i, j] = tij(k);
+              if (holds(i, j)) cancelKey(k);
+            }
+            for (const B of blocks.values())
+              for (let t = 0; t < B.done.length; t++) {
+                // Conv alone: its latent is made again; else its decode
+                if (
+                  B.done[t] &&
+                  (convOnly || B.done[t] === 2) &&
+                  holds(B.a * BLK + (t % BLK), B.b * BLK + Math.floor(t / BLK))
+                ) {
+                  B.done[t] = convOnly ? 0 : 1;
+                  setOld(B, t);
+                }
+              }
+          }
+          resetScan();
+          if (ord) ord.at = 0;
+          G.dropLatents(true); // kept for the old noise (preserves noise globe's 'ng' pool)
+          wake();
         }
         function flatSpun(cs) {
-          if (cs) for (const c of cs) spunSet.add(c);
-          else spunAll = true;
+          if (!cs || !cs.length) return;
+          for (const c of cs) spunSet.add(c);
+          const gap = pvMode.on ? 200 : 120;
           const go = () => {
             spunWait = false;
-            if (!spunAll && !spunSet.size) return; // already done by a call that came first
+            if (!spunSet.size) return; // already done by a call that came first
             spunAt = performance.now();
-            if (spunAll) {
-              gen.epoch++;
-              remake();
-            } else remakeClasses([...spunSet]);
+            remakeClasses([...spunSet]);
             spunSet = new Set();
-            spunAll = false;
             tNear = 0;
             tFar = 0;
           };
-          if (performance.now() - spunAt > 120) go();
+          if (performance.now() - spunAt > gap) go();
           else if (!spunWait) {
             spunWait = true;
-            setTimeout(go, 120);
+            setTimeout(go, gap);
           }
         }
         const flatHost = {
@@ -4176,12 +4772,14 @@
             eachGlobe((v) => v.spun(cs));
           }, // the globe too, at every level kept: its tiles of these classes are stale when it next shows
           idle: () => !inflight && !inflightP && !want.length,
+          begun: () => waveEp === gen.epoch && waveN > 0, // the fill's first tile has started
         };
         NG.attach(flatHost);
         // On or off: every tile is made again, with or without the noise globe's part of its noise.
         async function setNoiseGlobe(b) {
+          nfWanted = !!b;
           try {
-            await NG.setOn(b && !!gAvail[G.model]);
+            await NG.setOn(nfWanted && !!gAvail[G.model]);
           } catch (e) {
             console.error(e);
             $('cfgnote').textContent = `The noise globe couldn’t start: ${e.message || e}`;
@@ -4191,14 +4789,16 @@
           eachGlobe((v) => v.remake());
           showLook();
         }
-        // The small globe on screen or not: no tile changes. The first time, its textures are made (noiseglobe.js); if their
-        // memory cannot be had it stays away, and the note says why.
-        const showNoiseGlobe = (b) => {
-          NG.setShown(b).then((why) => {
-            if (why) $('cfgnote').textContent = why;
-            gpuLine();
-            showLook();
-          });
+        // The small globe on screen or not: no tile changes (if the noise field was off, turning the globe on enables it).
+        // The first time, its textures are made (noiseglobe.js); if their memory cannot be had it stays away, and the note says why.
+        const showNoiseGlobe = async (b) => {
+          if (b && !NG.on && gAvail[G.model]) {
+            await setNoiseGlobe(true);
+            if (!NG.on) return;
+          }
+          const why = await NG.setShown(b);
+          if (why) $('cfgnote').textContent = why;
+          gpuLine();
           showLook();
         };
         $('ngon').onclick = () => showNoiseGlobe(!NG.shown);
@@ -4208,7 +4808,7 @@
         const gwaits = [];
         function globeWork(msg) {
           if (!gworker) {
-            gworker = new Worker('./src/globework.js?v=20261201a', { type: 'module' });
+            gworker = new Worker('./src/globework.js?v=20261209d', { type: 'module' });
             gworker.onmessage = (e) => gwaits.shift().resolve(e.data);
             gworker.onerror = (e) => {
               gworker.terminate();
@@ -4237,7 +4837,9 @@
             W: Math.round(wrap.clientWidth * dpr),
             H: Math.round(wrap.clientHeight * dpr),
             screens,
-            small: SMALL_DEVICE,
+            budgetMB: G.caps.budgetMB,
+            memGB: G.caps.memGB,
+            small: G.caps.small,
           });
         };
         async function globeAt(L, start, load = false) {
@@ -4361,6 +4963,7 @@
           status('');
           gvBusy = false;
           gpuLine();
+          if (load) globeBoot = false;
           if (!v) {
             if (!threw) {
               gvWhy = `The globe ${G.caps.needs(gneed)}.`;
@@ -4379,6 +4982,11 @@
             document.querySelector('.lbtn[data-l="globe"]').title = '';
           }
           if (was && v !== was) was.hide();
+          for (const [L, old] of [...gvs])
+            if (old !== v) {
+              old.destroy();
+              gvs.delete(L);
+            }
           gv = v;
           glevel = v.level;
           if (!was) {
@@ -4403,37 +5011,94 @@
         // A model, decoder or precision change: stop starting tiles, let the lab switch (it waits for the tiles in flight),
         // then make the map again with the new settings.
         let switching = false,
+          pendingModel = null, // the model being switched to, for its button, until the switch ends
           passAt = 0; // the last configure's latent pass (lab.js: latentPass), while it lasts
-        // A new model, decoder or precision never loses the map: every tile stays on screen and is made again, each replaced
-        // as its new version arrives (the layout does not depend on the model).
-        async function configure(change, keepFull = false, dim = !keepFull) {
+        // Model swaps pass fullReset = true (cleanly wiping flat/globe/noise-globe tiles, queues, counters, and camera
+        // back to home()); decoder and precision switches pass clearDecoded = true (keeping GPU latents) so the view
+        // refills cleanly from the centre.
+        async function configure(
+          change,
+          keepFull = false,
+          dim = !keepFull,
+          clearDecoded = false,
+          fullReset = false,
+        ) {
           // keepFull: the change does not alter FLUX.2's images; dim: it alters what is generated (see remake)
+          // clearDecoded: clear displayed decoded tiles (keeping GPU latents) for clean center-first decoder/precision switches
+          // fullReset: full fresh-start map reset (model swaps)
           if (switching) return;
+          stopPreview();
           switching = true;
           paused = true;
-          gen.epoch++;
-          $('cfgnote').textContent = '';
-          showConfig();
-          gpuShare = 0; // the GPU share belongs to the old setup: measured afresh
-          const fullBefore = G.options.decoder === 'flux2'; // every decoded tile is FLUX.2's (see remake)
+          G.sched.hold('configure');
           try {
-            await change();
-          } catch (e) {
-            $('cfgnote').textContent = `Couldn’t switch: ${e.message || e}`;
-            status('');
+            gen.epoch++;
+            clearInflight();
+            eachGlobe((v) => v.cancelInflight());
+            $('cfgnote').textContent = '';
+            showConfig();
+            gpuShare = 0; // the GPU share belongs to the old setup: measured afresh
+            const fullBefore = !convOnly && G.options.decoder === 'flux2'; // every decoded tile is FLUX.2's (see remake)
+            let ok = true;
+            try {
+              await change();
+            } catch (e) {
+              ok = false;
+              $('cfgnote').textContent = `Couldn’t switch. ${sentence(e)} Click again to retry.`; // (the buttons are back: showLook, below)
+              status('');
+            }
+            NOISE = makeNoise();
+            G.rates.reset(); // the stage rates too: the passes are another setup's now
+            fails = 0;
+            if (ok) {
+              if (fullReset) {
+                if (NG) NG.reset(true); // every class's noise spin too (only now: a switch that failed loses nothing)
+                resetTiles(false);
+                ord = null;
+                dimAt = -1e9;
+                made = madeFlux = previews = genN = refinedN = 0;
+                busy = busyP = 0;
+                for (const k in byDepth) delete byDepth[k];
+                rateReset = true;
+                vx = vy = 0;
+                zg = null;
+                [view.x, view.y] = home();
+                view.s = S100;
+                seenV[0] = NaN;
+                lastView = '';
+                lastNoiseURL = '';
+                lastGlobeURL = '';
+                clearPath();
+                G.latentPass(false);
+                passAt = 0;
+                if (!globeOn) drawMini();
+              } else if (clearDecoded) {
+                resetTiles(true);
+                eachGlobe((v) => v.reset(true));
+                G.latentPass(); // till the view is complete (hud): the latents still to be reused are not evicted
+                passAt = performance.now();
+              } else {
+                remake(keepFull, keepFull && fullBefore, dim, true); // the lab drops the latents if the generator changed
+                eachGlobe((v) => v.remake(keepFull, dim, true));
+                G.latentPass();
+                passAt = performance.now();
+              }
+            } else {
+              clearInflight();
+            }
+          } finally {
+            switching = false;
+            pendingModel = null;
+            paused = false;
+            G.sched.release('configure');
+            G.sched[held ? 'hold' : 'release']('paused');
           }
-          NOISE = makeNoise();
-          G.rates.reset(); // the stage rates too: the passes are another setup's now
-          fails = 0;
-          remake(keepFull, keepFull && fullBefore, dim, true); // the lab drops the latents if the generator changed
-          eachGlobe((v) => v.remake(keepFull, dim, true));
-          G.latentPass(); // till the view is complete (hud): the latents still to be reused are not evicted
-          passAt = performance.now();
-          switching = false;
-          paused = false;
           showLook();
+          gpuLine();
           markSaved();
           animate(); // the path animation resumes too
+          pump();
+          wake();
         }
         // keepFull: tiles already at full quality (FLUX.2) stay as they are; only the rest are made again.
         // keepAll: so does every decoded tile no size holds any more (shown far out from the pyramid alone, with no record to
@@ -4446,6 +5111,14 @@
         // keepLat: the tiles' inputs are unchanged, so their kept latents stay (configure: the lab drops them itself when
         // the generator changes); a tile previewed or decoded again starts from its kept latent, with no generator run.
         function remake(keepFull = false, keepAll = false, dim = !keepFull, keepLat = false) {
+          // stopped after failures (failed: "Try another setting"): any setting that makes the tiles again is a fresh try,
+          // for the globe and the noise globe too (the same hold)
+          if (paused && !switching) {
+            paused = false;
+            fails = 0;
+            $('cfgnote').textContent = '';
+            animate();
+          }
           // every decoded tile counts as not decoded yet (as a latent preview does), and stays drawn till then
           // and, if dim, is drawn dimmed till then (STALE, fading in over 200 ms from now; one already stale stays fully dimmed: STALE_OLD)
           if (dim) {
@@ -4490,22 +5163,54 @@
               if (B) B.done[t] = 2;
               if (B && B.old) B.old[t] = 0;
             }
-          if (!keepLat) G.dropLatents(); // kept for the old settings
+          clearInflight();
+          if (ord) ord.at = 0;
+          if (!keepLat) G.dropLatents(true); // kept for the old settings (preserve noise globe 'ng' pool)
+          wake();
         }
-        // A new model on the globe also loads that model's globe (its classes sit elsewhere); hidden, the globe loads it when
-        // next shown.
+        // A model swap performs a clean full map reset (flat tiles/camera/counters, globe levels, and noise globe).
+        // keep=1: the map stays (the layout does not depend on the model): every tile is dimmed and made again, and the
+        // view, the path and the noise spins are kept. On the globe the new model's globe is loaded (its classes sit
+        // elsewhere); a level not showing loads it when next shown (setGlobe).
         document.querySelectorAll('.mbtn').forEach(
           (b) =>
             (b.onclick = () => {
               const m = b.dataset.m;
               tryAgain(m); // a click is a fresh try (caps.js)
               delete nofit[m];
-              if (m !== G.model)
-                configure(async () => {
-                  await G.setModel(m);
-                  if (globeOn) await gv.loadModel(m);
-                  if (NG.on) await NG.setOn(!!gAvail[m]); // the new model's noise directions, or off where it has none here
-                });
+              if (m !== G.model && !switching) {
+                pendingModel = m;
+                configure(
+                  async () => {
+                    await G.setModel(m);
+                    if (KEEP) {
+                      if (globeOn) await gv.loadModel(m);
+                    } else {
+                      for (const [L, v] of [...gvs]) {
+                        if (!globeOn || v !== gv) {
+                          v.destroy();
+                          gvs.delete(L);
+                        }
+                      }
+                      if (!globeOn) gv = null;
+                      else if (gv) await gv.loadModel(m, true);
+                    }
+                    if (nfWanted) {
+                      try {
+                        await NG.setOn(!!gAvail[m]); // the new model's noise directions, or off where it has none here
+                      } catch (e) {
+                        await NG.setOn(false);
+                        $('cfgnote').textContent =
+                          `Noise directions couldn’t load: ${e.message || e}`;
+                      }
+                    }
+                  },
+                  false,
+                  KEEP, // dimmed till replaced
+                  false,
+                  !KEEP,
+                );
+              }
             }),
         );
         function decoders() {
@@ -4539,6 +5244,8 @@
               if (b.dataset.d === 'flux2') {
                 fullOff = false;
                 fits = null;
+                fullWhy = '';
+                fluxSet = refineOn ? '1' : '0'; // the reader's choice now: the link carries it
                 tryAgain('flux2'); // caps.js
                 delete nofit.flux2;
               } // pressed again after a failure: a fresh try
@@ -4548,15 +5255,24 @@
               else {
                 if (refined && !refineOn && !convOnly) unrefine();
                 if (was && !convOnly) {
-                  G.latentPass(); // a decoder on again: every tile showing its latent is decoded from it, in fill order
+                  // a decoder on again: every tile showing its latent is decoded from it, in fill order (the latents
+                  // in flight are dropped and asked for again, and the globes told, as the batched engine needs)
+                  gen.epoch++;
+                  clearInflight();
+                  eachGlobe((v) => {
+                    v.cancelInflight();
+                    v.remake(false, false, true);
+                  });
+                  G.latentPass();
                   passAt = performance.now();
                 }
                 showConfig();
                 pump();
+                wake();
               }
             }),
         );
-        // FLUX.2 off: the tiles it refined count as decoded by TAEF2 not yet (want's old: first), each shown till then
+        // FLUX.2 off: the tiles it refined count as decoded by TAEF2 not yet (want's old), each shown till then
         function unrefine() {
           if (refAt) refAt.stale = true; // the refine under way, if any: dropped
           if (refining) G.fullCancel();
@@ -4573,7 +5289,10 @@
                   setOld(B, t);
                 }
               }
+          resetScan(); // the tiles wanted, collected afresh
+          if (ord) ord.at = 0;
           eachGlobe((v) => v.unrefine());
+          wake();
         }
         // Read the box when it is clicked: configure() redraws the panel from the current settings straight away.
         // Use more GPU memory: the flat maps' stores and the globe level last shown are fitted again (grow, refit: a size whose
@@ -4607,13 +5326,16 @@
             gpuLine();
           }
         };
+        // Precision switches clear displayed tiles (keeping GPU latents on #th16; #gh16 drops latents inside lab.js)
+        // so the view immediately refills from the centre rather than silently re-decoding undimmed old tiles ahead of empty areas.
+        // keep=1: every tile stays, undimmed (nominally the same image), and is decoded again in place.
         $('th16').onchange = () => {
           const half = $('th16').checked;
-          configure(() => G.setOptions({ half }), true);
+          configure(() => G.setOptions({ half }), KEEP, false, !KEEP);
         };
         $('gh16').onchange = () => {
           const gHalf = $('gh16').checked;
-          configure(() => G.setOptions({ gHalf }), false, false); // nominally the same images: none dimmed
+          configure(() => G.setOptions({ gHalf }), false, false, !KEEP);
         };
         $('size').value = look.region;
         // Conv on or off: a latent preview is stored in both colourings, so the switch makes no tile again. Close in, the
@@ -4622,7 +5344,6 @@
         // (tiles.js: repaint), 4,096 tiles a frame, nearest the view's centre first, so far out the switch sweeps outwards.
         // A tile whose copy in the colouring wanted is no longer held gives up its preview and is previewed again. Decoded
         // tiles stay.
-        let retint = []; // keys whose squares are still to draw again, farthest first (popped from the end)
         function recolour(raw) {
           latRaw = raw;
           const d = (k) => {
@@ -4647,6 +5368,9 @@
               )
                 B.done[t] = 0;
             }
+          tNear = 0;
+          tFar = 0;
+          if (ord) ord.at = 0;
         }
         const stored = (k) => FS.tiers.some((T) => T.has(k)); // a size holds the tile: it has a record in the table
         function retintStep() {
@@ -4680,119 +5404,159 @@
           FS.table.flag(k, PREVIEW | PREV_ONLY, false);
           for (const T of [T16, T32, R16, R32]) T.drop(k);
           PI.mark(i, j, 0);
+          if (ord) ord.at = 0;
         }
         if (!G.preview) console.warn('No preview.json in data/: the Conv decoder is off');
-        let lookTimer = 0;
-        const onLook = () => {
-          clearTimeout(lookTimer);
-          lookTimer = setTimeout(() => {
-            if (!switching) {
-              paused = false;
-              fails = 0;
-              $('cfgnote').textContent = '';
-              animate();
-            } // a new map is a fresh try after failures
-            regenerate();
-            showLook();
-          }, 150);
-        };
-        // While a slider moves, only its label changes; the field itself changes in regenerate(), together with the epoch,
-        // so no tile is ever made from a mix of old and new settings.
-        let gspanTimer = 0;
-        $('span').addEventListener('input', () => {
+        function restartLook() {
+          if (!switching) {
+            paused = false;
+            fails = 0;
+            $('cfgnote').textContent = '';
+            animate();
+          } // a new map is a fresh try after failures
+          regenerate();
+          showLook();
+        }
+        // A slider's new value that leaves the regions where they are (Morphing, blend, truncation, noise): by default
+        // the map is cleared and made again from the centre, as for Region size. keep=1: every tile stays on screen,
+        // dimmed, and is made again with the new value.
+        function relook() {
+          if (!KEEP) return restartLook();
+          gen.epoch++;
+          derive();
+          anchors.clear();
+          remake();
+          showLook();
+        }
+        // While a slider moves, only its label changes and new tiles pause until it settles (120 ms) or is released (change).
+        // When applied, every adjustment slider resets cleanly and starts generating fresh tiles strictly from the centre.
+        const applySpan = () => {
+          clearTimeout(gspanTimer);
+          gspanTimer = 0;
           if (globeOn) {
-            // the globe keeps its tiles on screen and makes them again with the new anchors
-            gspan = 2 ** +$('span').value;
-            $('spanv').textContent = gspan === 1 ? 'off' : `${gspan} tiles`;
-            clearTimeout(gspanTimer);
-            gspanTimer = setTimeout(() => {
-              eachGlobe((v) => v.settings('span'));
-              showLook();
-            }, 150); // every level kept: one not showing asks for its tables when next shown
+            const s = 2 ** +$('span').value;
+            if (s === gspan) {
+              pump();
+              return;
+            }
+            gspan = s;
+            eachGlobe((v) => v.settings('span'));
+            showLook();
             return;
           }
-          // the flat maps too: the regions stay as they are, so every tile stays on screen and is made again (as for the
-          // blend below)
-          look.span = +$('span').value;
-          $('spanv').textContent = look.span === 1 ? 'off' : `${look.span} tiles`;
+          const s = +$('span').value;
+          if (s === look.span) {
+            pump();
+            return;
+          }
+          look.span = s;
+          relook();
+        };
+        $('span').addEventListener('input', () => {
+          const s = globeOn ? 2 ** +$('span').value : +$('span').value;
+          $('spanv').textContent = s === 1 ? 'off' : `${s} tiles`;
           clearTimeout(gspanTimer);
-          gspanTimer = setTimeout(() => {
-            gen.epoch++;
-            derive();
-            anchors.clear();
-            remake();
-            showLook();
-          }, 150);
+          gspanTimer = setTimeout(applySpan, 120);
+        });
+        $('span').addEventListener('change', () => {
+          if (gspanTimer) applySpan();
         });
         // On the globe Region size is the globe's level. A level is a build of up to several seconds, so while the slider
         // moves only its label follows, and the level is chosen when it is released (change).
+        const applySize = () => {
+          clearTimeout(lookTimer);
+          lookTimer = 0;
+          if (globeOn) return;
+          const r = +$('size').value;
+          if (r === look.region) {
+            pump();
+            return;
+          }
+          look.region = r;
+          clearPath();
+          restartLook();
+        };
         $('size').addEventListener('input', () => {
           if (globeOn) {
             levelLabel(+$('size').value);
             return;
           }
-          look.region = +$('size').value;
-          clearPath();
-          $('densv').textContent = `${look.region} tiles across`;
-          imagenetNote(look.region);
-          onLook();
+          const r = +$('size').value;
+          $('densv').textContent = `${r} tiles across`;
+          imagenetNote(r);
+          clearTimeout(lookTimer);
+          lookTimer = setTimeout(applySize, 120);
         });
         $('size').addEventListener('change', () => {
           if (globeOn) setGlobe(true, +$('size').value);
+          else if (lookTimer) applySize();
         });
         // At 37 tiles (37 x 37 = 1,369 per class, 1.4 M in the square) the map holds about as many images as ImageNet's
         // training set (1.28 M, 732 to 1,300 per class): said under the slider, at 37 only.
         function imagenetNote(n) {
           $('sizenote').hidden = n !== 37;
         }
-        // Class border blend: the regions stay as they are, so the map is kept: every tile stays on screen and is made again with
-        // the new blend (as for a new model).
-        function softLabel() {
-          return !look.soft
+        function softLabel(v = look.soft) {
+          return !v
             ? 'off'
             : globeOn
-              ? `${Math.round(100 * look.soft)}% each side`
-              : `${(look.soft * look.region).toFixed(1)} tiles each side`;
+              ? `${Math.round(100 * v)}% each side`
+              : `${(v * look.region).toFixed(1)} tiles each side`;
         }
-        let softTimer = 0;
-        $('soft').addEventListener('input', () => {
-          look.soft = +$('soft').value;
-          $('softv').textContent = softLabel();
+        const applySoft = () => {
           clearTimeout(softTimer);
-          softTimer = setTimeout(() => {
-            gen.epoch++;
-            anchors.clear();
-            remake();
-            eachGlobe((v) => v.settings('soft'));
-            showLook();
-          }, 150);
-        });
-        // Noise: a new seed or strength keeps the map, as a new model does: every tile stays on screen and is made again.
-        let truncTimer = 0;
-        $('trunc').oninput = () => {
-          psi = +$('trunc').value;
-          showConfig();
-          clearTimeout(truncTimer);
-          truncTimer = setTimeout(() => {
-            gen.epoch++;
-            anchors.clear();
-            remake();
-            eachGlobe((v) => v.remake());
-            showLook();
-          }, 150);
+          softTimer = 0;
+          const v = +$('soft').value;
+          if (v === look.soft) {
+            pump();
+            return;
+          }
+          look.soft = v;
+          relook();
+          eachGlobe((gv) => gv.settings('soft'));
         };
+        $('soft').addEventListener('input', () => {
+          $('softv').textContent = softLabel(+$('soft').value);
+          clearTimeout(softTimer);
+          softTimer = setTimeout(applySoft, 120);
+        });
+        $('soft').addEventListener('change', () => {
+          if (softTimer) applySoft();
+        });
+        const applyTrunc = () => {
+          clearTimeout(truncTimer);
+          truncTimer = 0;
+          const v = +$('trunc').value;
+          if (v === psi) {
+            pump();
+            return;
+          }
+          psi = v;
+          relook();
+          eachGlobe((gv) => gv.settings('reset'));
+        };
+        $('trunc').addEventListener('input', () => {
+          const v = +$('trunc').value;
+          $('truncv').textContent = v === 1 ? '1 (as trained)' : v.toFixed(2);
+          clearTimeout(truncTimer);
+          truncTimer = setTimeout(applyTrunc, 120);
+        });
+        $('trunc').addEventListener('change', () => {
+          if (truncTimer) applyTrunc();
+        });
         function setNoise(seed, str) {
           seed = clamp(Math.floor(seed) || 0, 0, 999999);
-          if (seed === noiseSeed && str === noiseStr) return;
+          if (seed === noiseSeed && str === noiseStr) {
+            pump();
+            return;
+          }
           const newSeed = seed !== noiseSeed;
           noiseSeed = seed;
           noiseStr = str;
           NOISE = makeNoise();
           if (newSeed) NG.seed();
-          gen.epoch++;
-          remake();
-          eachGlobe((v) => v.settings(newSeed ? 'seed' : ''));
-          showConfig();
+          relook();
+          eachGlobe((v) => v.settings(newSeed ? 'seed' : 'reset'));
         }
         $('nseed').addEventListener('change', () => {
           setNoise(+$('nseed').value, noiseStr);
@@ -4801,12 +5565,25 @@
         $('nprev').onclick = () => setNoise(noiseSeed - 1, noiseStr);
         $('nnext').onclick = () => setNoise(noiseSeed + 1, noiseStr);
         $('newn').onclick = () => setNoise(randSeed(), noiseStr);
-        let noiseTimer = 0;
+        // Reset to defaults: the page opened afresh at its bare address. Every setting is the link's (showConfig), so
+        // without it the model, the layout, the settings, the view, the path and the noise spins are the defaults',
+        // and every tile is gone; nothing is left over to miss.
+        // ponytail: a reload, so the network is built again from browser storage (seconds). An in-page reset would
+        // have to undo each setting and each view's state one by one; worth it only if those seconds matter.
+        $('resetall').onclick = () => location.assign(location.pathname);
+        const applyNoiseStr = () => {
+          clearTimeout(noiseTimer);
+          noiseTimer = 0;
+          setNoise(noiseSeed, +$('nstr').value);
+        };
         $('nstr').addEventListener('input', () => {
           const s = +$('nstr').value;
           $('nstrv').textContent = s === 1 ? '1 (as trained)' : String(s);
           clearTimeout(noiseTimer);
-          noiseTimer = setTimeout(() => setNoise(noiseSeed, s), 150);
+          noiseTimer = setTimeout(applyNoiseStr, 120);
+        });
+        $('nstr').addEventListener('change', () => {
+          if (noiseTimer) applyNoiseStr();
         });
         showLook();
         markSaved();
@@ -5156,6 +5933,7 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
 
         // Pause: no new tiles start (those in flight finish); the view still pans and zooms over what is stored.
         const setHeld = (h) => {
+          if (h) stopPreview();
           held = h;
           $('pause').setAttribute('aria-pressed', String(h));
           if (!h) {
@@ -5193,8 +5971,6 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
         const OURS_TF = { s: 0.64, m: 0.67, l: 0.73 };
 
         // ---- drawing ----
-        let tNear = 0; // when the near view last collected its wanted tiles
-        const doneSince = new Set(); // tiles finished since then (far out: since farWant)
         let tPrev = performance.now(),
           rateWin = { t: tPrev, made: 0, busy: 0, previews: 0, busyP: 0, gpu: 0 },
           gpuShare = 0,
@@ -5208,7 +5984,7 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
         let tView = 0,
           lastView = '';
         function viewToURL(now) {
-          if (now - tView < 500 || drag || Math.hypot(vx, vy) > 0.05) return;
+          if (globeBoot || now - tView < 500 || drag || Math.hypot(vx, vy) > 0.05) return;
           tView = now;
           const v = `${view.x.toFixed(2)},${view.y.toFixed(2)},${view.s.toFixed(2)}`;
           if (v === lastView) return;
@@ -5218,17 +5994,11 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           q.set('x', x);
           q.set('y', y);
           q.set('zoom', s);
+          q.delete('rot');
           putURL(q);
         }
         let tHud = 0,
-          hudHTML = '',
-          tFar = 0,
-          farLeft = -1,
-          farZeros = 0,
-          farOld = 0, // far out: the tiles in view showing an image made for older settings (oldAt)
-          wantEmpty = 0,
-          viewTotal = 0,
-          drawnBy = ''; // drawnBy: what drew the last frame (pyramid or table), for the tests
+          hudHTML = '';
         // Far out: the tiles in view still to make, nearest the view's centre first (ring by ring, up to 400: sorting every
         // tile on screen each time would cost too much); how many in view are not decoded; how many have nothing yet.
         // Latents first: a tile's decode follows its latent by the lead, as close in (LEAD; lead=inf: every tile in view gets
@@ -5277,6 +6047,7 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
         cv.addEventListener('pointermove', (e) => {
           ptrS = local(e);
           ptrAt = performance.now();
+          if (!globeOn && FILLS[fill][0] === 'cursor') wake();
         });
         cv.addEventListener('pointerleave', () => {
           ptrS = null;
@@ -5417,6 +6188,11 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
         function setFill(k) {
           fill = k;
           tFar = 0;
+          tFarFull = 0;
+          tNear = 0;
+          tNearFull = 0;
+          brushTrail.length = 0;
+          lastBrushAt = -1e9;
           showFill();
           const q = new URLSearchParams(location.search);
           if (k) q.set('fill', FILLS[k][0]);
@@ -5437,8 +6213,6 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
         // view; each call then walks on from where it left off. (Keying and sorting the whole view on every call would stall
         // a slow CPU.) Until the order is ready, the nearest tiles are taken.
         const ORD_N = 4194304; // 2^22: the most tiles a view's order holds (beyond it: nearest)
-        let ord = null,
-          sorter = null;
         function orderFor(i0, i1, j0, j1, lvl) {
           const w = i1 - i0 + 1,
             n = w * (j1 - j0 + 1),
@@ -5458,16 +6232,16 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
             // back.
             ord.sorting = true;
             if (!sorter) {
-              sorter = new Worker(
-                URL.createObjectURL(
-                  new Blob(
-                    [
-                      'onmessage = (e) => { e.data.a.sort(); postMessage(e.data, [e.data.a.buffer]); };',
-                    ],
-                    { type: 'text/javascript' },
-                  ),
+              const u = URL.createObjectURL(
+                new Blob(
+                  [
+                    'onmessage = (e) => { e.data.a.sort(); postMessage(e.data, [e.data.a.buffer]); };',
+                  ],
+                  { type: 'text/javascript' },
                 ),
               );
+              sorter = new Worker(u);
+              URL.revokeObjectURL(u);
               sorter.onmessage = (e) => {
                 if (ord && ord.key === e.data.key) {
                   ord.keys = e.data.a;
@@ -5475,6 +6249,9 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
                   ord.sorting = false;
                 }
               }; // an older view's: dropped
+              sorter.onerror = () => {
+                if (ord) ord.sorting = false;
+              };
             }
             sorter.postMessage({ key: ord.key, a: ord.keys }, [ord.keys.buffer]);
             return null;
@@ -5485,13 +6262,84 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           } // previews done: the walk starts over for decodes
           return ord;
         }
-        // quick: the cursor fill's refresh while the pointer moves (counts kept from the last full call, a small batch).
-        // The view is moving: a drag, a pinch, a glide, arrow keys, or a zoom in the last 0.3 s. Then the tiles to make are
-        // picked often and few at a time (BRUSH_MS), nearest the moving centre, so filling follows like a brush.
-        const BRUSH_MS = SMALL_DEVICE ? 66 : 33;
-        const viewMoving = (now) =>
-          drag || !!pinch || !!(vx || vy) || arrows.size > 0 || now - lastWheel < 300;
-        function farWant(i0, i1, j0, j1, quick = false) {
+        // quick: a fast O(1) bounded refresh while panning or moving the cursor so fast drags/flicks never pool into
+        // disconnected circles. brushTrail bridges skipped tiles into a continuous ribbon. Both scan cadence and trail
+        // span adapt continuously from measured scan duration & viewport size instead of hard-coded device flags.
+        let scanMsEma = 2;
+        const brushMs = () => clamp(Math.ceil(scanMsEma * 4), 8, 33);
+        const TRAIL_MS = 400;
+        const trailMaxTiles = () =>
+          clamp(Math.round(Math.hypot(cssW || innerWidth, cssH || innerHeight) / 24), 24, 64);
+        const trailSeen = new Set();
+        let lastBrushAt = -1e9;
+        function updateBrushTrail(bx, by, now, active, maxJump) {
+          if (active) lastBrushAt = now;
+          if (!active && now - lastBrushAt > 150) {
+            brushTrail.length = 0;
+            return;
+          }
+          if (!active) return;
+          const prev = brushTrail.length ? brushTrail[brushTrail.length - 1] : null;
+          if (!prev) {
+            brushTrail.push({ x: bx, y: by, t: now });
+          } else {
+            const d = Math.hypot(bx - prev.x, by - prev.y);
+            if (d > maxJump) {
+              brushTrail.length = 0;
+              brushTrail.push({ x: bx, y: by, t: now });
+            } else if (d >= 0.75) {
+              brushTrail.push({ x: bx, y: by, t: now });
+            } else {
+              prev.t = now;
+            }
+          }
+          while (brushTrail.length > 1 && now - brushTrail[0].t > TRAIL_MS) brushTrail.shift();
+          if (brushTrail.length > 40) brushTrail.splice(0, brushTrail.length - 40);
+        }
+        // Walks backwards along brushTrail from the newest anchor: pass 1 visits every unique spine tile (flank=false),
+        // pass 2 visits its 4-connected +-1 flanking tiles (flank=true), keeping every spine tile strictly ahead of flanks.
+        function walkBrushTrail(i0, i1, j0, j1, visit) {
+          trailSeen.clear();
+          if (brushTrail.length < 2) return;
+          const spine = [],
+            maxTrail = trailMaxTiles();
+          let dist = 0;
+          for (let s = brushTrail.length - 1; s > 0 && dist < maxTrail; s--) {
+            const a = brushTrail[s],
+              b = brushTrail[s - 1],
+              seg = Math.hypot(b.x - a.x, b.y - a.y);
+            if (seg < 1e-4) continue;
+            const steps = Math.max(1, Math.ceil(seg * 2));
+            for (let q = 0; q <= steps; q++) {
+              const t = q / steps,
+                dHere = dist + t * seg;
+              if (dHere > maxTrail) break;
+              const ci = Math.floor(a.x + (b.x - a.x) * t),
+                cj = Math.floor(a.y + (b.y - a.y) * t);
+              if (ci < i0 || ci > i1 || cj < j0 || cj > j1 || !tileIn(ci, cj)) continue;
+              const k = tkey(ci, cj);
+              if (trailSeen.has(k)) continue;
+              trailSeen.add(k);
+              spine.push([ci, cj, dHere]);
+              visit(ci, cj, false, dHere);
+            }
+            dist += seg;
+          }
+          for (let p = 0; p < spine.length; p++) {
+            const [ci, cj, dHere] = spine[p];
+            for (let f = 0; f < 4; f++) {
+              const fi = ci + (f === 0 ? 1 : f === 1 ? -1 : 0),
+                fj = cj + (f === 2 ? 1 : f === 3 ? -1 : 0);
+              if (fi < i0 || fi > i1 || fj < j0 || fj > j1 || !tileIn(fi, fj)) continue;
+              const fk = tkey(fi, fj);
+              if (trailSeen.has(fk)) continue;
+              trailSeen.add(fk);
+              visit(fi, fj, true, dHere);
+            }
+          }
+        }
+        const viewMoving = (now) => isPanning() || now - lastWheel < 300;
+        function farWant(i0, i1, j0, j1, quick = false, bridge = false) {
           fillPrep(i0, i1, j0, j1);
           if (look.layout === 'all') {
             const e = AG * LC - 1;
@@ -5535,17 +6383,14 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           const lead = Number.isFinite(LEAD) ? (LEAD * Math.hypot(W, H)) / 2 / (view.s * dpr) : 0,
             lvl = convOnly || (latFirst && zeros && !Number.isFinite(LEAD)) ? 1 : 2,
             mode = FILLS[fill][0];
-          // [key, i, j], ascending, at most cap. The cursor fill takes a small batch, refreshed as the pointer moves, so it
+          // [key, i, j, isOld], ascending, at most cap. The cursor fill takes a small batch, refreshed as the pointer moves, so it
           // paints a continuous stroke (a large batch is centred on where the pointer was, and paints separate blobs).
           const best = [],
-            cap = (mode === 'cursor' || quick ? 48 : 400) + pending.size; // quick: a moving view, a small batch too
-          // Before all of them (fillKey - 1e9, as close in; nextTile holds the rest behind them): old, a tile showing an image
-          // made for older settings (oldAt), in the fill's order. While any is in view the ring scan does not stop early.
-          const consider = (i, j) => {
-            const v = madeAt(i, j),
-              old = olds > 0 && oldAt(i, j);
-            if (v >= lvl && !old) return;
-            const key = old ? fillKey(i, j) - 1e9 : v ? fillKey(i, j) + lead : fillKey(i, j);
+            maxB = G.options.maxBatch || 32,
+            cap =
+              (mode === 'cursor' ? 48 : quick ? Math.max(96, maxB) : Math.max(400, maxB * 4)) +
+              pending.size; // quick: a panning view, fresh around centre without starving previews
+          const pushBest = (key, i, j, isOld = false) => {
             if (best.length >= cap && key >= best[best.length - 1][0]) return;
             let lo = 0,
               hi = best.length;
@@ -5554,57 +6399,85 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
               if (best[m][0] < key) lo = m + 1;
               else hi = m;
             }
-            best.splice(lo, 0, [key, i, j]);
+            best.splice(lo, 0, [key, i, j, isOld]);
             if (best.length > cap) best.pop();
+          };
+          // Stale (old) tiles compete strictly by spatial fill distance (with only a -0.5 tie-break at equal radius) so
+          // staying put regenerates the spun region from the centre out without outer-rim two-place previews, while
+          // panning away to an empty region immediately generates under the camera instead of waiting for stale corners.
+          const consider = (i, j) => {
+            const v = madeAt(i, j),
+              old = olds > 0 && oldAt(i, j);
+            if (v >= lvl && !old) return;
+            const key = old ? fillKey(i, j) - 0.5 : v ? fillKey(i, j) + lead : fillKey(i, j);
+            pushBest(key, i, j, old);
           };
           // ordered modes follow the centre while the view moves (their order is for a still view), and resume once it stops
           const o =
-            left && !quick && !(mode === 'nearest' || mode === 'cursor')
+            left && !quick && !bridge && !(mode === 'nearest' || mode === 'cursor')
               ? orderFor(i0, i1, j0, j1, lvl)
               : null;
           if (o) {
-            // the order, walked on from the first tile not yet made: the old tiles first (a walk of their own), then the rest
-            for (const firstOld of olds > 0 ? [true, false] : [false])
-              for (let q = o.at; q < o.n && best.length < cap; q++) {
-                const ix = o.keys[q] % ORD_N,
-                  i = o.i0 + (ix % o.w),
-                  j = o.j0 + Math.floor(ix / o.w),
+            for (let q = o.at; q < o.n && best.length < cap; q++) {
+              const ix = o.keys[q] % ORD_N,
+                i = o.i0 + (ix % o.w),
+                j = o.j0 + Math.floor(ix / o.w),
+                old = olds > 0 && oldAt(i, j);
+              if (!old && madeAt(i, j) >= lvl) {
+                if (q === o.at) o.at++;
+                continue;
+              }
+              best.push([0, i, j, old]);
+            }
+          } else if (left || quick) {
+            const useBridge = bridge && brushTrail.length >= 2;
+            if (useBridge) {
+              walkBrushTrail(i0, i1, j0, j1, (i, j, flank, dHere) => {
+                const v = madeAt(i, j),
                   old = olds > 0 && oldAt(i, j);
-                if (firstOld ? !old : old || madeAt(i, j) >= lvl) {
-                  if (q === o.at && !old && madeAt(i, j) >= lvl) o.at++;
-                  continue;
-                }
-                best.push([old ? -1 : 0, i, j]);
+                if (v >= lvl && !old) return;
+                if (pending.has(tkey(i, j))) return;
+                const key = (flank ? -1e6 : -2e6) + dHere + (old ? -0.5 : v ? lead : 0);
+                pushBest(key, i, j, old);
+              });
+            }
+            // the nearest (or, while an order is being built, the best by its key nearby): square rings out from the centre,
+            // masked to a true Euclidean circle when quick=true (so bounded pan brushes never paint square corners) and
+            // expanded past r*sqrt(2)+2 otherwise so the full scan is strictly circular.
+            const fx = mode === 'cursor' ? fg.px : view.x,
+              fy = mode === 'cursor' ? fg.py : view.y,
+              ci = clamp(Math.floor(fx), i0, i1),
+              cj = clamp(Math.floor(fy), j0, j1);
+            const maxR = Math.max(ci - i0, i1 - ci, cj - j0, j1 - cj),
+              R = quick ? Math.min(maxR, 14) : maxR,
+              R2 = R * R;
+            const take = (i, j) => {
+              if (i < i0 || i > i1 || j < j0 || j > j1) return;
+              if (quick && (i + 0.5 - fx) ** 2 + (j + 0.5 - fy) ** 2 > R2) return;
+              if (useBridge && trailSeen.has(tkey(i, j))) return;
+              consider(i, j);
+            };
+            take(ci, cj);
+            for (let r = 1, stop = Infinity; r <= R && r <= stop; r++) {
+              for (let t = -r; t < r; t++) {
+                take(ci + t, cj - r);
+                take(ci + r, cj + t);
+                take(ci - t, cj + r);
+                take(ci - r, cj - t);
               }
-          } else if (left) {
-            {
-              // the nearest (or, while an order is being built, the best by its key nearby): square rings out from the centre, a little past the 400th so the fill is round
-              const ci = clamp(Math.floor(mode === 'cursor' ? fg.px : view.x), i0, i1),
-                cj = clamp(Math.floor(mode === 'cursor' ? fg.py : view.y), j0, j1);
-              const take = (i, j) => {
-                if (i >= i0 && i <= i1 && j >= j0 && j <= j1) consider(i, j);
-              };
-              take(ci, cj);
-              for (
-                let r = 1, R = Math.max(ci - i0, i1 - ci, cj - j0, j1 - cj), stop = Infinity;
-                r <= R && r <= stop;
-                r++
-              ) {
-                for (let t = -r; t < r; t++) {
-                  take(ci + t, cj - r);
-                  take(ci + r, cj + t);
-                  take(ci - t, cj + r);
-                  take(ci - r, cj - t);
-                }
-                if (stop === Infinity && best.length >= cap && !olds)
-                  stop = Math.ceil(r * Math.SQRT2 + lead) + 1; // past it, no key is smaller
-              }
+              if (stop === Infinity && !quick && best.length >= cap)
+                stop = Math.ceil(r * Math.SQRT2 + lead) + 2; // past it, no key is smaller
             }
           }
           const out = best
             .filter(([, i, j]) => !pending.has(tkey(i, j)))
             .slice(0, cap - pending.size)
-            .map(([key, i, j]) => [0, i, j, undefined, key < 0]); // fill keys are never below 0: old
+            .map(([, i, j, isOld]) => [i, j, !!isOld]);
+          if (quick) {
+            let qZeros = 0;
+            for (let q = 0; q < out.length; q++) if (!madeAt(out[q][0], out[q][1])) qZeros++;
+            return [out, Math.max(left, out.length), Math.max(zeros, qZeros), olds];
+          }
           return [out, left, zeros, olds];
         }
         let drawNo = 0; // the flat map's frames drawn: what its slots' and its pyramid blocks' "drawn lately" count in
@@ -5612,6 +6485,7 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           viewSd = 0; // viewTier: the size the near view draws now (-1: 16 px, to 3: 256 px), for the tests; viewSd: its device px a tile
         const depthNow = (w = W, h = H) => {
           // the outlines' depth buffer, the canvas's size (the globe's too: globeview.js)
+          if (!w || !h) return null;
           if (DT && DT.width === w && DT.height === h) return DT;
           if (DT) DT.destroy();
           DT = dev.createTexture({ size: [w, h], format: 'depth16unorm', usage: 0x10 });
@@ -5680,11 +6554,13 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           tNoiseURL = 0;
         function noiseToURL() {
           // the noise globe's spins, into the link, at most once a second
+          if (!ngBootDone || switching) return;
           const now = performance.now();
           if (now - tNoiseURL < 1000) return;
           tNoiseURL = now;
           const q = new URLSearchParams(location.search);
           NG.writeURL(q);
+          if (nfWanted && !gAvail[pendingModel || G.model]) q.delete('nf');
           const u = q.toString();
           if (u === lastNoiseURL) return;
           lastNoiseURL = u;
@@ -5704,6 +6580,199 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           lastGlobeURL = u;
           putURL(q);
         }
+        // ---- The hardware card, top left above the readout: the GPU's name, this page's GPU work, images a second ----
+        // It says only what is measured here, and what each number is:
+        //  - the percentage and the chart: the GPU time this page's tile work took (the lab's timestamps: G.gpuMsTotal)
+        //    as a share of the time passed. This page's work, not the device's utilization, which no page can read.
+        //    Without GPU timestamps (Safari, Firefox, nots=1) there is nothing to measure: the number is then a guess
+        //    from the work queued, and is always shown as "Estimated", in the card and on the chart;
+        //  - img/s: images decoded (TAEF2 or FLUX.2), counted as they finish; latents alone are named latents;
+        //  - the kind of device (dedicated, integrated, ...) is guessed from its name (lab.js), and says so.
+        const GPU_HIST_N = 64;
+        const gpuCard = {
+          hist: new Float32Array(GPU_HIST_N),
+          util: 0,
+          speed: 0,
+          peak: 0,
+          lastT: 0,
+          lastGpuMs: G.gpuMsTotal,
+          lastMade: 0,
+          lastGen: 0,
+          idleTicks: 0,
+          busyLoad: 0,
+          totalTicks: 0,
+          shown: false,
+          cv: $('gpuchart'),
+          ctx: $('gpuchart').getContext('2d'),
+          imgAt: 0, // when an image was last decoded
+          lat: 0, // latents a second, smoothed (shown while no image is decoded)
+          chartLabel: `This page’s GPU work${G.stamps ? '' : ' (estimated)'}`,
+        };
+        const imagesOf = (C) => C.made + (C.refinedN || 0); // decoded: by the tiles' decoder, or refined by FLUX.2
+        function drawGpuChart() {
+          const c = gpuCard.cv,
+            g2 = gpuCard.ctx;
+          if (!c || !g2 || document.hidden) return;
+          const k = devicePixelRatio || 1,
+            cw = Math.max(1, c.clientWidth || 248),
+            ch = Math.max(1, c.clientHeight || 44),
+            pw = Math.round(cw * k),
+            ph = Math.round(ch * k);
+          if (c.width !== pw || c.height !== ph) {
+            c.width = pw;
+            c.height = ph;
+          }
+          g2.clearRect(0, 0, pw, ph);
+          const padT = Math.round(11 * k),
+            padB = Math.round(2 * k),
+            plotH = Math.max(1, ph - padT - padB);
+          // Subtle 50% horizontal guide line
+          const midY = Math.round(padT + plotH * 0.5) + 0.5;
+          g2.strokeStyle = 'rgba(255, 255, 255, 0.08)';
+          g2.lineWidth = Math.max(1, k * 0.75);
+          g2.beginPath();
+          g2.moveTo(0, midY);
+          g2.lineTo(pw, midY);
+          g2.stroke();
+          const hist = gpuCard.hist,
+            n = hist.length,
+            dx = pw / (n - 1),
+            baseY = ph - padB;
+          const yOf = (v) => padT + (1 - Math.max(0, Math.min(1, v))) * plotH;
+          // Lighter red gradient fill under the utilization line
+          const grad = g2.createLinearGradient(0, padT, 0, baseY);
+          grad.addColorStop(0, 'rgba(239, 68, 68, 0.44)');
+          grad.addColorStop(1, 'rgba(239, 68, 68, 0.06)');
+          g2.beginPath();
+          g2.moveTo(0, baseY);
+          for (let i = 0; i < n; i++) g2.lineTo(i * dx, yOf(hist[i]));
+          g2.lineTo(pw, baseY);
+          g2.closePath();
+          g2.fillStyle = grad;
+          g2.fill();
+          // Vibrant red utilization line
+          g2.beginPath();
+          for (let i = 0; i < n; i++) {
+            const x = i * dx,
+              y = yOf(hist[i]);
+            if (i === 0) g2.moveTo(x, y);
+            else g2.lineTo(x, y);
+          }
+          g2.strokeStyle = '#ef4444';
+          g2.lineWidth = 1.75 * k;
+          g2.lineJoin = 'round';
+          g2.lineCap = 'round';
+          g2.stroke();
+          // Subtle live point dot at right edge
+          const lastV = hist[n - 1];
+          if (lastV > 0.01) {
+            g2.beginPath();
+            g2.arc(pw - 1.5 * k, yOf(lastV), 2.2 * k, 0, Math.PI * 2);
+            g2.fillStyle = '#ff6b6b';
+            g2.fill();
+          }
+          // Crisp specific label & axis scale markers inside the chart header band
+          const fs = Math.round(9.5 * k);
+          g2.font = `500 ${fs}px system-ui, -apple-system, sans-serif`;
+          g2.textBaseline = 'top';
+          g2.textAlign = 'left';
+          g2.fillStyle = 'rgba(255, 255, 255, 0.56)';
+          g2.fillText(gpuCard.chartLabel, Math.round(5 * k), Math.round(2 * k));
+          g2.textAlign = 'right';
+          g2.fillStyle = 'rgba(255, 255, 255, 0.36)';
+          g2.fillText('100%', pw - Math.round(4 * k), Math.round(2 * k));
+          if (ch >= 38) {
+            g2.textBaseline = 'middle';
+            g2.fillStyle = 'rgba(255, 255, 255, 0.24)';
+            g2.fillText('50%', pw - Math.round(4 * k), midY);
+          }
+        }
+        function updateGpuCard(now, C, kM) {
+          if (!gpuCard.shown) {
+            gpuCard.shown = true;
+            $('gpucard').hidden = false;
+            $('gpudev').textContent = G.gpuDevice || G.gpuName || 'WebGPU Processor';
+            gpuCard.lastT = gpuCard.imgAt = now;
+            gpuCard.lastGpuMs = G.gpuMsTotal;
+            gpuCard.lastMade = imagesOf(C);
+            gpuCard.lastGen = C.gen;
+            drawGpuChart();
+            return;
+          }
+          const dtMs = Math.max(80, now - gpuCard.lastT),
+            dtS = dtMs / 1000,
+            busyNow = globeOn
+              ? C.left > 0 || C.leftP > 0 || G.sched.stats.queued > 0
+              : inflight > 0 || inflightP > 0 || G.sched.stats.queued > 0;
+          let rawUtil = 0;
+          if (G.stamps) {
+            const dGpu = Math.max(0, G.gpuMsTotal - gpuCard.lastGpuMs);
+            rawUtil = Math.max(0, Math.min(1, dGpu / dtMs));
+          } else if (gpuCard.totalTicks > 0) {
+            rawUtil = Math.max(0, Math.min(1, gpuCard.busyLoad / gpuCard.totalTicks));
+          }
+          gpuCard.busyLoad = 0;
+          gpuCard.totalTicks = 0;
+          if (rawUtil === 0 && !busyNow) {
+            gpuCard.idleTicks++;
+            gpuCard.util = gpuCard.idleTicks >= 2 || gpuCard.util < 0.03 ? 0 : gpuCard.util * 0.45;
+          } else {
+            gpuCard.idleTicks = 0;
+            gpuCard.util = gpuCard.util * 0.42 + rawUtil * 0.58;
+          }
+          // Images a second: only images decoded in this window count. Busy with none finished (a slow decoder, or
+          // latents alone being made): no faster than one image since the last, so the number falls instead of standing.
+          const dMade = Math.max(0, imagesOf(C) - gpuCard.lastMade),
+            dGen = Math.max(0, C.gen - gpuCard.lastGen),
+            instSpd = dMade / dtS;
+          if (instSpd > 0) {
+            gpuCard.speed = gpuCard.speed > 0 ? gpuCard.speed * 0.45 + instSpd * 0.55 : instSpd;
+            if (gpuCard.speed > gpuCard.peak) gpuCard.peak = gpuCard.speed;
+            gpuCard.imgAt = now;
+          } else if (!busyNow) {
+            gpuCard.speed = gpuCard.idleTicks >= 2 || gpuCard.speed < 1 ? 0 : gpuCard.speed * 0.4;
+          } else gpuCard.speed = Math.min(gpuCard.speed, 1000 / Math.max(1, now - gpuCard.imgAt));
+          gpuCard.lat = dGen > 0 ? (gpuCard.lat > 0 ? gpuCard.lat * 0.45 + (dGen / dtS) * 0.55 : dGen / dtS) : 0;
+          gpuCard.lastT = now;
+          gpuCard.lastGpuMs = G.gpuMsTotal;
+          gpuCard.lastMade = imagesOf(C);
+          gpuCard.lastGen = C.gen;
+          gpuCard.hist.copyWithin(0, 1);
+          gpuCard.hist[GPU_HIST_N - 1] = gpuCard.util;
+          // the device's kind: software is the browser's own word (caps.js); any other is guessed from the GPU's name
+          const pct = Math.round(gpuCard.util * 100),
+            pctTxt = G.stamps ? `${pct}%` : `Estimated ${pct}%`,
+            kind = G.gpuInfo && G.gpuInfo.kind,
+            kindTxt = G.caps.software
+              ? 'Software (CPU)'
+              : kind && kind !== 'Processor'
+                ? `${kind} (guess)`
+                : '',
+            rate = (v) => (v < 10 ? v.toFixed(1) : kM(Math.round(v), 1e3)),
+            o = G.options,
+            gH = G.hasF16 && o.gHalf,
+            dH = G.hasF16 && o.half,
+            precTag = convOnly ? (gH ? 'FP16' : 'FP32') : gH === dH ? (gH ? 'FP16' : 'FP32') : 'FP16/32';
+          const spdTxt =
+            gpuCard.speed >= 0.05
+              ? `${rate(gpuCard.speed)} img/s`
+              : gpuCard.lat > 0
+                ? `${rate(gpuCard.lat)} latents/s`
+                : 'Idle';
+          const utilEl = $('gpuutil');
+          utilEl.textContent = pctTxt;
+          utilEl.classList.toggle('idle', pct === 0);
+          $('gpuspd').textContent = (kindTxt ? `${kindTxt} · ` : '') + spdTxt;
+          $('gpuprec').textContent = precTag;
+          const peakTxt = gpuCard.peak >= 0.05 ? ` · Peak: ${rate(gpuCard.peak)} img/s` : '';
+          $('gpucard').title =
+            `${G.gpuDevice || G.gpuName}${kindTxt ? ` (${kindTxt})` : ''}, WebGPU ${precTag} · ${gpuCard.chartLabel}: ${pctTxt} · ${spdTxt}${peakTxt}. ` +
+            (G.stamps
+              ? 'The percentage is the GPU time this page’s tiles took, by the GPU’s own timestamps, as a share of the time passed: not the whole device’s utilization.'
+              : 'This browser gives no GPU timestamps, so the percentage is estimated from the work queued, not measured.') +
+            ' img/s counts images decoded.';
+          drawGpuChart();
+        }
         function hud(now) {
           const C = globeOn
             ? gv.counters()
@@ -5718,7 +6787,7 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
                 refinedN,
                 refining,
                 viewTotal,
-                left: farLeft >= 0 ? farLeft : want.length + pending.size,
+                left: farLeft >= 0 ? farLeft : Math.max(want.length, nearLeft) + pending.size,
                 leftP: latFirst ? (farLeft >= 0 ? farZeros : wantEmpty) : 0,
               };
           const win = () => ({
@@ -5734,6 +6803,10 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
             gpuShare = 0;
             rateWin = win();
             G.rates.reset();
+            gpuCard.peak = 0;
+            gpuCard.lastGpuMs = G.gpuMsTotal;
+            gpuCard.lastMade = imagesOf(C);
+            gpuCard.lastGen = C.gen;
           } // another view's counters: measured afresh
           // For "Time to finish this view": how busy the GPU is with tile work, over windows of at least a second.
           if (now - rateWin.t > 1000) {
@@ -5746,8 +6819,8 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
               gpuShare = Math.min(1, Math.max(0.2, (G.gpuMsTotal - rateWin.gpu) / 1000 / dw));
             rateWin = win();
           }
-          if (!globeOn && miniJob.key && now - tHud <= 250) drawMini(); // its background under construction: a slice every frame
-          if (now - tHud > 250) {
+          if (!globeOn && miniJob.key && now - tHud < 240) drawMini(); // its background under construction: a slice every frame
+          if (now - tHud >= 240) {
             tHud = now;
             if (globeOn) globeToURL();
             else viewToURL(now);
@@ -5799,8 +6872,21 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
                   : `${(n / 1e6).toFixed(n < 1e7 ? 1 : 0)}M`;
             const ps = (r) => (r ? `${kM(r, 1e3)}/s` : ''),
               cn = (n) => kM(n, 1e4);
+            updateGpuCard(now, C, kM);
+            if (G.batchMiB !== batchShown) gpuLine(); // the batches grew (a promotion) or a network was built
+            window.__preview = {
+              on: pvMode.on,
+              phase: pvMode.phase,
+              pattern: pvMode.pattern,
+              phaseT: +pvMode.phaseT.toFixed(2),
+              phaseDur: +pvMode.phaseDur.toFixed(2),
+              spinNoise: pvMode.spinNoise,
+              util: Math.round(gpuCard.util * 100),
+              speed: +gpuCard.speed.toFixed(1),
+              device: G.gpuDevice || G.gpuName,
+            };
             const ours = G.model ? `R3GAN2-${MODELS[G.model].size}` : 'R3GAN2'; // no model: a switch failed
-            const fluxDec = G.options.decoder === 'flux2';
+            const fluxDec = !convOnly && G.options.decoder === 'flux2';
             let html = `<div class="head">This view: ${fmt(C.viewTotal)} tiles · ${held ? 'paused' : left ? `${fmt(left)} to go` : 'complete'}</div>`;
             // Each stage's rate is that stage alone: items per second of its own GPU time (G.rates: lab.js, timing.js), blank
             // until enough passes have been timed, and where the GPU has no timestamps.
@@ -5837,12 +6923,14 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
             if (filling) {
               // [name, seconds shown, compute per image relative to ours, sort key]: by time, by compute where unmeasured
               const tLat = gpuT(leftP, PT.gen + convMs),
-                tDec = gpuT(left, (latFirst ? 0 : PT.gen) + decMs),
+                tDec = convOnly ? 0 : gpuT(left, (latFirst ? 0 : PT.gen) + decMs),
                 total = tLat + tDec;
-              const rows = [
-                [latFirst ? `${ours} (${fluxDec ? 'FLUX.2' : 'TAEF2'})` : ours, tDec, 1, total],
-              ];
-              if (leftP && !latRaw) rows.push([`${ours} (Conv)`, tLat, 0, total]);
+              const rows = convOnly
+                ? latRaw
+                  ? []
+                  : [[`${ours} (Conv)`, tLat, 1, tLat]]
+                : [[latFirst ? `${ours} (${fluxDec ? 'FLUX.2' : 'TAEF2'})` : ours, tDec, 1, total]];
+              if (!convOnly && leftP && !latRaw) rows.push([`${ours} (Conv)`, tLat, 0, total]);
               // The generator's share alone, listed first: the tiles still needing a latent, at its GPU time each.
               const needGen = latFirst ? leftP : left;
               if (needGen) rows.push([`${ours} generator only`, gpuT(needGen, PT.gen), 1, -1]);
@@ -5854,7 +6942,6 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
               rows.sort((a, b) => a[3] - b[3] || a[2] - b[2]);
               html += `<div class="cap">Time to finish this view</div><table>${rows.map(([n, s, x]) => `<tr${x <= 1 ? ' class="ours"' : ''}><td>${n}</td><td>${Number.isFinite(s) ? (s < 1 ? dur(s) : `~${dur(s)}`) : '…'}</td><td class="plus"${x === 0 ? ' title="Adds to the time below: the Conv previews come first"' : ''}>${x === 0 ? '+' : ''}</td></tr>`).join('')}</table>`;
             }
-            html += NG.lineHTML(); // the noise globe, when on: the centre class and what its 3 directions carry
             const code = NG.code();
             if ($('ngcode').textContent !== code) {
               $('ngcode').textContent = code;
@@ -6043,7 +7130,12 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
         // last drawn; drawnCh: its change count.
         let drawnCh = -1;
         const seenV = new Float64Array(3),
-          drawC = {};
+          drawC = {},
+          WANT_NEAR = 1024,
+          nearD = new Float64Array(WANT_NEAR),
+          nearI = new Int32Array(WANT_NEAR),
+          nearJ = new Int32Array(WANT_NEAR),
+          nearO = new Uint8Array(WANT_NEAR);
         function frame(now) {
           requestAnimationFrame(frame); // first, so an error below costs one frame, not the map
           // dt: for motion, capped so a slow frame does not jump; the busy times (for the rates) take the real elapsed time, up
@@ -6053,14 +7145,33 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           tPrev = now;
           G.sched.frame(now);
           G.sched[held || paused ? 'hold' : 'release']('paused'); // the scheduler: this frame's time; P, or a failure or switch, holds all GPU work
-          if (globeOn) {
+          if (!G.stamps) {
+            gpuCard.totalTicks++;
+            const ss = G.sched.stats;
+            if (ss.queued > 0) {
+              gpuCard.busyLoad += Math.max(0.25, Math.min(1, ss.ahead / Math.max(2, G.sched.budget)));
+            } else if (inflight > 0 || inflightP > 0) {
+              gpuCard.busyLoad += 0.25;
+            }
+          }
+          if (globeOn || globeBoot) {
+            if (globeOn && pvMode.on) stepPreview(now, dt);
             FS.onScreen = null;
             seenV[0] = NaN;
-            hud(now);
+            brushTrail.length = 0;
+            if (globeOn) hud(now);
             return;
           } // the globe draws itself (globeview.js); the readout stays this page's; no near view: the flat stores keep no tiles as on screen; drawn afresh when back
           if (G.lost || !W || !H) return; // a lost GPU (lab.js shows the notice), or no canvas: nothing to draw with, or on
-          if (viewMoving(now) || zg) G.sched.moved(); // the view is changing: less in flight, so the frames keep up
+          if (
+            drag ||
+            !!pinch ||
+            !!(vx || vy) ||
+            arrows.size > 0 ||
+            (pvMode.on && pvMode.moving) ||
+            (zg && Math.abs(zg.s / view.s - 1) > 0.012)
+          )
+            G.sched.moved(); // the view is actively changing: less in flight, without lingering on sub-percent zoom tail
           // The page's clocks, for the time to finish: each runs while its stage has work in flight (they overlap on the GPU).
           if (inflight > 0) busy += real;
           if (inflightP > 0) busyP += real;
@@ -6069,6 +7180,7 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
             inflightP ||
             pending.size ||
             animating ||
+            pvMode.on ||
             zg ||
             vx ||
             vy ||
@@ -6110,13 +7222,15 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           }
           if (zg) {
             // a wheel notch or a zoom button: the zoom glides to its goal (time constant 0.1 s), about the point it was aimed at
+            zg.s = clamp(zg.s, minS(), MAX_S);
             const r = zg.s / view.s,
               f = Math.abs(r - 1) < 1e-3 ? r : r ** (1 - Math.exp(-real / 0.1));
             zoomAt(zg.mx, zg.my, f);
-            lastWheel = now;
+            if (Math.abs(r - 1) > 0.012) lastWheel = now;
             penZoomed();
             if (f === r) zg = null;
           }
+          if (pvMode.on) stepPreview(now, dt);
           pathMotion(dt); // arrow keys, and edge scrolling while drawing
           if (look.layout === 'all') {
             // the view's centre stays on the square, so a fling can't lose it in the dark
@@ -6134,6 +7248,18 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           }
           const sd = view.s * dpr,
             tier = tierFor(sd);
+          const panningNow = isPanning();
+          const viewMovedPx = Number.isFinite(seenV[0])
+            ? Math.hypot(view.x - seenV[0], view.y - seenV[1]) * view.s
+            : 0;
+          if (panningNow && Number.isFinite(seenV[0])) {
+            const instPx = viewMovedPx / Math.max(0.004, real);
+            panSpeed = 0.55 * panSpeed + 0.45 * instPx;
+            panTileSpeed = Math.max(panSpeed, instPx) / Math.max(1, view.s);
+          } else {
+            panSpeed = 0;
+            panTileSpeed = 0;
+          }
           viewTier = tier;
           viewSd = sd;
           const i0 = Math.floor(view.x - W / 2 / sd),
@@ -6158,44 +7284,158 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           // from at the band's top (tierFor: not a size this window's stores hold too few of)
           const up = tierFor(sd * BAND),
             fades = [1, 2, 3].map((k) => (up >= k ? bandWeight(sd, SZ[k].shape.px) : 0)); // between sizes k and k + 1
+          const fillMode = FILLS[fill][0],
+            curActive = fillMode === 'cursor' && now - ptrAt < 250,
+            brushActive = panningNow || curActive,
+            anchorX =
+              fillMode === 'cursor' && ptrS
+                ? view.x + (ptrS[0] - cssW / 2) / view.s
+                : view.x,
+            anchorY =
+              fillMode === 'cursor' && ptrS
+                ? view.y + (ptrS[1] - cssH / 2) / view.s
+                : view.y;
+          updateBrushTrail(anchorX, anchorY, now, brushActive, Math.max(W, H) / Math.max(1, sd));
           if (far) {
-            // Every 300 ms; sooner while the queue runs low (never every frame once the view is complete); a slice every frame
-            // while an order is being built; and for the cursor fill, a quick refresh at up to 30 Hz while the pointer moves.
-            // While the view moves (drag, glide, arrow keys, zoom), the same quick refresh around the centre: a pan paints a
-            // streak, not a trail of blobs.
-            const curMove = FILLS[fill][0] === 'cursor' && ptrAt > tFar,
-              building = ord && !ord.sorted && !ord.sorting;
-            const brush = curMove || viewMoving(now);
-            if (
-              now - tFar > 300 ||
-              (want.length < 32 && farLeft !== 0 && now - tFar > 50) ||
-              building ||
-              (brush && now - tFar > BRUSH_MS)
-            ) {
-              const quick = brush && now - tFar <= 300;
+            // Every 250-300 ms for full block counts; on every moved frame while panning or moving cursor, a bounded O(1)
+            // quick brush + trail bridge keeps fast pans painting a continuous unbroken ribbon instead of spaced blobs.
+            const curMove = fillMode === 'cursor' && ptrAt > tFar,
+              building = ord && !ord.sorted && !ord.sorting,
+              brush = curMove || panningNow,
+              maxBF = G.options.maxBatch || 32,
+              lowFarWant = want.length < Math.max(32, maxBF),
+              fullFarDue =
+                tFarFull === 0 ||
+                farLeft < 0 ||
+                now - tFarFull >= (viewMoving(now) ? 250 : 300) ||
+                building ||
+                (!brush && pvReady && lowFarWant) ||
+                (!brush &&
+                  farLeft !== 0 &&
+                  ((want.length === 0 && pending.size === 0) || (lowFarWant && now - tFar > 50))),
+              quickFarDue =
+                !fullFarDue &&
+                brush &&
+                (fillMode === 'nearest' || fillMode === 'cursor') &&
+                (curMove || viewMovedPx > 0.25 || want.length < 16) &&
+                now - tFar >= brushMs();
+            if (fullFarDue || quickFarDue) {
+              const tScan0 = performance.now();
+              let quick = quickFarDue;
               tFar = now;
-              doneSince.clear();
-              [want, farLeft, farZeros, farOld] = farWant(i0, i1, j0, j1, quick);
-              pump();
+              let [nextW, nextL, nextZ, nextO] = farWant(i0, i1, j0, j1, quick, brushTrail.length >= 2);
+              // If the bounded circular quick scan found nothing (e.g. radius 14 is already painted) and want is low,
+              // fall back cleanly to a full circular scan rather than stalling or truncating; throttle on complete views.
+              if (quick && nextW.length < 16 && want.length < 16 && (farLeft !== 0 || now - tFarFull >= 250)) {
+                quick = false;
+                [nextW, nextL, nextZ, nextO] = farWant(i0, i1, j0, j1, false, brushTrail.length >= 2);
+              }
+              scanMsEma = 0.8 * scanMsEma + 0.2 * (performance.now() - tScan0);
+              if (!quick) {
+                tFarFull = now;
+                pvReady = false;
+              }
+              if (!quick || nextW.length >= 16 || (nextW.length > 0 && want.length < 16)) {
+                doneSince.clear();
+                want = nextW;
+                farLeft = nextL;
+                farZeros = nextZ;
+                farOld = nextO;
+                pump();
+              }
             }
           } else farLeft = -1;
-          const next = [],
-            halfDiag = Math.hypot(W, H) / 2 / sd,
+          const halfDiag = Math.hypot(W, H) / 2 / sd,
             lead = Number.isFinite(LEAD) ? LEAD * halfDiag : 1e9;
-          // The wanted tiles are collected and sorted every 150 ms (the cursor fill: 33 ms, so it follows the pointer), not
-          // every frame: with ten thousand tiles on screen that sort alone would take much of a slow phone's frame.
+          // The wanted tiles are collected into a bounded top-nearCapW (up to WANT_NEAR) binary max-heap (no 55k tuple
+          // alloc/sort GC churn every 150 ms); while panning or in cursor mode, refresh every moved frame (BRUSH_MS on mobile)
+          // with trail bridging so fast drags paint a smooth ribbon instead of spaced dots.
+          const nearBrush = fillMode === 'cursor' || panningNow,
+            curNear = fillMode === 'cursor' && ptrAt > tNear,
+            brushMoved = curNear || viewMovedPx > 0.25,
+            canLocalBrush =
+              nearBrush &&
+              brushMoved &&
+              (fillMode === 'nearest' || fillMode === 'cursor') &&
+              viewTotal > 1500,
+            maxBN = G.options.maxBatch || 32,
+            nearCapW = Math.min(WANT_NEAR, Math.max(512, maxBN * 6)),
+            lowNearWant = want.length < Math.max(32, maxBN);
+          const fullNearDue =
+            tNear === 0 ||
+            now - tNearFull >= (viewMoving(now) ? 150 : 200) ||
+            (!canLocalBrush && pvReady && lowNearWant) ||
+            (!canLocalBrush &&
+              nearLeft > 0 &&
+              ((want.length === 0 && pending.size === 0) || (lowNearWant && now - tNear >= 50))) ||
+            (!nearBrush && nearLeft > 0 && now - tNear > (viewMoving(now) ? 100 : 150));
+          const bMs = brushMs();
+          const localBrush = !far && !fullNearDue && canLocalBrush && now - tNear >= bMs;
           const collect =
             !far &&
-            (now - tNear > (FILLS[fill][0] === 'cursor' || viewMoving(now) ? BRUSH_MS : 150) ||
-              want.length < 8);
+            (fullNearDue ||
+              localBrush ||
+              (nearBrush && brushMoved && viewTotal <= 1500 && now - tNear >= bMs));
+          const tNearScan0 = collect ? performance.now() : 0;
           if (collect) fillPrep(i0, i1, j0, j1);
+          const e = AG * LC - 1,
+            all = look.layout === 'all'; // All classes: tiles 0..e on both axes (tileIn)
+          const bFx = fillMode === 'cursor' ? fg.px : view.x,
+            bFy = fillMode === 'cursor' ? fg.py : view.y,
+            bCx = Math.floor(bFx),
+            bCy = Math.floor(bFy),
+            ci0Raw = localBrush ? Math.max(i0, bCx - 14) : i0,
+            ci1Raw = localBrush ? Math.min(i1, bCx + 14) : i1,
+            cj0Raw = localBrush ? Math.max(j0, bCy - 14) : j0,
+            cj1Raw = localBrush ? Math.min(j1, bCy + 14) : j1,
+            ci0 = all ? Math.max(0, ci0Raw) : ci0Raw,
+            ci1 = all ? Math.min(e, ci1Raw) : ci1Raw,
+            cj0 = all ? Math.max(0, cj0Raw) : cj0Raw,
+            cj1 = all ? Math.min(e, cj1Raw) : cj1Raw;
           let emptyN = 0,
-            centreLeft = 0; // for bench
+            centreLeft = 0, // for bench
+            nn = 0,
+            scanTotal = 0,
+            scanEmpty = 0;
+          const pushNear = (key, i, j, isOld = false) => {
+            if (nn < nearCapW) {
+              let q = nn++;
+              while (q > 0) {
+                const p = (q - 1) >> 1;
+                if (nearD[p] >= key) break;
+                nearD[q] = nearD[p];
+                nearI[q] = nearI[p];
+                nearJ[q] = nearJ[p];
+                nearO[q] = nearO[p];
+                q = p;
+              }
+              nearD[q] = key;
+              nearI[q] = i;
+              nearJ[q] = j;
+              nearO[q] = isOld ? 1 : 0;
+            } else if (key < nearD[0]) {
+              let q = 0;
+              for (;;) {
+                let l = (q << 1) + 1;
+                if (l >= nearCapW) break;
+                const r = l + 1;
+                if (r < nearCapW && nearD[r] > nearD[l]) l = r;
+                if (nearD[l] <= key) break;
+                nearD[q] = nearD[l];
+                nearI[q] = nearI[l];
+                nearJ[q] = nearJ[l];
+                nearO[q] = nearO[l];
+                q = l;
+              }
+              nearD[q] = key;
+              nearI[q] = i;
+              nearJ[q] = j;
+              nearO[q] = isOld ? 1 : 0;
+            }
+          };
           // Close in, the tiles are drawn on the GPU straight from the stores' table (FL.view: one square a tile of the view's
           // rectangle, its size chosen there: tiles.js, tileChoiceCode), and the stores keep the tiles on screen.
           // The loop below only gathers what to make (collect).
-          const e = AG * LC - 1,
-            all = look.layout === 'all'; // All classes: tiles 0..e on both axes (tileIn)
           FS.onScreen = far
             ? null
             : (k) => {
@@ -6208,48 +7448,86 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
               ? Math.max(0, Math.min(i1, e) - Math.max(i0, 0) + 1) *
                 Math.max(0, Math.min(j1, e) - Math.max(j0, 0) + 1)
               : (i1 - i0 + 1) * (j1 - j0 + 1);
-          for (let j = collect ? j0 : j1 + 1; j <= j1; j++) {
-            for (let i = i0; i <= i1; i++) {
-              if (!tileIn(i, j)) continue; // All classes: outside the square
+          const tabWords = FS.table.words,
+            tabRec = FS.table.rec,
+            needCol = tier + 3,
+            isNearest = fillMode === 'nearest',
+            isCursor = fillMode === 'cursor',
+            vX = view.x,
+            vY = view.y,
+            cX = fg.px,
+            cY = fg.py;
+          const evalNear = (i, j, k, isBridge, flank, dHere) => {
+            // Read the tile's table record directly (same flatAddr formula as tiles.js: vv) to avoid per-tile
+            // flatAddr/tij tuple allocations across up to 55k tiles.
+            const o = (((j & 511) << 9) | (i & 511)) * tabRec,
+              tag = 1 + ((i >> 9) & 0x7fff) * 65536 + ((j >> 9) & 0xffff);
+            let match = tabWords[o] === tag,
+              fl = match ? tabWords[o + 1] : 0,
+              raw = latRaw && (fl & PREVIEW) !== 0;
+            // A tile showing a latent preview is drawn from the raw sizes when Conv is off; if its raw copy is no longer
+            // held, it gives up its preview and is previewed again.
+            if (raw && tabWords[o + 7] === 0) {
+              dropPreview(k);
+              raw = false;
+              match = tabWords[o] === tag;
+              fl = match ? tabWords[o + 1] : 0;
+            }
+            if (match && (fl & PREV_ONLY) === 0 && tabWords[o + needCol] !== 0) return;
+            const hasT16 = match && tabWords[o + 2] !== 0;
+            // drawn: whether any of the sizes the table's drawing draws from has the tile (no array per tile)
+            const drawn =
+              match &&
+              ((raw
+                ? tabWords[o + 8] !== 0 || tabWords[o + 7] !== 0
+                : tabWords[o + 3] !== 0 || hasT16) ||
+                tabWords[o + 4] !== 0 ||
+                tabWords[o + 5] !== 0 ||
+                tabWords[o + 6] !== 0);
+            const empty = latFirst
+              ? convOnly
+                ? !drawn || !madeAt(i, j)
+                : !hasT16 && !madeAt(i, j)
+              : !drawn;
+            if (BENCH) {
+              if (empty) emptyN++;
+              if (Math.hypot(i + 0.5 - vX, j + 0.5 - vY) < 0.25 * halfDiag) centreLeft++;
+            }
+            // Latents first: a tile with nothing gets its latent at its distance r, a decode only once the latents have
+            // reached r + lead. Stale (old) tiles use r - 0.5 (tie-breaking at equal radius, never overriding closer
+            // empty tiles when panning away after a noise-globe spin), while nextTile holds outer previews behind them.
+            const old = drawn && (convOnly ? empty : (fl & (PREV_ONLY | PREVIEW)) === PREV_ONLY);
+            if (pending.has(k) || (convOnly && !empty)) return;
+            scanTotal++;
+            if (latFirst && empty) scanEmpty++;
+            let key;
+            if (isBridge) {
+              key =
+                !latFirst && drawn && !old
+                  ? (flank ? 1e8 : 5e7) + dHere
+                  : (flank ? -1e6 : -2e6) + dHere + (old ? -0.5 : empty ? 0 : lead);
+            } else {
+              const r = isNearest
+                ? Math.sqrt((i + 0.5 - vX) ** 2 + (j + 0.5 - vY) ** 2)
+                : isCursor
+                  ? Math.sqrt((i + 0.5 - cX) ** 2 + (j + 0.5 - cY) ** 2)
+                  : fillKey(i, j);
+              key = old ? r - 0.5 : latFirst ? (empty ? r : r + lead) : drawn ? r + 1e9 : r;
+            }
+            pushNear(key, i, j, old);
+          };
+          const nearBridge = collect && brushTrail.length >= 2;
+          if (nearBridge) {
+            walkBrushTrail(i0, i1, j0, j1, (i, j, flank, dHere) =>
+              evalNear(i, j, tkey(i, j), true, flank, dHere),
+            );
+          }
+          for (let j = collect ? cj0 : cj1 + 1; j <= cj1; j++) {
+            for (let i = ci0; i <= ci1; i++) {
+              if (localBrush && (i + 0.5 - bFx) ** 2 + (j + 0.5 - bFy) ** 2 > 196) continue;
               const k = tkey(i, j);
-              // A tile showing a latent preview is drawn from the raw sizes when Conv is off; if its raw copy is no longer
-              // held, it gives up its preview and is previewed again.
-              let raw = latRaw && FS.table.flagOf(k, PREVIEW);
-              if (raw && !R16.has(k)) {
-                dropPreview(k);
-                raw = false;
-              }
-              if (!has(k, tier)) {
-                // drawn: whether any of the sizes the table's drawing draws from has the tile
-                const drawn =
-                  (raw ? R32 : T32).has(k) ||
-                  (raw ? R16 : T16).has(k) ||
-                  T64.has(k) ||
-                  T128.has(k) ||
-                  T256.has(k); // (no array a tile: this runs for every tile in view)
-                const r = fillKey(i, j),
-                  empty = latFirst ? (convOnly || !T16.has(k)) && !madeAt(i, j) : !drawn;
-                if (BENCH) {
-                  if (empty) emptyN++;
-                  if (Math.hypot(i + 0.5 - view.x, j + 0.5 - view.y) < 0.25 * halfDiag)
-                    centreLeft++;
-                }
-                // Latents first: a tile with nothing gets its latent at its distance r, a decode only once the latents have
-                // reached r + lead. Otherwise: empty tiles first, then sharper versions. Nearest first within each.
-                // Before all of them (r - 1e9; nextTile holds the rest behind them), old: a tile showing an image made for older
-                // settings (a decode marked to be made again: remake, a spin; Conv alone, a latent that counts as not made).
-                const old =
-                  drawn &&
-                  (convOnly ? empty : FS.table.flagOf(k, PREV_ONLY) && !FS.table.flagOf(k, PREVIEW));
-                if (!pending.has(k) && !(convOnly && !empty))
-                  next.push([
-                    old ? r - 1e9 : latFirst ? (empty ? r : r + lead) : drawn ? r + 1e9 : r,
-                    i,
-                    j,
-                    empty,
-                    old,
-                  ]);
-              }
+              if (nearBridge && trailSeen.has(k)) continue;
+              evalNear(i, j, k, false, false, 0);
             }
           }
           // Class names: All classes by drawDyn (WordNet groups and classes, in the pass below), Endless by drawSiteLabels
@@ -6287,9 +7565,10 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
             seenV[1] = view.y;
             seenV[2] = view.s;
             FL.reset(W, H, ++drawNo); // this frame's tiles: squares for the pass below; their slots and pyramid blocks count as drawn now (tiles.js: take, quads)
-            if (far)
-              drawPyr(FL, sd, W / 2 - view.x * sd, H / 2 - view.y * sd, i0, i1, j0, j1, drawNo); // its blocks are in view: never dropped
-            else
+            // Always draw the pyramid underneath so tiles already generated in far view (even if evicted from T16)
+            // stay seamlessly visible on the sides when zooming across the far -> near boundary.
+            drawPyr(FL, sd, W / 2 - view.x * sd, H / 2 - view.y * sd, i0, i1, j0, j1, drawNo);
+            if (!far)
               FL.view({
                 W,
                 H,
@@ -6314,8 +7593,7 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
                 ],
               });
             FL.draw(pass);
-            if (far) FS.syncTable();
-            else FL.drawView(pass); // the table's rows changed since the last frame, uploaded
+            if (!far) FL.drawView(pass); // the table's rows changed since the last frame, uploaded only in near view
             if (endSp)
               endSp.draw(pass, {
                 W,
@@ -6333,19 +7611,59 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           }
           if (collect) {
             tNear = now;
-            doneSince.clear();
-            next.sort((a, b) => a[0] - b[0]);
-            want = next;
-            wantEmpty = next.reduce((s, e) => s + (latFirst && e[3] ? 1 : 0), 0);
-            pump();
+            if (!localBrush) {
+              tNearFull = now;
+              nearLeft = scanTotal;
+              pvReady = false;
+            }
+            // Heapsort nearD/I/J/O[0..nn-1] in place into ascending order so nearD[0] is the minimum key and want is ordered.
+            for (let end = nn - 1; end > 0; end--) {
+              const topD = nearD[0],
+                topI = nearI[0],
+                topJ = nearJ[0],
+                topO = nearO[0],
+                d = nearD[end],
+                ti = nearI[end],
+                tj = nearJ[end],
+                to = nearO[end];
+              nearD[end] = topD;
+              nearI[end] = topI;
+              nearJ[end] = topJ;
+              nearO[end] = topO;
+              let q = 0;
+              for (;;) {
+                let l = (q << 1) + 1;
+                if (l >= end) break;
+                const r = l + 1;
+                if (r < end && nearD[r] > nearD[l]) l = r;
+                if (nearD[l] <= d) break;
+                nearD[q] = nearD[l];
+                nearI[q] = nearI[l];
+                nearJ[q] = nearJ[l];
+                nearO[q] = nearO[l];
+                q = l;
+              }
+              nearD[q] = d;
+              nearI[q] = ti;
+              nearJ[q] = tj;
+              nearO[q] = to;
+            }
+            if (!localBrush || nn >= 24 || (nn > 0 && nearD[0] < -5e5)) {
+              doneSince.clear();
+              want = new Array(nn);
+              for (let q = 0; q < nn; q++) want[q] = [nearI[q], nearJ[q], !!nearO[q]];
+              wantEmpty = localBrush ? Math.max(wantEmpty, scanEmpty) : scanEmpty;
+              pump();
+            }
+            scanMsEma = 0.8 * scanMsEma + 0.2 * (performance.now() - tNearScan0);
           }
           if (BENCH && !far) {
             if (!bench && (want.length || pending.size))
               bench = { t0: now, view: viewTotal, lead: LEAD, keepLat: KEEP_LAT, latFirst };
             if (bench && bench.complete == null) {
               const t = +((now - bench.t0) / 1000).toFixed(2);
-              if (bench.cover == null && !emptyN) bench.cover = t;
-              if (bench.centre == null && !centreLeft) bench.centre = t;
+              if (collect && !localBrush && bench.cover == null && !emptyN) bench.cover = t;
+              if (collect && !localBrush && bench.centre == null && !centreLeft) bench.centre = t;
               if (!want.length && !pending.size) {
                 bench.complete = t;
                 console.log('bench', JSON.stringify(bench));
@@ -6378,7 +7696,7 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           }
         }
         canvasUp = true;
-        if (dynReady()) depthNow(); // the names made at load: their outlines' depth buffer, as a fill makes it
+        if (dynReady() && W && H) depthNow(); // the names made at load: their outlines' depth buffer, as a fill makes it
         requestAnimationFrame(frame);
 
         // ---- the path tool: in Draw mode (D) a drag draws a path (path.js); the animation window travels it ----
@@ -6469,7 +7787,12 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
         };
         function swapPath() {
           if (pen) endPen();
-          scrub = null;
+          if (scrub !== null) {
+            ptrs.delete(scrub);
+            scrub = null;
+            cv.classList.remove('scrub');
+            gcv.classList.remove('scrub');
+          }
           const cur = { path, head, pathDot };
           ({ path, head, pathDot } = otherPath);
           otherPath = cur;
@@ -6494,6 +7817,7 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           view.y + (py - cssH / 2) / view.s,
         ];
         function setDraw(on) {
+          if (on) stopPreview();
           drawMode = on;
           $('draw').setAttribute('aria-pressed', String(on));
           cv.classList.toggle('pen', on);
@@ -6537,6 +7861,13 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           path.clear();
           head = new Playhead(path);
           pathDot = null;
+          dotA = null;
+          if (scrub !== null) {
+            ptrs.delete(scrub);
+            scrub = null;
+            cv.classList.remove('scrub');
+            gcv.classList.remove('scrub');
+          }
           win.hidden = true;
           pwin.clear();
           if (pen) endPen();
@@ -6611,6 +7942,7 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
                   : h.advance(Math.min(400, (+$('pathspeed').value * dt) / segDist(k))); // scrubbing: where the dot is; else this frame's latent distance, in path points here
               if (!p) continue; // the path was cleared while this frame waited for its time: the loop ends
               if (lastP && p.x === lastP.x && p.y === lastP.y) {
+                if (!path.drawing && path.points.length < 2 && scrub === null) break;
                 await new Promise((r) => requestAnimationFrame(r));
                 continue;
               } // still: nothing new to make
@@ -6652,7 +7984,7 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           if (winMoved || win.hidden) return;
           const h = win.offsetHeight,
             st = $('stats').getBoundingClientRect(),
-            mi = $('mini').getBoundingClientRect();
+            mi = (!$('mini').hidden ? $('mini') : !$('gmini').hidden ? $('gmini') : $('mini')).getBoundingClientRect();
           if (innerWidth <= 700) {
             // a phone: the panel takes the bottom, so the window sits just above it (or its tab), clear of the readout
             const pr = ($('rail').hidden ? $('railtab') : $('rail')).getBoundingClientRect(),
@@ -6718,7 +8050,7 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           if (!dx && !dy) return;
           view.x += (dx * 600 * dt) / view.s;
           view.y += (dy * 600 * dt) / view.s;
-          if (pen && pen.on) path.penMove(...toWorld(pen.x, pen.y));
+          if (pen && pen.on) path.penMove(...toPenWorld(pen.x, pen.y));
         }
         // The path over the map: a white line with a dark edge (readable on any tile), dashed over bridges, thicker round
         // a loop; when an endless path nears its cap, its oldest tenth fades in. Then the dot, or an arrow at the edge
@@ -6740,7 +8072,9 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           ovBoxes = [];
           const w = wrap.getBoundingClientRect();
           for (const id of [
+            'gpucard',
             'stats',
+            'previewpill',
             'pathwin',
             'mini',
             'minibtns',
@@ -6928,7 +8262,7 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
         const gcv = $('globe');
         const gpen = {
           down(px, py, e) {
-            if (onDot(px, py)) {
+            if (e.button === 0 && onDot(px, py)) {
               scrub = e.pointerId;
               gcv.classList.add('scrub');
               scrubTo(px, py);
@@ -6936,8 +8270,8 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
               return true;
             }
             if (!drawMode) return false;
-            if (e.button !== 2) pen = { id: e.pointerId, x: px, y: py, x0: px, y0: py, on: false };
-            return true;
+            if (e.button === 0) pen = { id: e.pointerId, x: px, y: py, x0: px, y0: py, on: false };
+            return e.button === 0 || e.button === 2;
           },
           move(px, py, e) {
             if (e.pointerId === scrub) {
@@ -7035,6 +8369,12 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
         let drag = false,
           last = null,
           pinch = null;
+        const toPenWorld = (px, py) => {
+          const [wx, wy] = toWorld(px, py);
+          if (look.layout !== 'all') return [wx, wy];
+          const hi = Math.max(0.5, AG * LC - 0.5);
+          return [clamp(wx, 0.5, hi), clamp(wy, 0.5, hi)];
+        };
         const zoomAt = (mx, my, f) => {
           // keep the world point under (mx, my) CSS px fixed
           const ns = Math.min(MAX_S, Math.max(minS(), view.s * f));
@@ -7104,10 +8444,10 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
             if (!pen.on) {
               if (Math.hypot(px - pen.x0, py - pen.y0) < 6) return;
               pen.on = true;
-              path.penDown(...toWorld(pen.x0, pen.y0), 4 / view.s);
+              path.penDown(...toPenWorld(pen.x0, pen.y0), 4 / view.s);
               onPathStart();
             }
-            path.penMove(...toWorld(px, py));
+            path.penMove(...toPenWorld(px, py));
             return;
           }
           const [px, py] = local(e),
@@ -7117,15 +8457,17 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           p.x = px;
           p.y = py;
           if (ptrs.size === 2 && pinch) {
+            G.sched.moved();
             const [a, b] = [...ptrs.values()],
               d = Math.hypot(a.x - b.x, a.y - b.y),
               mx = (a.x + b.x) / 2,
               my = (a.y + b.y) / 2;
             view.x -= (mx - pinch.mx) / view.s;
             view.y -= (my - pinch.my) / view.s;
-            zoomAt(mx, my, d / pinch.d);
-            pinch = { d, mx, my };
+            if (pinch.d > 1 && d > 1) zoomAt(mx, my, d / pinch.d);
+            pinch = { d: d > 1 ? d : pinch.d, mx, my };
           } else if (ptrs.size === 1) {
+            G.sched.moved();
             view.x -= dx / view.s;
             view.y -= dy / view.s;
             const t = performance.now(),
@@ -7135,7 +8477,7 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
             last = { x: px, y: py, t };
           }
         });
-        const up = (e) => {
+        const finishPtr = (e, cancelled) => {
           if (!ptrs.has(e.pointerId)) return; // e.g. a button pressed on the panel and released over the map
           if (e.pointerId === scrub) {
             scrub = null;
@@ -7148,15 +8490,29 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
             return;
           }
           ptrs.delete(e.pointerId);
-          pinch = null;
+          if (ptrs.size === 2) {
+            const [a, b] = [...ptrs.values()];
+            pinch = {
+              d: Math.hypot(a.x - b.x, a.y - b.y),
+              mx: (a.x + b.x) / 2,
+              my: (a.y + b.y) / 2,
+            };
+          } else {
+            pinch = null;
+            if (ptrs.size === 1) {
+              const [rem] = ptrs.values();
+              last = { x: rem.x, y: rem.y, t: performance.now() };
+              vx = vy = 0;
+            }
+          }
           if (!ptrs.size) {
             drag = false;
             cv.classList.remove('drag');
-            if (performance.now() - last.t > 80) vx = vy = 0;
+            if (cancelled || performance.now() - last.t > 80) vx = vy = 0;
           }
         };
-        cv.addEventListener('pointerup', up);
-        cv.addEventListener('pointercancel', up);
+        cv.addEventListener('pointerup', (e) => finishPtr(e, false));
+        cv.addEventListener('pointercancel', (e) => finishPtr(e, true));
         cv.addEventListener('contextmenu', (e) => {
           if (drawMode) {
             e.preventDefault();
@@ -7172,6 +8528,7 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           (e) => {
             e.preventDefault();
             lastWheel = performance.now();
+            G.sched.moved();
             const [mx, my] = local(e);
             zoomGoal(Math.exp(-e.deltaY * (e.deltaMode ? 0.05 : 0.0015)), mx, my);
           },
@@ -7188,7 +8545,355 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
             view.y += dy;
           };
         }
+        // ---- Idle Preview Showcase Mode (wide slow accel/decel arcs + close-up inspection & full-stop noise spins) ----
+        const pvCruiseS = () =>
+          clamp(14 / dpr, Math.max(minS() * 1.08, 10), Math.min(S100 * 0.22, 17));
+        const pvSampleS = () => clamp(S100 * 1.75, 130, Math.min(MAX_S * 0.78, 210));
+        function pvVisibleClasses() {
+          if (globeOn) return null;
+          const out = new Set(),
+            hw = cssW / (2 * view.s),
+            hh = cssH / (2 * view.s);
+          for (let ry = -1; ry <= 1; ry++) {
+            for (let rx = -2; rx <= 2; rx++) {
+              const i = Math.floor(view.x + (rx / 2.2) * hw),
+                j = Math.floor(view.y + (ry / 1.2) * hh);
+              if (!tileIn(i, j)) continue;
+              const mix = classMix(i, j);
+              for (const k in mix) if (mix[k] >= 0.15) out.add(+k);
+            }
+          }
+          return out.size ? [...out] : null;
+        }
+        // Unified non-uniform transit speed: fast launch out of close-up, expressive glide, long decel to 0 at zoom-in
+        const pvTransitSpeed = (q, freq) => {
+          if (q < 0.22) return 1 - (1 - q / 0.22) ** 2.6;
+          if (q < 0.52) {
+            const t = (q - 0.22) / 0.3;
+            return 0.92 + 0.14 * Math.sin(t * Math.PI * 1.35 + freq);
+          }
+          const t = (q - 0.52) / 0.48;
+          return Math.cos((t * Math.PI) / 2) ** 1.9;
+        };
+        // Unified zoom envelope: pull out to wide mosaic, hold wide cruise, slow swoop into close-up
+        const pvSmooth = (t) => {
+          const x = clamp(t, 0, 1);
+          return x * x * (3 - 2 * x);
+        };
+        const pvTransitZoom = (q, s0, sCruise, sClose) => {
+          if (q < 0.25) return Math.exp(Math.log(s0) + (Math.log(sCruise) - Math.log(s0)) * pvSmooth(q / 0.25));
+          if (q < 0.6) return sCruise;
+          return Math.exp(Math.log(sCruise) + (Math.log(sClose) - Math.log(sCruise)) * pvSmooth((q - 0.6) / 0.4));
+        };
+        function pvPlanTransit() {
+          const PATS = ['straight', 'sCurve', 'wideArc', 'swoop'];
+          const choices = PATS.filter((p) => p !== pvMode.pattern);
+          pvMode.pattern = choices[Math.floor(Math.random() * choices.length)];
+          pvMode.curveFreq = 0.4 + Math.random() * 1.2;
+          pvMode.curveBias = Math.random() < 0.5 ? 1 : -1;
+          pvMode.peakPx = 340 + Math.random() * 100;
+          // Build normalized cumulative tile-speed table (pvTransitSpeed / pvTransitZoom) so screen-space velocity
+          // (CSS px/s) accelerates cleanly out of close-ups and decelerates monotonically to 0 while zooming in!
+          const N = 64,
+            arc = pvMode.arcS,
+            cS = pvCruiseS(),
+            zS = pvSampleS(),
+            s0 = globeOn ? pvMode.gStartPx : view.s;
+          arc[0] = 0;
+          let prevV = pvTransitSpeed(0, pvMode.curveFreq) / Math.max(12, pvTransitZoom(0, s0, cS, zS));
+          for (let i = 1; i <= N; i++) {
+            const q = i / N,
+              v = pvTransitSpeed(q, pvMode.curveFreq) / Math.max(12, pvTransitZoom(q, s0, cS, zS));
+            arc[i] = arc[i - 1] + 0.5 * (prevV + v);
+            prevV = v;
+          }
+          const tot = arc[N] || 1;
+          for (let i = 1; i <= N; i++) arc[i] /= tot;
+          if (globeOn) {
+            pvMode.ang = Math.random() * Math.PI * 2;
+            pvMode.pts = null;
+            return 6.5 + Math.random() * 2.5;
+          }
+          const p0x = view.x,
+            p0y = view.y;
+          let p3x = p0x,
+            p3y = p0y;
+          if (look.layout === 'all') {
+            const lim = AG * LC,
+              pad = Math.min(44, lim * 0.1);
+            let bestScore = -1;
+            for (let tries = 0; tries < 18; tries++) {
+              const cx = pad + Math.random() * (lim - 2 * pad),
+                cy = pad + Math.random() * (lim - 2 * pad),
+                d = Math.hypot(cx - p0x, cy - p0y);
+              if (d < 65 || d > 145) continue;
+              let minRec = 1e9;
+              for (const [rx, ry] of pvMode.recent) minRec = Math.min(minRec, Math.hypot(cx - rx, cy - ry));
+              const score = Math.min(minRec, 140) + Math.random() * 40;
+              if (score > bestScore) {
+                bestScore = score;
+                p3x = cx;
+                p3y = cy;
+              }
+            }
+            if (bestScore < 0) {
+              const a = Math.random() * Math.PI * 2,
+                d = 85 + Math.random() * 40;
+              p3x = clamp(p0x + Math.cos(a) * d, pad, lim - pad);
+              p3y = clamp(p0y + Math.sin(a) * d, pad, lim - pad);
+            }
+          } else {
+            const a =
+              pvMode.closeups > 0
+                ? pvMode.ang + (Math.random() < 0.5 ? 1 : -1) * (0.7 + Math.random() * 2.1)
+                : Math.random() * Math.PI * 2;
+            const d = 85 + Math.random() * 55;
+            p3x = p0x + Math.cos(a) * d;
+            p3y = p0y + Math.sin(a) * d;
+          }
+          pvMode.recent.push([p3x, p3y]);
+          if (pvMode.recent.length > 3) pvMode.recent.shift();
+          const dx = p3x - p0x,
+            dy = p3y - p0y,
+            dist = Math.max(1, Math.hypot(dx, dy)),
+            nx = -dy / dist,
+            ny = dx / dist,
+            side = pvMode.curveBias;
+          pvMode.ang = Math.atan2(dy, dx);
+          let b1 = 0,
+            b2 = 0,
+            f1 = 0.33,
+            f2 = 0.67;
+          if (pvMode.pattern === 'straight') {
+            b1 = side * 0.04 * dist;
+            b2 = -side * 0.04 * dist;
+          } else if (pvMode.pattern === 'sCurve') {
+            const amp = (0.28 + Math.random() * 0.12) * dist;
+            b1 = side * amp;
+            b2 = -side * amp;
+          } else if (pvMode.pattern === 'wideArc') {
+            const amp = (0.26 + Math.random() * 0.14) * dist;
+            f1 = 0.3;
+            f2 = 0.7;
+            b1 = side * amp;
+            b2 = side * amp;
+          } else {
+            // swoop: fast straight launch then late curving bank into the close-up
+            f1 = 0.44;
+            f2 = 0.82;
+            b1 = -side * 0.05 * dist;
+            b2 = side * (0.3 + Math.random() * 0.12) * dist;
+          }
+          let p1x = p0x + dx * f1 + nx * b1,
+            p1y = p0y + dy * f1 + ny * b1,
+            p2x = p0x + dx * f2 + nx * b2,
+            p2y = p0y + dy * f2 + ny * b2;
+          if (look.layout === 'all') {
+            const lim = AG * LC,
+              cpad = Math.min(24, lim * 0.05);
+            p1x = clamp(p1x, cpad, lim - cpad);
+            p1y = clamp(p1y, cpad, lim - cpad);
+            p2x = clamp(p2x, cpad, lim - cpad);
+            p2y = clamp(p2y, cpad, lim - cpad);
+          }
+          pvMode.pts = [p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y];
+          // Estimate curve length and scale duration so every path shape glides at a consistent relaxed showcase speed
+          const chord = dist,
+            poly =
+              Math.hypot(p1x - p0x, p1y - p0y) +
+              Math.hypot(p2x - p1x, p2y - p1y) +
+              Math.hypot(p3x - p2x, p3y - p2y),
+            estLen = 0.5 * (chord + poly),
+            avgTileSpd = ((pvMode.peakPx * 0.58) / Math.max(12, pvCruiseS()));
+          return clamp(estLen / Math.max(8, avgTileSpd), 6.5, 9.5);
+        }
+        function pvEnterPhase(phase, dur) {
+          pvMode.phase = phase;
+          pvMode.phaseT = 0;
+          pvMode.phaseDur = dur;
+          pvMode.startS = view.s;
+          pvMode.gStartPx = globeOn && gv ? Math.max(S100 * 0.14, (gv.zoomPct() / 100) * S100) : S100;
+          if (phase === 'transit') {
+            pvMode.spinClasses = null;
+            pvMode.phaseDur = pvPlanTransit();
+          } else if (phase === 'inspect') {
+            pvMode.closeups++;
+            pvMode.spinNoise = !!(NG && NG.on);
+            pvMode.spinDir = Math.random() < 0.5 ? 1 : -1;
+            pvMode.spinClasses = pvMode.spinNoise ? pvVisibleClasses() : null;
+            pvMode.phaseDur = pvMode.spinNoise ? 5.8 : 4.8;
+          }
+        }
+        function startPreview() {
+          if (pvMode.on || switching || !motionReady) return;
+          if (drawMode) setDraw(false);
+          if (held) setHeld(false);
+          vx = vy = 0;
+          zg = null;
+          pvMode.on = true;
+          pvMode.tTotal = 0;
+          pvMode.moving = true;
+          pvMode.graceUntil = performance.now() + 450;
+          pvMode.anchor = lastPtr ? [lastPtr[0], lastPtr[1]] : null;
+          pvMode.closeups = 0;
+          pvMode.spinNoise = false;
+          pvMode.pattern = '';
+          pvMode.recent = [[view.x, view.y]];
+          pvEnterPhase('transit', 12);
+          $('preview').setAttribute('aria-pressed', 'true');
+          $('previewpill').hidden = false;
+          wake();
+        }
+        function stopPreview() {
+          if (!pvMode.on) return;
+          pvMode.on = false;
+          pvMode.moving = false;
+          pvMode.anchor = null;
+          vx = vy = 0;
+          zg = null;
+          if (globeOn && gv) gv.showcaseStop();
+          $('preview').setAttribute('aria-pressed', 'false');
+          $('previewpill').hidden = true;
+        }
+        function stepPreview(now, dt) {
+          if (!pvMode.on || switching || paused || held) return;
+          pvMode.phaseT += dt;
+          pvMode.tTotal += dt;
+          const u = Math.min(1, pvMode.phaseT / Math.max(0.01, pvMode.phaseDur));
+          if (globeOn && gv) {
+            const gCruisePx = S100 * 0.16,
+              gSamplePx = S100 * 1.65;
+            if (pvMode.phase === 'transit') {
+              const sp = pvTransitSpeed(u, pvMode.curveFreq),
+                px = pvTransitZoom(u, pvMode.gStartPx, gCruisePx, gSamplePx),
+                side = pvMode.curveBias;
+              let hdg = pvMode.ang;
+              if (pvMode.pattern === 'sCurve') hdg += side * 0.7 * Math.sin(u * Math.PI * 2);
+              else if (pvMode.pattern === 'wideArc') hdg += side * 1.15 * u;
+              else if (pvMode.pattern === 'swoop') hdg += side * 1.3 * pvSmooth((u - 0.45) / 0.55);
+              const step = 0.27 * sp * dt;
+              pvMode.moving = sp > 0.03 || u >= 0.6 || Math.abs(pvMode.gStartPx - gCruisePx) > 2;
+              gv.showcaseStep(Math.cos(hdg) * step, Math.sin(hdg) * step, px, pvMode.moving);
+              if (u >= 1) pvEnterPhase('inspect', 5.8);
+            } else {
+              if (pvMode.spinNoise) {
+                // Complete stop while turning the noise globe so samples morph crisply across the whole close-up
+                const spinning = pvMode.phaseT >= 0.9 && pvMode.phaseT <= 4.5;
+                if (spinning && NG) {
+                  const w = (pvMode.phaseT - 0.9) / 3.6,
+                    bell = Math.sin(Math.PI * w);
+                  NG.spinBy(pvMode.spinDir * 1.65 * bell * dt, 0.5 * Math.cos(w * Math.PI * 2) * bell * dt, {
+                    moveSched: false,
+                  });
+                }
+                pvMode.moving = false;
+                gv.showcaseStep(0, 0, gSamplePx, false);
+              } else {
+                const browsing = pvMode.phaseT >= 0.9 && pvMode.phaseT <= 4.2,
+                  bell = browsing ? Math.sin((Math.PI * (pvMode.phaseT - 0.9)) / 3.3) : 0,
+                  spd = 0.042 * bell;
+                pvMode.moving = bell > 0.05;
+                gv.showcaseStep(
+                  spd * dt,
+                  spd * 0.45 * Math.cos(pvMode.tTotal * 0.7) * pvMode.curveBias * dt,
+                  gSamplePx,
+                  pvMode.moving,
+                );
+              }
+              if (u >= 1) pvEnterPhase('transit', 12);
+            }
+            return;
+          }
+          // 2D flat maps (2D Hilbert & 2D Endless): cubic Bezier waypoint flights reparameterized by accel/decel curve
+          if (pvMode.phase === 'transit') {
+            const cS = pvCruiseS(),
+              zS = pvSampleS(),
+              sp = pvTransitSpeed(u, pvMode.curveFreq);
+            view.s = clamp(pvTransitZoom(u, pvMode.startS, cS, zS), minS(), MAX_S);
+            if (pvMode.pts) {
+              const f = u * 64,
+                idx = Math.min(63, Math.floor(f)),
+                s = pvMode.arcS[idx] + (pvMode.arcS[idx + 1] - pvMode.arcS[idx]) * (f - idx),
+                ms = 1 - s,
+                b0 = ms * ms * ms,
+                b1 = 3 * ms * ms * s,
+                b2 = 3 * ms * s * s,
+                b3 = s * s * s,
+                P = pvMode.pts;
+              view.x = b0 * P[0] + b1 * P[2] + b2 * P[4] + b3 * P[6];
+              view.y = b0 * P[1] + b1 * P[3] + b2 * P[5] + b3 * P[7];
+            }
+            pvMode.moving = sp > 0.03 || u >= 0.6 || Math.abs(pvMode.startS - cS) > 1;
+            if (u >= 1) pvEnterPhase('inspect', 5.8);
+          } else {
+            if (pvMode.spinNoise) {
+              // Complete camera stop while spinning the noise globe across all visible close-up classes so the entire
+              // screen morphs smoothly at full resolution
+              const spinning = pvMode.phaseT >= 0.9 && pvMode.phaseT <= 4.5;
+              if (spinning && NG) {
+                const w = (pvMode.phaseT - 0.9) / 3.6,
+                  bell = Math.sin(Math.PI * w);
+                NG.spinBy(pvMode.spinDir * 1.65 * bell * dt, 0.5 * Math.cos(w * Math.PI * 2) * bell * dt, {
+                  extraClasses: pvMode.spinClasses,
+                  moveSched: false,
+                });
+              }
+              pvMode.moving = false;
+            } else {
+              const browsing = pvMode.phaseT >= 0.9 && pvMode.phaseT <= 4.2,
+                bell = browsing ? Math.sin((Math.PI * (pvMode.phaseT - 0.9)) / 3.3) : 0,
+                browseSpd = 1.45 * bell * dt;
+              pvMode.moving = bell > 0.05;
+              if (browseSpd > 0) {
+                pvMode.ang += 0.22 * Math.sin(pvMode.tTotal * 0.7) * dt;
+                view.x += Math.cos(pvMode.ang) * browseSpd;
+                view.y += Math.sin(pvMode.ang) * browseSpd;
+              }
+            }
+            if (u >= 1) pvEnterPhase('transit', 12);
+          }
+        }
+        let lastPtr = null;
+        $('preview').onclick = () => (pvMode.on ? stopPreview() : startPreview());
+        addEventListener(
+          'pointermove',
+          (e) => {
+            lastPtr = [e.clientX, e.clientY];
+            if (!pvMode.on) return;
+            const now = performance.now();
+            if (now < pvMode.graceUntil) {
+              pvMode.anchor = lastPtr;
+              return;
+            }
+            if (!pvMode.anchor) {
+              pvMode.anchor = lastPtr;
+              return;
+            }
+            if (Math.hypot(e.clientX - pvMode.anchor[0], e.clientY - pvMode.anchor[1]) >= 5)
+              stopPreview();
+          },
+          { capture: true, passive: true },
+        );
+        addEventListener(
+          'pointerdown',
+          (e) => {
+            if (pvMode.on && !(e.target && e.target.closest && e.target.closest('#preview')))
+              stopPreview();
+          },
+          { capture: true, passive: true },
+        );
+        addEventListener(
+          'wheel',
+          () => {
+            if (pvMode.on) stopPreview();
+          },
+          { capture: true, passive: true },
+        );
+        document.addEventListener('visibilitychange', () => {
+          if (document.hidden && pvMode.on) stopPreview();
+        });
         const teleport = () => {
+          stopPreview();
           // Endless: far away; All classes: anywhere in the square; the globe: a random turn
           if (globeOn) {
             gv.teleport();
@@ -7200,12 +8905,18 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           view.x = o + u() * w;
           view.y = o + u() * w;
           vx = vy = 0;
+          zg = null;
+          waveN = 0;
+          brushTrail.length = 0;
+          lastBrushAt = -1e9;
         };
         $('teleport').onclick = teleport;
         const zoomBy = (f) => {
+          stopPreview();
           if (globeOn) gv.zoomBy(f);
           else {
             lastWheel = performance.now();
+            G.sched.moved();
             zoomGoal(f, cssW / 2, cssH / 2);
           }
         }; // about the centre, a step of 1.5x
@@ -7218,14 +8929,22 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
         addEventListener('keydown', (e) => {
           if (e.target.closest('input, select, textarea') || e.ctrlKey || e.metaKey || e.altKey)
             return;
+          if (e.key === 'v' || e.key === 'V') {
+            if (!e.repeat) pvMode.on ? stopPreview() : startPreview();
+            return;
+          }
+          if (pvMode.on && !['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) {
+            stopPreview();
+            if (e.key === 'Escape') return;
+          }
           if (e.key === 't' || e.key === 'T') teleport();
           else if ((e.key === 'f' || e.key === 'F') && !e.repeat) {
             if (!globeOn) setFill((fill + 1) % FILLS.length);
             else fillToast(GLOBE_FILL);
           } // also the Fill row in Advanced (not the main controls table); flat maps only
-          else if (e.key === 'h' || e.key === 'H') setRail(!railOpen);
-          else if (e.key === 'p' || e.key === 'P') setHeld(!held);
-          else if (e.key === 'm' || e.key === 'M') {
+          else if ((e.key === 'h' || e.key === 'H') && !e.repeat) setRail(!railOpen);
+          else if ((e.key === 'p' || e.key === 'P') && !e.repeat) setHeld(!held);
+          else if ((e.key === 'm' || e.key === 'M') && !e.repeat) {
             if (!globeOn) toggleMini();
           } else if ((e.key === 'n' || e.key === 'N') && !e.repeat) {
             if (!$('ngon').disabled) showNoiseGlobe(!NG.shown);
@@ -7233,7 +8952,7 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
             setNoiseGlobe(!NG.on); // debugging aid (not in the panel): the noise globe's part of the noise off and on
           else if (e.key === '+' || e.key === '=') zoomBy(1.5);
           else if (e.key === '-' || e.key === '_') zoomBy(1 / 1.5);
-          else if (e.key === 'd' || e.key === 'D') setDraw(!drawMode);
+          else if ((e.key === 'd' || e.key === 'D') && !e.repeat) setDraw(!drawMode);
           else if (e.key === 'Escape') setDraw(false);
           else if (ARROWS[e.key]) {
             arrows.add(e.key);
@@ -7242,21 +8961,38 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
         });
         addEventListener('keyup', (e) => arrows.delete(e.key));
         addEventListener('blur', () => arrows.clear());
-        // the noise globe's field is under every tile (nf=0 starts without it: for debugging and the tests): on before any
-        // tile may start, or the first tiles are made without it, then made again
-        if (Q.get('nf') !== '0' && gAvail[G.model]) await setNoiseGlobe(true);
+        // the noise globe's field and small globe are on by default (nf=0 disables the field, ng=0 starts with the small
+        // globe hidden): built before ngBootDone so startup URL writes never poison reloads
+        if (nfWanted && gAvail[G.model]) {
+          status('Loading the noise field…'); // (asked for at the start, axesP: here only if it is still on its way)
+          await setNoiseGlobe(true);
+          status('');
+        }
+        if (nfWanted && gAvail[G.model] && Q.get('ng') !== '0') await showNoiseGlobe(true);
+        ngBootDone = true;
+        showLook();
         motionReady = true;
-        if (Q.get('ng') === '1') showNoiseGlobe(true); // a link with the noise globe showing
         if (Q.get('layout') === 'globe' && gAvail[G.model]) setGlobe(true, glevel, true); // a link to the globe: its names made as it loads
+        else globeBoot = false;
       }
 
+      // What stopped the page before it could start, with a Retry button: a reload, as nothing is built yet to carry on from.
+      function stopped(msg) {
+        const st = $('status'),
+          b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = 'Retry';
+        b.onclick = () => location.reload();
+        st.textContent = msg + ' ';
+        st.append(b);
+      }
       main().catch((e) => {
         if (!navigator.gpu) {
           $('status').textContent =
             'The live map needs WebGPU, which this browser does not offer. Current Chrome, Edge and Safari have it, on computers and most phones.';
           return;
         } // not an error: say what is needed
-        $('status').textContent = 'Error: ' + (e && e.message ? e.message : e);
+        stopped('Error: ' + sentence(e)); // e.g. the model's download stalled or failed
         console.error(e);
       });
     </script>
@@ -7329,6 +9065,31 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           }
         };
       })();
+    </script>
+    <script>
+      // Offline: sw.js keeps a copy of the pages' files (see its first lines); ?nosw removes it.
+      addEventListener('load', () => {
+        const sw = navigator.serviceWorker;
+        if (!sw) return;
+        if (new URLSearchParams(location.search).has('nosw')) {
+          // (the worker serves this page until it is reloaded, and would fill the cache again)
+          sw.getRegistration().then((r) =>
+            r ? r.unregister().then(() => location.reload()) : caches.delete('r3gan2-shell-v1'),
+          );
+          return;
+        }
+        // a first visit: once the worker takes over, it is told what the page loaded before it
+        if (!sw.controller)
+          sw.addEventListener(
+            'controllerchange',
+            () =>
+              sw.controller.postMessage(
+                performance.getEntriesByType('resource').map((e) => e.name),
+              ),
+            { once: true },
+          );
+        sw.register('sw.js');
+      });
     </script>
   </body>
 </html>

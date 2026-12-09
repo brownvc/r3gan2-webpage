@@ -105,7 +105,8 @@ export function createSlots(cap, onEvict = () => {}, now = () => 0, opts = {}) {
     (K ? (st[s] === 2 && K(key[s])) || drawn[s] === f : f - drawn[s] < LATELY) ||
     st[s] === 1 ||
     (st[s] === 2 && key[s] === k);
-  const mine = (k, s, g) => st[s] === 1 && key[s] === k && (g === undefined || own[s] === g);
+  const mine = (k, s, g) =>
+    !opts.dead && st[s] === 1 && key[s] === k && (g === undefined || own[s] === g);
   const shown = opts.index || new Map(),
     free = [];
   let next = 0,
@@ -114,7 +115,9 @@ export function createSlots(cap, onEvict = () => {}, now = () => 0, opts = {}) {
     take(k) {
       const f = now(),
         K = opts.kept;
-      let s = free.pop();
+      let s = free.pop(),
+        evicted,
+        wasShown = false;
       if (s === undefined) {
         let c = 0;
         s = next;
@@ -128,23 +131,27 @@ export function createSlots(cap, onEvict = () => {}, now = () => 0, opts = {}) {
         } // all kept: the next, but not the slot this tile is showing
         next = (s + 1) % cap;
         if (st[s] === 2) {
+          wasShown = true;
+          evicted = key[s];
           n--;
-          shown.delete(key[s]);
-          onEvict(key[s]);
-          changed();
+          shown.delete(evicted);
         }
       }
       key[s] = k;
       st[s] = 1;
       own[s]++;
       drawn[s] = f;
+      if (wasShown) {
+        onEvict(evicted);
+        changed();
+      }
       return s;
     },
     seen(s) {
       drawn[s] = now();
     },
     gen: (s) => own[s],
-    owns: (s, g) => st[s] === 1 && own[s] === g,
+    owns: (s, g) => !opts.dead && st[s] === 1 && own[s] === g,
     commit(k, s, g) {
       if (!mine(k, s, g)) return false;
       const old = shown.get(k);
@@ -204,7 +211,8 @@ export function createSlots(cap, onEvict = () => {}, now = () => 0, opts = {}) {
 // record sits empties it (show returns the other: the store makes it give up its slots in every tier). keys holds each
 // record's tile for that, on the CPU only.
 //   slotOf(key, tier), show(key, tier, slot) -> stranger, hide(key, tier), flag(key, bit, on), flagOf(key, bit),
-//   clear(tier?) (one tier's slots, or everything), dirtyRows() (rows of 512 records written since clean), clean()
+//   clear(tier?) (one tier's slots, or everything), dirtyRows() (rows of 512 records written since clean),
+//   dirtySpans() (coalesced [startEntry, entryCount] runs of 64-record dirty chunks for syncTable), clean()
 // STALE: made for settings since changed (a remake), drawn dimmed (staleDim), fading in from the last remake, until its
 // new image replaces it; STALE_OLD: already stale at that remake, so dimmed fully (a second remake keeps it dim)
 export const PREVIEW = 1,
@@ -223,11 +231,24 @@ export const flatAddr = (k) => {
 };
 export const cellAddr = (k) => [k, 1]; // the globe's cells: one record each
 export const tableRec = (nTiers) => Math.max(8, nTiers + 2);
+const DIRTY_CHUNK = 64,
+  DIRTY_SHIFT = 6;
 export function tileTable(entries, nTiers, addr) {
   const R = tableRec(nTiers),
     words = new Uint32Array(entries * R),
     keys = new Float64Array(entries),
-    dirty = new Set();
+    nChunks = Math.ceil(entries / DIRTY_CHUNK),
+    dirtyFlag = new Uint8Array(nChunks),
+    dirtyList = [];
+  let allDirty = false;
+  const mark = (e) => {
+    if (allDirty) return;
+    const c = e >> DIRTY_SHIFT;
+    if (!dirtyFlag[c]) {
+      dirtyFlag[c] = 1;
+      dirtyList.push(c);
+    }
+  };
   const at = (k) => {
     const [e, tag] = addr(k);
     return words[e * R] === tag && keys[e] === k ? e * R : -1;
@@ -235,7 +256,6 @@ export function tileTable(entries, nTiers, addr) {
   const vacate = (o) => {
     if (!words.subarray(o + 2, o + 2 + nTiers).some((v) => v)) words[o] = words[o + 1] = 0;
   }; // no slot left: no record
-  const row = (o) => (o / R) >> 9; // a record's row of 512, from its first word
   return {
     words,
     rec: R,
@@ -255,7 +275,7 @@ export function tileTable(entries, nTiers, addr) {
         keys[e] = k;
       }
       words[o + 2 + t] = s + 1;
-      dirty.add(e >> 9);
+      mark(e);
       return stranger;
     },
     hide(k, t) {
@@ -263,13 +283,13 @@ export function tileTable(entries, nTiers, addr) {
       if (o < 0) return;
       words[o + 2 + t] = 0;
       vacate(o);
-      dirty.add(row(o));
+      mark(o / R);
     },
     flag(k, bit, on) {
       const o = at(k);
       if (o < 0) return;
       words[o + 1] = on ? words[o + 1] | bit : words[o + 1] & ~bit;
-      dirty.add(row(o));
+      mark(o / R);
     },
     flagOf: (k, bit) => {
       const o = at(k);
@@ -280,19 +300,48 @@ export function tileTable(entries, nTiers, addr) {
     clear(t) {
       if (t === undefined) {
         words.fill(0);
-        for (let r = 0; r * 512 < entries; r++) dirty.add(r);
+        for (let i = 0; i < dirtyList.length; i++) dirtyFlag[dirtyList[i]] = 0;
+        dirtyList.length = 0;
+        allDirty = entries > 0;
         return;
       }
       for (let e = 0; e < entries; e++)
         if (words[e * R + 2 + t]) {
           words[e * R + 2 + t] = 0;
-          dirty.add(e >> 9);
+          mark(e);
           vacate(e * R);
         }
     },
-    dirtyRows: () => [...dirty].sort((a, b) => a - b),
+    dirtySpans() {
+      if (allDirty) return entries > 0 ? [[0, entries]] : [];
+      if (!dirtyList.length) return [];
+      dirtyList.sort((a, b) => a - b);
+      const out = [];
+      let s = dirtyList[0],
+        e = s;
+      for (let i = 1; i < dirtyList.length; i++) {
+        const c = dirtyList[i];
+        if (c === e + 1) e = c;
+        else {
+          const a = s * DIRTY_CHUNK;
+          out.push([a, Math.min(entries, (e + 1) * DIRTY_CHUNK) - a]);
+          s = e = c;
+        }
+      }
+      const a = s * DIRTY_CHUNK;
+      out.push([a, Math.min(entries, (e + 1) * DIRTY_CHUNK) - a]);
+      return out;
+    },
+    dirtyRows() {
+      if (allDirty) return Array.from({ length: Math.ceil(entries / 512) }, (_, r) => r);
+      const rows = new Set();
+      for (let i = 0; i < dirtyList.length; i++) rows.add(dirtyList[i] >> 3);
+      return [...rows].sort((a, b) => a - b);
+    },
     clean() {
-      dirty.clear();
+      allDirty = false;
+      for (let i = 0; i < dirtyList.length; i++) dirtyFlag[dirtyList[i]] = 0;
+      dirtyList.length = 0;
     },
   };
 }
@@ -307,35 +356,55 @@ const MIB = 2 ** 20,
   tierBytes = (tiers) => tiers.reduce((n, t) => n + tierShape(t.px, t.slots).bytes, 0);
 export const cellsAt = (level) => 10 * 4 ** level + 2; // the globe's tiles at a mesh level
 const HEX = (3 * Math.sqrt(3)) / 8; // a hexagon's area over the square of its corner-to-corner width
-// The globe: its smallest size holds every cell (and the takes in flight); 64, 128 and 256 px hold the cells in view at
-// the px of the size below them (the smallest size's, 64, 128) a cell, past which globe.js's tierFor draws them. Level
-// 8's smallest size is 8 px. The last tier, at the smallest size, holds the other colouring (Conv or raw) of the latent
-// previews made most recently, so that the Conv switch need not make them again: 25,992 of them at most, since a
-// second slot for every cell would cost as much again as the first; past that, a switch previews a cell again.
-// Ceilings (for two screenfuls): the 256 px store's is 512 (small 128), as many as it held before the 128 px size was
-// added, so that no zoom draws less; the 128 px store's is two screenfuls at 64 px a cell of a 3840 x 2160 view (6,528;
-// small: a 1170 x 2532 phone's, 2,409), in whole layers of 225 slots; the 64 px store's is 8 whole layers of 961 slots
-// (small: 2).
-export function globeSizes({ level, W, H, screens = 2, small = false }) {
+const memScale = (budgetMB, memGB) => {
+  if (budgetMB != null) return Math.max(0.2, Math.min(1, budgetMB / 1024));
+  if (memGB != null && memGB < 8) return Math.max(0.25, Math.min(1, (memGB / 8) ** 1.15));
+  return null;
+};
+const lerpCaps = (lo, hi, s, unit = null) => {
+  const t = Math.max(0, Math.min(1, (s - 0.2) / 0.8));
+  if (t >= 1) return hi.slice();
+  return hi.map((h, i) => {
+    const v = lo[i] + (h - lo[i]) * t;
+    return unit ? Math.max(unit[i], Math.round(v / unit[i]) * unit[i]) : Math.round(v);
+  });
+};
+// The globe: its smallest size holds every cell (and the takes in flight); 32, 64, 128 and 256 px hold the cells in
+// view at the px of the size below them (the smallest size's, 32, 64, 128) a cell, past which globe.js's tierFor draws
+// them. Level 8's smallest size is 8 px. The last two tiers (r16/r8 and r32) hold the raw colouring of latent previews
+// so that Conv toggles instantaneously and previews render at full 32 x 32 px on screen (matching flatSizes).
+export function globeSizes({ level, W, H, screens = 2, small = false, budgetMB = null, memGB = null }) {
   const cells = cellsAt(level),
     all = cells + 64,
-    px = [level < 8 ? 16 : 8, 64, 128, 256],
-    CAP = small ? [1922, 2475, 128] : [7688, 6750, 512];
+    px = [level < 8 ? 16 : 8, 32, 64, 128, 256],
+    ms = memScale(budgetMB, memGB),
+    CAP =
+      ms != null
+        ? lerpCaps([3600, 961, 900, 64], [14400, 7688, 6750, 512], small && budgetMB == null ? Math.min(ms, 0.5) : ms)
+        : small
+          ? [7200, 1922, 2475, 128]
+          : [14400, 7688, 6750, 512];
   const inView = (c) => Math.min(cells / 2, ((W + c) * (H + c)) / (HEX * c * c));
+  const lru = CAP.map((c, i) => ({
+    name: String(px[i + 1]),
+    px: px[i + 1],
+    slots: Math.min(Math.ceil((c * screens) / 2), all, Math.ceil(screens * inView(px[i]))),
+  }));
   const tiers = [
     { name: String(px[0]), px: px[0], slots: all },
-    ...CAP.map((c, i) => ({
-      name: String(px[i + 1]),
-      px: px[i + 1],
-      slots: Math.min(Math.ceil((c * screens) / 2), all, Math.ceil(screens * inView(px[i]))),
-    })),
+    ...lru,
     { name: 'r' + px[0], px: px[0], slots: Math.min(25992, all) },
+    { name: 'r32', px: 32, slots: lru[0].slots },
   ];
-  // with the tiers: the cell buffer (128 bytes a cell), the tile table (32 bytes a cell) and the instance and morph buffers
+  // with the tiers: the cell buffer (128 bytes a cell), the tile table (tableRec(7)*4 bytes a cell) and the instance and morph buffers
   return {
     cells,
     tiers,
-    mib: (tierBytes(tiers) + cells * (128 + 32) + (Math.ceil(cells / 2) + 1024) * 32) / MIB,
+    mib:
+      (tierBytes(tiers) +
+        cells * (128 + tableRec(tiers.length) * 4) +
+        (Math.ceil(cells / 2) + 1024) * 32) /
+      MIB,
   };
 }
 // The flat map: each size holds the tiles on screen at the fewest device px a tile it is drawn at: the px of the size
@@ -345,11 +414,23 @@ export function globeSizes({ level, W, H, screens = 2, small = false }) {
 // drawn from 32 px), so that the Conv switch need not make them again. As on the globe, the 256 px ceiling is as many
 // as it held before the 128 px size was added (900, small 300), and the 128 px one two screenfuls at 64 px a tile of a
 // 3840 x 2160 view (4,433; small: a 1170 x 2532 phone's, 1,686), in whole layers of 225 slots. The 16, 32 and 64 px
-// ceilings are whole layers: 4, 4 and 8 (small: 2, 2 and 4) of 12,996, 3,600 and 961 slots.
-export function flatSizes({ W, H, screens = 2, small = false }) {
-  const CAP = (small ? [25992, 7200, 3844, 1800, 300] : [51984, 14400, 7688, 4500, 900]).map((c) =>
-      Math.ceil((c * screens) / 2),
-    ),
+// ceilings are whole layers: 4, 4 and 8 (small: 2, 2 and 4) of 12,996, 3,600 and 961 slots. When budgetMB or memGB < 8
+// is provided, tier ceilings and pyramid pages scale continuously with available memory rather than a binary cliff.
+export function flatSizes({ W, H, screens = 2, small = false, budgetMB = null, memGB = null }) {
+  const ms = memScale(budgetMB, memGB),
+    sEff = ms != null ? (small && budgetMB == null ? Math.min(ms, 0.5) : ms) : null,
+    baseCap =
+      sEff != null
+        ? lerpCaps(
+            [12996, 3600, 1922, 450, 128],
+            [51984, 14400, 7688, 4500, 900],
+            sEff,
+            [12996, 3600, 961, 225, 64],
+          )
+        : small
+          ? [25992, 7200, 3844, 1800, 300]
+          : [51984, 14400, 7688, 4500, 900],
+    CAP = baseCap.map((c) => Math.ceil((c * screens) / 2)),
     PX = [16, 32, 64, 128, 256];
   const tiers = PX.map((px, i) => {
     const s = PX[Math.max(0, i - 1)];
@@ -367,8 +448,14 @@ export function flatSizes({ W, H, screens = 2, small = false }) {
         (n, Q) => n + (Math.ceil((W * Q) / (512 * s)) + 1) * (Math.ceil((H * Q) / (512 * s)) + 1),
         0,
       );
+  const maxPages =
+    sEff != null
+      ? Math.max(32, 16 * Math.round((32 + (384 - 32) * Math.max(0, Math.min(1, (sEff - 0.2) / 0.8))) / 16))
+      : small
+        ? 96
+        : 384;
   const pages = Math.min(
-    small ? 96 : 384,
+    maxPages,
     16 * Math.ceil((screens * Math.max(held(4, 8), held(2, 4), held(1, 2))) / 16),
   );
   return { tiers, pages, mib: tierBytes(tiers) / MIB + pages };
@@ -428,12 +515,13 @@ export function createPyrIndex({ pages, blk = 512, levels = [8, 4, 2, 1] }) {
     return B ? B.done[at(B, i, j)] : 0;
   };
   function pageFor(B, L, frameNo) {
-    while (!free.length) {
-      const old = blocks.values().next().value;
-      if (old === B || frameNo - (old.drawn ?? -1e9) < 4) break;
-      blocks.delete(old.k);
-      for (const l of old.pg) for (const p of l) if (p !== undefined) free.push(p);
-    }
+    if (!free.length)
+      for (const old of [...blocks.values()]) {
+        if (old === B || frameNo - (old.drawn ?? -1e9) < 4) continue;
+        blocks.delete(old.k);
+        for (const l of old.pg) for (const p of l) if (p !== undefined) free.push(p);
+        if (free.length) break;
+      }
     if (free.length) return free.pop();
     if (L >= levels.length - 2)
       for (let M = 0; M < L; M++)
@@ -552,13 +640,19 @@ export function createPyrIndex({ pages, blk = 512, levels = [8, 4, 2, 1] }) {
 // One pass per target, drawn as instance k so that it reads its own row of U. A presenter (below) draws a canvas with
 // the same code and no border.
 const STORE_WGSL = `
-struct P { at: vec4u, src: vec4u };  // at: the slot's corner (x, y), the tile's px, source texels per texel; src: first float, source width, the border's px
+struct P { at: vec4u, src: vec4u };  // at: the slot's corner (x, y), the tile's px, source texels per texel; src: first float, source width, border px, layer px (vsq)
 @group(0) @binding(0) var<storage, read> I: array<f32>;
-@group(0) @binding(1) var<uniform> U: array<P, 16>;
+@group(0) @binding(1) var<storage, read> U: array<P>;
 struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) k: u32 };
 @vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) k: u32) -> V {
   let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
   return V(vec4f(p * 2.0 - 1.0, 0.0, 1.0), k);
+}
+@vertex fn vsq(@builtin(vertex_index) i: u32, @builtin(instance_index) k: u32) -> V {
+  let p = U[k]; let step = f32(p.at.z + 2u * p.src.z);
+  let q = vec2f(p.at.xy) + vec2f(f32(i & 1u), f32(i >> 1u)) * step;
+  let inv = 2.0 / f32(p.src.w);
+  return V(vec4f(q.x * inv - 1.0, 1.0 - q.y * inv, 0.0, 1.0), k);
 }
 @fragment fn fs(v: V) -> @location(0) vec4f {
   let p = U[v.k]; let f = p.at.w;
@@ -572,22 +666,22 @@ struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) k: u32
 }
 @fragment fn fz() -> @location(0) vec4f { return vec4f(0.0); }  // nothing here: a pyramid page before its first tile`;
 
-// A square of the far-zoom pyramid, from a tile's own copy in a store's tier: each texel is the plain mean of the
-// (tile px / square px)^2 tile texels under it. Not from the decoder's image: the pyramid's coarsest level is one
-// texel, which would read all 65,536 of the image's, a slow pass for every tile. Drawn as instance k with the
-// store pass's parameters, src being the tile's corner inside its border, and its layer.
+// A square of the far-zoom pyramid or a smaller cascaded tier, from a tile's copy in a larger tier: each texel is the
+// plain mean of the (parent px / child px)^2 texels under it. src.w packs (layerPx << 1) | border (0 for pyramid, 1 for tier).
 const DOWN_WGSL = `
 struct P { at: vec4u, src: vec4u };
 @group(0) @binding(0) var T: texture_2d_array<f32>;
-@group(0) @binding(1) var<uniform> U: array<P, 16>;
+@group(0) @binding(1) var<storage, read> U: array<P>;
 struct V { @builtin(position) pos: vec4f, @location(0) @interpolate(flat) k: u32 };
-@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) k: u32) -> V {
-  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
-  return V(vec4f(p * 2.0 - 1.0, 0.0, 1.0), k);
+@vertex fn vsq(@builtin(vertex_index) i: u32, @builtin(instance_index) k: u32) -> V {
+  let p = U[k]; let b = p.src.w & 1u; let step = f32(p.at.z + 2u * b);
+  let q = vec2f(p.at.xy) + vec2f(f32(i & 1u), f32(i >> 1u)) * step;
+  let inv = 2.0 / f32(p.src.w >> 1u);
+  return V(vec4f(q.x * inv - 1.0, 1.0 - q.y * inv, 0.0, 1.0), k);
 }
 @fragment fn fs(v: V) -> @location(0) vec4f {
-  let p = U[v.k]; let f = p.at.w;
-  let t = vec2u(clamp(vec2i(v.pos.xy) - vec2i(p.at.xy), vec2i(0), vec2i(i32(p.at.z) - 1))) * f + p.src.xy;
+  let p = U[v.k]; let f = p.at.w; let b = i32(p.src.w & 1u);
+  let t = vec2u(clamp(vec2i(v.pos.xy) - vec2i(p.at.xy) - b, vec2i(0), vec2i(i32(p.at.z) - 1))) * f + p.src.xy;
   var c = vec4f(0.0);
   for (var j = 0u; j < f; j++) { for (var i = 0u; i < f; i++) { c += textureLoad(T, t + vec2u(i, j), p.src.z, 0); } }
   return c / f32(f * f);
@@ -793,12 +887,27 @@ export function createTiles(device) {
   const module = device.createShaderModule({ code: STORE_WGSL });
   const pipe = device.createRenderPipeline({
     layout: 'auto',
-    vertex: { module, entryPoint: 'vs' },
+    primitive: { topology: 'triangle-strip' },
+    vertex: { module, entryPoint: 'vsq' },
     fragment: { module, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] },
   });
+  let down = null;
+  function ensureDown() {
+    if (down) return;
+    const m = device.createShaderModule({ code: DOWN_WGSL });
+    down = device.createRenderPipeline({
+      layout: 'auto',
+      primitive: { topology: 'triangle-strip' },
+      vertex: { module: m, entryPoint: 'vsq' },
+      fragment: { module: m, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] },
+    });
+  }
   const MAXT = 16,
-    par = new Uint32Array(8 * MAXT),
-    uni = device.createBuffer({ size: par.byteLength, usage: 0x48 }); // UNIFORM | COPY_DST
+    BATCH_MAXT = 4096,
+    par = new Uint32Array(8 * BATCH_MAXT),
+    uni = device.createBuffer({ size: 8 * BATCH_MAXT * 4, usage: 0x88 }), // STORAGE | COPY_DST
+    encUsed = new WeakMap(); // per command encoder: slots of uni already written in this submit
+  let activeBatch = null;
   const binds = new WeakMap(); // per source buffer, so a destroyed network's go with it
   function bindFor(buffer) {
     let b = binds.get(buffer);
@@ -823,63 +932,205 @@ export function createTiles(device) {
     if (typeof targets !== 'function') few(targets);
     // a slot is written only while it is still its target's own take's: a slot taken again since is another tile's
     const mine = (t) => !t.tier.dead && t.tier.owns(t.slot, t.gen);
-    return {
-      encode(enc, srcs, stamp) {
-        // not to a tier or pyramid that has been made again, nor to a pyramid page that is no longer its block's, nor to
-        // one whose tile's own copy is not written here
-        const all = !live() ? [] : typeof targets === 'function' ? few(targets()) : targets;
-        const ts = all.filter((t) => (t.from ? !t.tier.dead && mine(t.from) && t.held() : mine(t)));
-        if (!ts.length) return false;
-        // each target's square and parameters: a tier's slot with its border, from the image buffer; or a square of a
-        // pyramid (rect), from the tile's copy in a tier (from), which an earlier target here has just written
-        const rects = ts.map((t, k) => {
-          if (t.from) {
-            const q = slotRect(t.from.tier.shape, t.from.slot),
-              r = t.rect;
-            par.set(
-              [r.x, r.y, r.size, t.from.tier.shape.px / r.size, q.x + 1, q.y + 1, q.layer, 0],
-              8 * k,
-            );
-            return r;
-          }
-          const q = slotRect(t.tier.shape, t.slot),
-            s = srcs[t.src],
-            px = t.tier.shape.px;
-          par.set([q.x, q.y, px, s.w / px, s.off || 0, s.w, 1, 0], 8 * k);
-          return { view: t.tier.layer(q.layer), x: q.x, y: q.y, size: t.tier.shape.step };
-        });
-        device.queue.writeBuffer(uni, 0, par, 0, 8 * ts.length);
-        ts.forEach((t, k) => {
-          const r = rects[k],
-            first = k === 0,
-            last = k === ts.length - 1;
-          const pass = enc.beginRenderPass({
-            colorAttachments: [{ view: r.view, loadOp: 'load', storeOp: 'store' }],
-            ...(stamp && (first || last)
-              ? {
-                  timestampWrites: {
-                    querySet: stamp.querySet,
-                    ...(first ? { beginningOfPassWriteIndex: stamp.begin } : {}),
-                    ...(last ? { endOfPassWriteIndex: stamp.end } : {}),
-                  },
-                }
-              : {}),
-          });
-          if (t.from) {
-            pass.setPipeline(down);
-            pass.setBindGroup(0, bindFrom(t.from.tier));
+    function enqueue(enc, srcs) {
+      // not to a tier or pyramid that has been made again, nor to a pyramid page that is no longer its block's, nor to
+      // one whose tile's own copy is not written here
+      const all = !live() ? [] : typeof targets === 'function' ? few(targets()) : targets;
+      const ts = all.filter((t) => (t.from ? !t.tier.dead && mine(t.from) && t.held() : mine(t)));
+      if (!ts.length) return false;
+      // Coalesced instanced batch store with mip-cascade: queues draws per (px level, view) and flushes in strictly
+      // descending px order (256 -> 128 -> 64 -> 32 -> 16 -> 8 -> pyramid), issuing one instanced quad draw per
+      // (view, bindGroup) run instead of per-tile viewport/scissor/draw loops.
+      const used = encUsed.get(enc) || 0;
+      if (used + activeBatch.count + ts.length > BATCH_MAXT)
+        throw new Error(
+          `too many store targets in one submit (${used + activeBatch.count + ts.length} > ${BATCH_MAXT})`,
+        );
+      const bySrc = new Map();
+      for (let k = 0; k < ts.length; k++) {
+        const t = ts[k];
+        if (t.from) continue;
+        let arr = bySrc.get(t.src);
+        if (!arr) bySrc.set(t.src, (arr = []));
+        arr.push(t);
+      }
+      const addDraw = (levelPx, view, isDown, bgKey, u8) => {
+        activeBatch.count++;
+        let lvl = activeBatch.levels.get(levelPx);
+        if (!lvl) activeBatch.levels.set(levelPx, (lvl = new Map()));
+        let list = lvl.get(view);
+        if (!list) lvl.set(view, (list = []));
+        list.push({ isDown, bgKey, u8 });
+      };
+      for (const [srcIdx, arr] of bySrc) {
+        arr.sort((a, b) => b.tier.shape.px - a.tier.shape.px);
+        const s = srcs[srcIdx];
+        let prev = null;
+        for (let m = 0; m < arr.length; m++) {
+          const t = arr[m],
+            q = slotRect(t.tier.shape, t.slot),
+            px = t.tier.shape.px,
+            view = t.tier.layer(q.layer);
+          if (prev && prev.tier.shape.px > px && prev.tier.shape.px % px === 0) {
+            const pq = slotRect(prev.tier.shape, prev.slot);
+            addDraw(px, view, true, prev.tier, [
+              q.x,
+              q.y,
+              px,
+              prev.tier.shape.px / px,
+              pq.x + 1,
+              pq.y + 1,
+              pq.layer,
+              (t.tier.shape.side << 1) | 1,
+            ]);
           } else {
-            pass.setPipeline(pipe);
-            pass.setBindGroup(0, bindFor(srcs[t.src].buffer));
+            addDraw(px, view, false, s.buffer, [
+              q.x,
+              q.y,
+              px,
+              s.w / px,
+              s.off || 0,
+              s.w,
+              1,
+              t.tier.shape.side,
+            ]);
           }
-          pass.setViewport(r.x, r.y, r.size, r.size, 0, 1);
-          pass.setScissorRect(r.x, r.y, r.size, r.size);
-          pass.draw(3, 1, 0, k);
-          pass.end();
-        });
-        return true;
+          prev = t;
+        }
+      }
+      for (let k = 0; k < ts.length; k++) {
+        const t = ts[k];
+        if (!t.from) continue;
+        const q = slotRect(t.from.tier.shape, t.from.slot),
+          r = t.rect;
+        addDraw(0, r.view, true, t.from.tier, [
+          r.x,
+          r.y,
+          r.size,
+          t.from.tier.shape.px / r.size,
+          q.x + 1,
+          q.y + 1,
+          q.layer,
+          (4 * PAGE) << 1,
+        ]);
+      }
+      return true;
+    }
+    return {
+      live,
+      encode(enc, srcs, stamp) {
+        if (activeBatch && activeBatch.enc === enc) return enqueue(enc, srcs);
+        let stored = false;
+        batch(
+          enc,
+          () => {
+            stored = enqueue(enc, srcs);
+          },
+          stamp,
+        );
+        return stored;
       },
     };
+  }
+  // Defers a slot-commit callback until batch() has successfully encoded every render pass (or runs immediately if
+  // called outside batch()), guaranteeing atomic commits if a later tile throws during encode.
+  function defer(fn) {
+    if (activeBatch) activeBatch.commits.push(fn);
+    else fn();
+  }
+  // Runs fn() while coalescing every sink.encode(enc, ...) call into one uniform upload and one instanced render pass
+  // per (mip px level, texture layer) in strictly descending px order (tier writes -> mip cascade -> pyramid).
+  // -> whether any target was encoded.
+  function batch(enc, fn, stamp) {
+    const prev = activeBatch;
+    const q = {
+      enc,
+      count: 0,
+      levels: new Map(),
+      commits: [],
+    };
+    activeBatch = q;
+    try {
+      fn();
+    } finally {
+      activeBatch = prev;
+    }
+    if (!q.count) {
+      for (let ci = 0; ci < q.commits.length; ci++) q.commits[ci]();
+      return false;
+    }
+    const base = encUsed.get(enc) || 0;
+    const st = typeof stamp === 'function' ? stamp() : stamp;
+    const sortedPx = [...q.levels.keys()].sort((a, b) => b - a);
+    const passes = [];
+    let writeSlot = 0;
+    for (const px of sortedPx) {
+      for (const [view, draws] of q.levels.get(px)) {
+        // Group contiguous runs by (isDown, bgKey) so each (view, bindGroup) becomes 1 instanced draw(4, count)
+        const runs = [new Map(), new Map()];
+        for (let di = 0; di < draws.length; di++) {
+          const d = draws[di],
+            byBg = runs[d.isDown ? 1 : 0];
+          let grp = byBg.get(d.bgKey);
+          if (!grp) byBg.set(d.bgKey, (grp = []));
+          grp.push(d.u8);
+        }
+        const passRuns = [];
+        for (let rk = 0; rk < 2; rk++) {
+          const byBg = runs[rk];
+          if (!byBg.size) continue;
+          const isDown = rk === 1;
+          if (isDown) ensureDown();
+          for (const [bgKey, u8s] of byBg) {
+            const firstIdx = base + writeSlot;
+            for (let i = 0; i < u8s.length; i++) {
+              par.set(u8s[i], 8 * writeSlot);
+              writeSlot++;
+            }
+            passRuns.push({
+              isDown,
+              bg: isDown ? bindFrom(bgKey) : bindFor(bgKey),
+              firstIdx,
+              count: u8s.length,
+            });
+          }
+        }
+        passes.push({ view, passRuns });
+      }
+    }
+    encUsed.set(enc, base + writeSlot);
+    device.queue.writeBuffer(uni, base * 32, par, 0, 8 * writeSlot);
+    for (let pi = 0; pi < passes.length; pi++) {
+      const { view, passRuns } = passes[pi],
+        wBegin = st && pi === 0 && st.begin != null,
+        wEnd = st && pi === passes.length - 1 && st.end != null;
+      const pass = enc.beginRenderPass({
+        colorAttachments: [{ view, loadOp: 'load', storeOp: 'store' }],
+        ...(wBegin || wEnd
+          ? {
+              timestampWrites: {
+                querySet: st.querySet,
+                ...(wBegin ? { beginningOfPassWriteIndex: st.begin } : {}),
+                ...(wEnd ? { endOfPassWriteIndex: st.end } : {}),
+              },
+            }
+          : {}),
+      });
+      let lastPipe = null;
+      for (let ri = 0; ri < passRuns.length; ri++) {
+        const r = passRuns[ri],
+          pl = r.isDown ? down : pipe;
+        if (pl !== lastPipe) {
+          pass.setPipeline(pl);
+          lastPipe = pl;
+        }
+        pass.setBindGroup(0, r.bg);
+        pass.draw(4, r.count, 0, r.firstIdx);
+      }
+      pass.end();
+    }
+    for (let ci = 0; ci < q.commits.length; ci++) q.commits[ci]();
+    return true;
   }
 
   // A canvas shown straight from an image buffer (the path window, the generator page's full-decoder overlay): a sink
@@ -897,8 +1148,8 @@ export function createTiles(device) {
       fragment: { module, entryPoint: 'fs', targets: [{ format }] },
     });
     const p = new Uint32Array(8),
-      u = device.createBuffer({ size: par.byteLength, usage: 0x48 }),
-      bg = new WeakMap(); // UNIFORM | COPY_DST
+      u = device.createBuffer({ size: 32, usage: 0x88 }),
+      bg = new WeakMap(); // STORAGE | COPY_DST
     const pass = (enc, stamp) =>
       enc.beginRenderPass({
         colorAttachments: [
@@ -936,7 +1187,8 @@ export function createTiles(device) {
         }
         p.set([0, 0, px, s.w / px, s.off || 0, s.w, 0, 0]);
         device.queue.writeBuffer(u, 0, p);
-        const r = pass(enc, stamp);
+        const st = typeof stamp === 'function' ? stamp() : stamp;
+        const r = pass(enc, st);
         r.setPipeline(showPipe);
         r.setBindGroup(0, b);
         r.draw(3);
@@ -955,10 +1207,13 @@ export function createTiles(device) {
     const tb = opts.table && tileTable(opts.table.entries, specs.length, opts.table.addr);
     // with a table, a tier's index is its column of it; a tile shown where another's record sits makes that other (the
     // stranger) give up its slots in every tier, as if each ring had evicted it
+    let clearingAll = false;
     const column = (col) => ({
       get: (k) => tb.slotOf(k, col()),
       delete: (k) => tb.hide(k, col()),
-      clear: () => tb.clear(col()),
+      clear: () => {
+        if (!clearingAll) tb.clear(col());
+      },
       set(k, s) {
         const o = opts.table.addr(k)[0] * tb.rec,
           was = S.tiers.map((T, t) => tb.words[o + 2 + t] - 1),
@@ -984,6 +1239,9 @@ export function createTiles(device) {
         index: tb ? column(() => tier.index) : undefined,
         get kept() {
           return S.onScreen;
+        },
+        get dead() {
+          return tier.dead;
         },
         changed: () => {
           S.changed++;
@@ -1025,16 +1283,10 @@ export function createTiles(device) {
       tableBuffer: tb ? device.createBuffer({ size: tb.words.byteLength, usage: 0x88 }) : undefined,
       onScreen: null, // STORAGE | COPY_DST
       syncTable() {
-        for (const r of tb.dirtyRows()) {
-          const n = 512 * tb.rec,
-            a = r * n;
-          device.queue.writeBuffer(
-            S.tableBuffer,
-            a * 4,
-            tb.words,
-            a,
-            Math.min(n, tb.words.length - a),
-          );
+        for (const [start, count] of tb.dirtySpans()) {
+          const a = start * tb.rec,
+            n = count * tb.rec;
+          device.queue.writeBuffer(S.tableBuffer, a * 4, tb.words, a, n);
         }
         tb.clean();
       },
@@ -1047,7 +1299,17 @@ export function createTiles(device) {
         );
       },
       clear() {
-        for (const t of S.tiers) t.clear();
+        if (tb) {
+          clearingAll = true;
+          try {
+            for (const t of S.tiers) t.clear();
+            tb.clear();
+          } finally {
+            clearingAll = false;
+          }
+        } else {
+          for (const t of S.tiers) t.clear();
+        }
       },
       // A window made larger. A tier whose shape changes gets a new texture and loses its slots, so its tiles are made
       // again (they are reproducible, and a slot's place changes with the slot count); a tier whose shape is the same
@@ -1145,7 +1407,6 @@ export function createTiles(device) {
   // written to its squares in the submit that makes it, like its slots: each level is the box mean of the tile's own
   // copy in a tier (DOWN_WGSL), read in a pass after the one that wrote that copy.
   let wipe = null,
-    down = null,
     paint = null;
   const PAINT_MAX = 4 * 4096,
     paintData = new Uint32Array(8 * PAINT_MAX),
@@ -1153,6 +1414,7 @@ export function createTiles(device) {
   let paintBuf = null; // repaint's instances
   const fromBinds = new WeakMap(); // per tier read from, so those of a tier made again go with it
   function bindFrom(tier) {
+    ensureDown();
     let b = fromBinds.get(tier);
     if (!b) {
       b = device.createBindGroup({
@@ -1172,14 +1434,7 @@ export function createTiles(device) {
       vertex: { module, entryPoint: 'vs' },
       fragment: { module, entryPoint: 'fz', targets: [{ format: 'rgba8unorm' }] },
     });
-    if (!down) {
-      const m = device.createShaderModule({ code: DOWN_WGSL });
-      down = device.createRenderPipeline({
-        layout: 'auto',
-        vertex: { module: m, entryPoint: 'vs' },
-        fragment: { module: m, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] },
-      });
-    }
+    ensureDown();
     const make = (n) => {
       const layers = Math.max(1, Math.ceil(n / 16)),
         tex = device.createTexture({
@@ -1268,12 +1523,16 @@ export function createTiles(device) {
       // colouring showing, the store both). One pass per tier read and pyramid layer written, a square an instance.
       // Its instances are one buffer, written here: the caller submits enc before the next repaint.
       repaint(enc, items) {
+        if (X.dead) return;
         const runs = new Map(); // per tier read and layer written: its squares' parameters
         for (const it of items.slice(0, PAINT_MAX / 4)) {
-          wipeFresh(enc, it.cells);
+          if (it.tier.dead) continue;
+          const held = it.cells.filter((c) => c.held());
+          if (!held.length) continue;
+          wipeFresh(enc, held);
           const q = slotRect(it.tier.shape, it.slot),
             px = it.tier.shape.px;
-          for (const c of it.cells) {
+          for (const c of held) {
             const o = pageAt(c.page),
               key = it.tier.index * 1024 + o.layer;
             let r = runs.get(key);
@@ -1498,10 +1757,16 @@ export function createTiles(device) {
         store.syncTable();
         if (!vn) return;
         if (!vpipe) {
+          // Near-view tiles composite over the pyramid fallback drawn first in the same pass, so tiles evicted from
+          // the near store during wide cruises stay seamlessly visible instead of flashing black on zoom-in.
+          const viewBlend = {
+            color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+            alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' },
+          };
           vpipe = device.createRenderPipeline({
             layout: 'auto',
             vertex: { module: mod, entryPoint: 'vv' },
-            fragment: { module: mod, entryPoint: 'fs', targets: [{ format, blend: over }] },
+            fragment: { module: mod, entryPoint: 'fs', targets: [{ format, blend: viewBlend }] },
             primitive: { topology: 'triangle-strip' },
           });
           vbind = null;
@@ -1518,5 +1783,5 @@ export function createTiles(device) {
       },
     };
   }
-  return { store, sink, presenter, pyramid, flat };
+  return { store, sink, batch, defer, presenter, pyramid, flat };
 }

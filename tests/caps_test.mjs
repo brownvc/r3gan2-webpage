@@ -272,29 +272,191 @@ assert.equal(createCaps(phone, adapter(), fakeDevice(4096)).can('glevel8').warn,
 assert.equal(FEATURES.glevel8.label, 'globe level 8');
 assert.equal(createCaps(desktop, adapter(), fakeDevice(4096)).can('glevel8').ok, true);
 
-// crash memory: a marker left by a load that killed the tab is, on the next page start, a record that it didn't fit
+// crash memory: a marker left in this tab (sessionStorage) by a build that killed it is, on its next page start, a
+// record for the browser (localStorage) that it didn't fit
 {
-  const mem = new Map([['r3gan2-loading', 'l']]);
-  Object.defineProperty(globalThis, 'localStorage', {
-    configurable: true,
-    value: {
+  const fake = (entries) => {
+    const mem = new Map(entries);
+    return {
+      mem,
       getItem: (k) => mem.get(k) ?? null,
       setItem: (k, v) => mem.set(k, String(v)),
       removeItem: (k) => mem.delete(k),
-    },
-  });
+    };
+  };
+  const use = (name, value) => Object.defineProperty(globalThis, name, { configurable: true, value });
+  const tab = fake([['r3gan2-loading', 'l']]),
+    all = fake([]);
+  use('sessionStorage', tab);
+  use('localStorage', all);
   const C = await import('../src/caps.js?crash'); // a fresh module: its start reads the marker
-  assert.equal(mem.has('r3gan2-loading'), false);
+  assert.equal(tab.mem.has('r3gan2-loading'), false);
   assert.equal(C.noFit('l'), true);
   const c = C.createCaps(desktop, adapter(), fakeDevice(4096));
   assert.deepEqual(c.can('l'), { ok: false, why: 'didn’t fit here last time', nofit: true });
   C.loading('m');
+  assert.equal(tab.mem.get('r3gan2-loading'), 'm'); // the marker is the tab's
+  assert.equal(all.mem.has('r3gan2-loading'), false);
+  C.loaded('s'); // another item's end leaves it
+  assert.equal(tab.mem.get('r3gan2-loading'), 'm');
   C.loaded('m');
-  assert.equal(mem.has('r3gan2-loading'), false); // loaded: no record
+  assert.equal(tab.mem.has('r3gan2-loading'), false); // loaded: no record
+  assert.equal(C.noFit('m'), false);
   C.tryAgain('l');
   assert.equal(C.noFit('l'), false);
+
+  // another tab's load (the earlier marker, shared through localStorage) is never blamed, nor its old records read
+  const tab2 = fake([]),
+    all2 = fake([
+      ['r3gan2-loading', 's'],
+      ['r3gan2-nofit-m', '1'],
+    ]);
+  use('sessionStorage', tab2);
+  use('localStorage', all2);
+  const C2 = await import('../src/caps.js?other-tab');
+  assert.equal(C2.noFit('s'), false);
+  assert.equal(C2.noFit('m'), false);
+  assert.equal(all2.mem.has('r3gan2-loading'), false); // the old marker is cleared
+
+  // a hidden tab marks nothing (it may be discarded at any time), and hiding clears the marker
+  let hide = null;
+  use('document', { hidden: false, addEventListener: (ev, f) => (hide = f) });
+  use('addEventListener', () => {});
+  const C3 = await import('../src/caps.js?hidden');
+  C3.loading('l');
+  assert.equal(tab2.mem.get('r3gan2-loading'), 'l');
+  document.hidden = true;
+  hide();
+  assert.equal(tab2.mem.has('r3gan2-loading'), false);
+  C3.loading('l');
+  assert.equal(tab2.mem.has('r3gan2-loading'), false);
+  delete globalThis.document;
+  delete globalThis.addEventListener;
+
+  // batches. A batched build marks the model and 'batch' together; the model's end clears both
+  const tab3 = fake([]),
+    all3 = fake([]);
+  use('sessionStorage', tab3);
+  use('localStorage', all3);
+  const B0 = await import('../src/caps.js?batch0');
+  assert.equal(B0.batchHeld(), false);
+  B0.loading('s', 'batch');
+  assert.equal(tab3.mem.get('r3gan2-loading'), 's batch');
+  B0.loaded('batch'); // not an item of its own
+  assert.equal(tab3.mem.has('r3gan2-loading'), true);
+  B0.loaded('s');
+  assert.equal(tab3.mem.has('r3gan2-loading'), false);
+  // a tab killed in a batched build: the model is blamed (as ever), and the next build is for one tile at a time
+  B0.loading('s', 'batch');
+  const B1 = await import('../src/caps.js?batch1');
+  assert.equal(B1.noFit('s'), true);
+  assert.equal(B1.noFit('batch'), false); // no record of its own in the browser: the hold is this tab's
+  assert.equal(B1.batchHeld(), true);
+  // a tab killed in that one-at-a-time build blames the model alone; the hold stays
+  B1.loading('s');
+  const B2 = await import('../src/caps.js?batch2');
+  assert.equal(B2.batchHeld(), true);
+  // once a one-at-a-time build has succeeded, the build after it may use batches again
+  B2.batchBuilt();
+  assert.equal(B2.batchHeld(), false);
+  const B3 = await import('../src/caps.js?batch3'); // (a reload in between changes nothing)
+  assert.equal(B3.batchHeld(), false);
+  // a second tab killed with batches: off in this tab for good, whatever succeeds after
+  B3.loading('m', 'batch');
+  const B4 = await import('../src/caps.js?batch4');
+  assert.equal(B4.noFit('m'), true);
+  assert.equal(B4.batchHeld(), true);
+  B4.batchBuilt();
+  assert.equal(B4.batchHeld(), true);
+  // another tab (its own sessionStorage) is not held
+  use('sessionStorage', fake([]));
+  const B5 = await import('../src/caps.js?batch5');
+  assert.equal(B5.batchHeld(), false);
+
+  // a batched build that took the whole machine down (the tab's sessionStorage is gone after a restart): the browser's
+  // own marker (localStorage, with its time) holds batches for a day in every tab. A fresh marker is another tab's
+  // build under way, and is left alone; a build that ends clears it; a tab's own crash (the case above) clears it too.
+  const now = Date.now(),
+    tab6 = fake([]),
+    all6 = fake([['r3gan2-batchload', String(now - 120e3)]]);
+  use('sessionStorage', tab6);
+  use('localStorage', all6);
+  const B6 = await import('../src/caps.js?batch6');
+  assert.equal(B6.batchHeld(), true);
+  assert.equal(all6.mem.has('r3gan2-batchload'), false);
+  const until = +all6.mem.get('r3gan2-batchoff');
+  assert.ok(until > now + 23 * 3600e3 && until < now + 25 * 3600e3, `held for a day: ${until - now}`);
+  B6.batchBuilt();
+  assert.equal(B6.batchHeld(), true); // a day, whatever succeeds
+  all6.mem.set('r3gan2-batchoff', String(now - 1));
+  assert.equal(B6.batchHeld(), false); // and then over
+  const all7 = fake([['r3gan2-batchload', String(now - 5e3)]]);
+  use('sessionStorage', fake([]));
+  use('localStorage', all7);
+  const B7 = await import('../src/caps.js?batch7');
+  assert.equal(B7.batchHeld(), false); // another tab building now
+  assert.equal(all7.mem.has('r3gan2-batchload'), true);
+  B7.loading('l', 'batch');
+  assert.ok(+all7.mem.get('r3gan2-batchload') >= now);
+  B7.loaded('l');
+  assert.equal(all7.mem.has('r3gan2-batchload'), false);
+  B7.loading('l');
+  assert.equal(all7.mem.has('r3gan2-batchload'), false); // a build without batches leaves no browser marker
+  B7.loaded('l');
+  const tab8 = fake([['r3gan2-loading', 'm batch']]),
+    all8 = fake([['r3gan2-batchload', String(now - 120e3)]]);
+  use('sessionStorage', tab8);
+  use('localStorage', all8);
+  const B8 = await import('../src/caps.js?batch8');
+  assert.equal(B8.batchHeld(), true);
+  assert.equal(all8.mem.has('r3gan2-batchload'), false);
+  assert.equal(all8.mem.has('r3gan2-batchoff'), false); // the tab's own crash: the tab's hold, not the day's
+
   delete globalThis.localStorage;
+  delete globalThis.sessionStorage;
   assert.equal(C.noFit('l'), false); // no storage: no memory, no error
+  assert.doesNotThrow(() => C.loading('l'));
+  assert.equal(C.batchHeld(), false);
+  assert.doesNotThrow(() => C.batchBuilt());
+}
+
+// error-scope balance: fit() pops both scopes synchronously for sync make() and room() cleans up on throw/fractional sizes
+{
+  let depth = 0,
+    maxDepth = 0;
+  const scopedDev = {
+    limits: { maxBufferSize: 256 * 2 ** 20, maxTextureDimension2D: 8192, maxTextureArrayLayers: 256 },
+    pushErrorScope() {
+      depth++;
+      maxDepth = Math.max(maxDepth, depth);
+    },
+    popErrorScope() {
+      depth--;
+      return Promise.resolve(null);
+    },
+    createBuffer({ size }) {
+      assert.equal(Number.isInteger(size) && size > 0, true, `buffer size ${size}`);
+      return { destroy() {} };
+    },
+  };
+  const c = createCaps(desktop, adapter(), scopedDev, FEATS);
+  const p = c.fit([{ mib: 10, make: () => ({}) }], () => {});
+  assert.equal(depth, 0, 'sync make() pops both error scopes before awaiting');
+  await p;
+  assert.equal(await c.room(0.3), true);
+  assert.equal(depth, 0);
+  // room({ yield: true }): uses <=128 MiB chunks, balances error scope synchronously per chunk, cleans up on OOM
+  const dy = fakeDevice(300),
+    cy = createCaps(desktop, adapter(), dy, FEATS);
+  assert.equal(await cy.room(256, { yield: true }), true);
+  assert.equal(dy.log.made, 2, '256 MiB yielding probe uses two 128 MiB chunks');
+  assert.ok(dy.log.biggest <= 128 * 2 ** 20);
+  assert.equal(dy.log.destroyed, 2);
+  assert.equal(await cy.room(400, { yield: true }), false);
+  assert.equal(dy.log.made, dy.log.destroyed, 'failed yielding probe destroys every chunk');
+  assert.equal(await cy.room(256, { yield: true }), true);
+  assert.equal(await c.room(300, { yield: true }), true);
+  assert.equal(depth, 0, 'yielding room() leaves zero open error scopes');
 }
 
 console.log('caps.js: all checks passed');

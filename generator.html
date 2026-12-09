@@ -11,12 +11,19 @@
     <link rel="stylesheet" href="https://visual.cs.brown.edu/projects/shared/project.css" />
     <script>
       (function () {
-        var t;
-        try {
-          t = localStorage.getItem('theme');
-        } catch (e) {}
-        var dark = t === 'dark' || (!t && matchMedia('(prefers-color-scheme: dark)').matches);
-        document.documentElement.setAttribute('data-bs-theme', dark ? 'dark' : 'light');
+        function syncTheme() {
+          var t;
+          try {
+            t = localStorage.getItem('theme');
+          } catch (e) {}
+          var dark = t === 'dark' || (!t && matchMedia('(prefers-color-scheme: dark)').matches);
+          document.documentElement.setAttribute('data-bs-theme', dark ? 'dark' : 'light');
+        }
+        syncTheme();
+        addEventListener('storage', function (e) {
+          if (e.key === 'theme') syncTheme();
+        });
+        matchMedia('(prefers-color-scheme: dark)').addEventListener('change', syncTheme);
       })();
     </script>
     <style id="page-skin">
@@ -153,6 +160,16 @@
         font-weight: 600;
         border-radius: 0 0 6px 6px;
       }
+      #status button {
+        margin-left: 6px;
+        padding: 1px 12px;
+        border: 0;
+        border-radius: 6px;
+        background: #e8b04a;
+        color: #212529;
+        font-weight: 600;
+        cursor: pointer;
+      } /* Retry */
       #status:empty {
         display: none;
       }
@@ -456,10 +473,10 @@
         color: var(--bg);
         font-weight: 600;
       }
-      .seg button:disabled {
+      button:disabled {
         opacity: 0.4;
         cursor: default;
-      } /* e.g. Class tour with the faces model */
+      } /* e.g. Class tour with the faces model; the tools and model buttons while a model loads (setBusy) */
       .nofit {
         opacity: 0.4;
       } /* killed the tab last time here (caps.js); still clickable, to try again */
@@ -750,14 +767,14 @@
             ><button
               class="dbtn"
               data-d="flux2"
-              title="FLUX.2: the full decoder (FP32), shown once the image is still"
+              title="FLUX.2: the full decoder, shown once the image is still"
             >
               FLUX.2
             </button>
           </div>
           <input id="refine" type="checkbox" checked hidden />
           <span id="shared" aria-live="polite"></span>
-          <button id="save" title="Save this image as a PNG">Save image</button>
+          <button id="save" title="Save this image as a PNG" disabled>Save image</button>
           <button
             id="share"
             title="Copy a link to this exact image, with its model, seeds, classes and settings"
@@ -794,8 +811,8 @@
         <div class="film">
           <p class="cap" id="gridinfo"></p>
           <div class="bar" style="margin-bottom: 6px">
-            <button id="grid">Show 16 samples</button>
-            <button id="gridnext">Next 16</button>
+            <button id="grid" disabled>Show 16 samples</button>
+            <button id="gridnext" disabled>Next 16</button>
           </div>
           <div id="gridcells"></div>
         </div>
@@ -932,16 +949,16 @@
               </div>
               <h3>Precision</h3>
               <div class="checks">
-                <label><input id="th16" type="checkbox" checked /> FP16 TAEF2 decoder</label>
+                <label><input id="th16" type="checkbox" checked /> FP16 decoder</label>
                 <label><input id="gh16" type="checkbox" /> FP16 generator (less accurate)</label>
               </div>
             </div>
             <h3>Tools</h3>
             <div class="tools">
-              <button id="check" class="plain">Check</button
+              <button id="check" class="plain" disabled>Check</button
               ><span>Compare with PyTorch output</span>
-              <button id="bench" class="plain">Benchmark</button><span>Time this model</span>
-              <button id="report" class="plain">Speed report</button
+              <button id="bench" class="plain" disabled>Benchmark</button><span>Time this model</span>
+              <button id="report" class="plain" disabled>Speed report</button
               ><span>Time all models, FP32 and FP16. Asks before downloading.</span>
             </div>
             <div class="logbox">
@@ -1080,7 +1097,7 @@
       });
     </script>
     <script type="module">
-      import { createFastGAN } from './src/fastgan.js?v=20261205a';
+      import { createFastGAN } from './src/fastgan.js?v=20261208h';
       import { DATA } from './src/config.js';
       import {
         cachedBytes as stored,
@@ -1094,10 +1111,11 @@
         cachedJSON,
         f16Why,
         explainOff,
-      } from './src/lab.js?v=20261205a';
-      import { loading, loaded, noFit, tryAgain, NOFIT_WHY, WARN_WHY } from './src/caps.js?v=20261205a';
-      import { createFlux2Decoder } from './src/flux2dec.js?v=20261205a';
-      import { createTiles } from './src/tiles.js?v=20261202a';
+        sentence,
+      } from './src/lab.js?v=20261208h';
+      import { loading, loaded, noFit, tryAgain, NOFIT_WHY, WARN_WHY } from './src/caps.js?v=20261208a';
+      import { createFlux2Decoder } from './src/flux2dec.js?v=20261208h';
+      import { createTiles } from './src/tiles.js?v=20261207o';
       const data = (f) => DATA + f; // weights, embeddings, test vectors, decoder
       // A line in the log; it scrolls to the bottom unless the reader has scrolled up.
       const log = (s) => {
@@ -1142,15 +1160,10 @@
         }
         return out;
       }
-      // NHWC (pixels x channels) <-> NCHW
+      // NHWC (pixels x channels) -> NCHW
       const toNCHW = (a, P, C) => {
         const o = new Float32Array(P * C);
         for (let p = 0; p < P; p++) for (let c = 0; c < C; c++) o[c * P + p] = a[p * C + c];
-        return o;
-      };
-      const toNHWC = (a, P, C) => {
-        const o = new Float32Array(P * C);
-        for (let p = 0; p < P; p++) for (let c = 0; c < C; c++) o[p * C + c] = a[c * P + p];
         return o;
       };
 
@@ -1166,6 +1179,7 @@
         const Q = new URLSearchParams(location.search);
         let adapter,
           device,
+          gpuReady = false,
           hasF16 = false,
           profile = false;
         let gpuP = null;
@@ -1181,6 +1195,7 @@
             return false;
           }
           const noF16 = f16Why(adapter); // lab.js: '' where FP16 runs, else why not (Firefox gets FP32 everywhere)
+          gpuReady = true;
           hasF16 = !noF16;
           profile = Q.has('profile') && adapter.features.has('timestamp-query');
           // timestamp-query also lets createFastGAN time its grouped-conv tilings on the GPU (gconvTune)
@@ -1202,10 +1217,12 @@
             `GPU: ${gpuLabel(adapter.info || {})}. FP16 ${hasF16 ? 'supported' : 'not supported'}.`,
           );
           if (!hasF16) {
-            $('th16').checked = $('gh16').checked = false;
-            $('th16').disabled = $('gh16').disabled = true;
+            tHalf = false;
+            $('gh16').checked = false;
+            $('gh16').disabled = true;
             for (const id of ['th16', 'gh16']) explainOff($(id), noF16);
           }
+          syncDecPrecUI();
           return true;
         }
         // Inside the project page, the frame's own view of whether it is on screen: off screen, nothing starts or runs.
@@ -1225,10 +1242,20 @@
               }
             }, 100);
           });
+        // FP16 decoders: the #th16 box, on by default where FP16 runs, for TAEF2 and the full FLUX.2 decoder alike
+        // (flux2dec.js: half; checked against PyTorch on 8 Dec 2026: at most 2 of 255 levels, tests/flux2dec_check.py).
+        let tHalf = true;
+        const syncDecPrecUI = () => {
+          const allow = !gpuReady || hasF16;
+          $('th16').checked = allow && tHalf;
+          $('th16').disabled = gpuReady && !hasF16;
+        };
+        $('walk').checked = false;
         $('gh16').checked = true;
         $('full').checked = false; // Chrome restores checkbox state on reload; FP16 generator by default where supported
         // The 200 MB FP32 decoder: never blocked; warned on a small device, greyed once it killed the tab (caps.js)
         const decWhy = noFit('flux2') ? NOFIT_WHY : SMALL_DEVICE ? WARN_WHY : '';
+        $('th16').checked = tHalf;
         if (decWhy) {
           $('full').parentElement.title = `The full FLUX.2 decoder ${decWhy}`;
           $('full').parentElement.classList.toggle('nofit', noFit('flux2'));
@@ -1264,11 +1291,25 @@
         const get = (f) =>
           fetch(f).then((r) => (r.ok ? r : Promise.reject(new Error(`${f}: ${r.status}`))));
         // Large downloads report progress in the status line under the image; storage as lab.js (shared with the map).
-        const status = (s) => {
+        // retry: a Retry button after the message, for a failure that a click can try again
+        const status = (s, retry) => {
           $('status').textContent = s;
+          if (!retry) return;
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.textContent = 'Retry';
+          b.onclick = () => {
+            status('');
+            retry();
+          };
+          $('status').append(' ', b);
         };
-        // weights as they arrive, uploaded to the GPU as they come (never whole in memory)
-        const chunks = (name, what) => cachedChunks(name, status, { what, log });
+        // weights as they arrive, uploaded to the GPU as they come (never whole in memory). item: what crash memory
+        // (caps.js) calls it, marked once its last byte is here: the rest of its build, not the download
+        const chunks = async function* (name, what, item) {
+          yield* cachedChunks(name, status, { what, log });
+          loading(item);
+        };
         // a model's small files through browser storage too, so a stored model loads with no connection
         const f32 = (f) => stored(f).then((b) => new Float32Array(b));
         const names = await get('data/classes.json').then((r) => r.json());
@@ -1289,7 +1330,11 @@
           // src(): the weights for one build; not kept, so a rebuild (another precision, or this model again after a
           // failed switch) reads them again from browser storage
           const src = () =>
-            chunks(data(d.wfile + '.bin'), `weights (${d.label}${d.ffhq ? '' : ' + TAEF2'}, FP32)`);
+            chunks(
+              data(d.wfile + '.bin'),
+              `weights (${d.label}${d.ffhq ? '' : ' + TAEF2'}, FP32)`,
+              code,
+            );
           const [embed, test] = await Promise.all([
             d.ffhq ? null : f32(data(d.pre + 'embed.bin')),
             f32(data(d.ffhq ? 'ffhq_test.bin' : d.pre + 'test.bin')),
@@ -1309,36 +1354,64 @@
         const label = () =>
           Mdl.ffhq
             ? 'FFHQ generator FP32'
-            : `${Mdl.size} generator ${$('gh16').checked ? 'FP16' : 'FP32'}, ${$('full').checked ? `full FLUX.2 decoder (WGSL FP32)` : `TAEF2 ${$('th16').checked ? 'FP16' : 'FP32'}`}`;
+            : `${Mdl.size} generator ${$('gh16').checked ? 'FP16' : 'FP32'}, ${$('full').checked ? `full FLUX.2 decoder (WGSL ${tHalf && hasF16 ? 'FP16' : 'FP32'})` : `TAEF2 ${tHalf && hasF16 ? 'FP16' : 'FP32'}`}`;
+        let netP = null; // the build under way
         async function getNet() {
-          // one WGSL network per precision setting, built on first use
-          const half = !Mdl.ffhq && $('th16').checked,
+          // One WGSL network per precision setting, built on first use. One build at a time: two frames can be in flight,
+          // and each would build its own (twice the GPU memory, one never freed), so a caller that comes during a build
+          // waits for it, then looks again.
+          while (netP) await netP.catch(() => {});
+          const half = !Mdl.ffhq && hasF16 && tHalf,
             gHalf = !Mdl.ffhq && $('gh16').checked,
             key = `${half}${gHalf}`;
           if (!Mdl.nets[key]) {
-            for (const k in Mdl.nets) {
-              Mdl.nets[k].net.destroy();
-              delete Mdl.nets[k];
-            } // one network at a time: each holds its own copy of the weights
-            const t0 = performance.now();
-            const net = await scoped(
-              device,
-              Mdl.label,
-              () => createFastGAN(device, Mdl.man, Mdl.src(), { half, gHalf }),
-              (n) => n.destroy(),
-            );
-            Mdl.nets[key] = { net, draw: net.attach($('cv')) };
-            log(
-              `${Mdl.label}: built ${net.ops.length} dispatches in ${(performance.now() - t0).toFixed(0)} ms`,
-            );
-            const t1 = performance.now(); // grouped-conv tilings: from localStorage at once, or timed in the background
-            net.tuned.then(
-              () =>
-                net.tiling &&
-                log(
-                  `${Mdl.label}: grouped convs ${net.tiling} (after ${(performance.now() - t1).toFixed(0)} ms)`,
-                ),
-            );
+            netP = (async () => {
+              const oldTuned = [];
+              for (const k in Mdl.nets) {
+                oldTuned.push(Mdl.nets[k].net.tuned);
+                Mdl.nets[k].net.destroy();
+                delete Mdl.nets[k];
+              } // one network at a time: each holds its own copy of the weights
+              // (its grouped-conv timing, if still running, ends first: its GPU errors are not the new build's)
+              if (oldTuned.length) await Promise.allSettled(oldTuned);
+              const t0 = performance.now(),
+                code = Mdl.code;
+              let net;
+              try {
+                net = await scoped(
+                  device,
+                  Mdl.label,
+                  () => createFastGAN(device, Mdl.man, Mdl.src(), { half, gHalf }),
+                  (n) => n.destroy(),
+                );
+                Mdl.nets[key] = { net, draw: net.attach($('cv')) };
+                // Browsers may compile shaders on first use (Firefox: ~20 s), so one frame is finished off screen before
+                // the build counts as done and its message is cleared.
+                status('Compiling shaders…');
+                net.setInputs(Mdl.tv.z, Mdl.tv.c, Mdl.tv.n);
+                device.queue.submit([net.run().finish()]);
+                await device.queue.onSubmittedWorkDone();
+              } finally {
+                loaded(code); // crash memory (caps.js), marked since the weights were all here (chunks): built and run, or an error
+              }
+              status(''); // also the weights' progress line, which nothing else clears after a precision change
+              log(
+                `${Mdl.label}: built ${net.ops.length} dispatches in ${(performance.now() - t0).toFixed(0)} ms`,
+              );
+              const t1 = performance.now(); // grouped-conv tilings: from localStorage at once, or timed in the background
+              net.tuned.then(
+                () =>
+                  net.tiling &&
+                  log(
+                    `${Mdl.label}: grouped convs ${net.tiling} (after ${(performance.now() - t1).toFixed(0)} ms)`,
+                  ),
+              );
+            })();
+            try {
+              await netP;
+            } finally {
+              netP = null;
+            }
           }
           return Mdl.nets[key];
         }
@@ -1347,50 +1420,63 @@
         // one decode at a time, submitted in slices, so frames keep coming while it runs and a decode nobody wants any more
         // can be dropped. All three ImageNet models share the same latent statistics, so one decoder serves them all.
         let fdec = null,
-          fdecP = null,
+          fdecHalf = null,
           fq = Promise.resolve();
         const fullN = { decodes: 0, cancelled: 0 };
-        const fullHere = () =>
-          (fdecP ??= fullDecoderAt()
-            .then(async (at) => {
-              if (!at) {
-                fdecP = null; // not here, or the server couldn't be asked: the next use asks again
-                return null;
-              }
-              loading('flux2'); // crash memory (caps.js): cleared after its first decode (fullRun), or an error
-              const t0 = performance.now(),
-                man = await cachedJSON(at.base + 'vae_dec.json');
-              const w = chunks(at.base + 'vae_dec.bin', 'full FLUX.2 decoder (FP32)');
-              fdec = await scoped(
-                device,
-                'the full FLUX.2 decoder',
-                () => createFlux2Decoder(device, man, w),
-                (d) => d.destroy(),
-              );
-              log(
-                `built the FLUX.2 decoder (WGSL, ${fdec.gpuMB} MB of GPU memory) in ${(performance.now() - t0).toFixed(0)} ms`,
-              );
-              return fdec;
-            })
-            .catch((e) => {
-              fdecP = null;
-              loaded('flux2');
-              throw e;
-            })); // a later use tries again
-        const fullRun = (go) => {
+        // Build (or rebuild on precision change) fdec; always called inside fullRun so fq serializes build, destroy and run.
+        const fullHere = async () => {
+          const wantHalf = hasF16 && tHalf;
+          if (fdec && fdecHalf === wantHalf) return fdec;
+          if (fdec) {
+            fdec.destroy();
+            fdec = null;
+          }
+          fdecHalf = wantHalf;
+          const at = await fullDecoderAt();
+          if (!at) {
+            fdecHalf = null; // not here, or the server couldn't be asked: the next use asks again
+            return null;
+          }
+          const t0 = performance.now();
+          try {
+            const man = await cachedJSON(at.base + 'vae_dec.json');
+            // (crash memory, caps.js: marked 'flux2' once its last byte is here, see chunks)
+            const w = chunks(
+              at.base + 'vae_dec.bin',
+              `full FLUX.2 decoder (${wantHalf ? 'FP16' : 'FP32'})`,
+              'flux2',
+            );
+            fdec = await scoped(
+              device,
+              'the full FLUX.2 decoder',
+              () => createFlux2Decoder(device, man, w, { half: wantHalf }),
+              (d) => d.destroy(),
+            );
+          } catch (e) {
+            fdecHalf = null; // a later use tries again
+            throw e;
+          } finally {
+            loaded('flux2'); // built, and run once (it times itself), or an error: not a crash
+            status(''); // its download progress, which nothing else clears
+          }
+          log(
+            `built the FLUX.2 decoder (WGSL ${fdec.half ? 'FP16' : 'FP32'}, ${fdec.gpuMB} MB of GPU memory) in ${(performance.now() - t0).toFixed(0)} ms`,
+          );
+          return fdec;
+        };
+        const fullRun = (go, count = true) => {
           const r = fq.then(() => {
-            fullN.decodes++;
+            if (count) fullN.decodes++;
             return go();
           });
           fq = r.then(
-            () => loaded('flux2'),
+            () => {},
             (e) => {
-              loaded('flux2');
               if (e.message === 'cancelled') fullN.cancelled++;
             },
           );
           return r;
-        }; // go: the decode, in its turn
+        }; // go: the decode or rebuild, serialized on fq
         // One frame: returns when the image is on the canvas. With the full decoder: the generator, then flux2dec.js.
         // show = false: compute into the image buffer without drawing it (check, benchmark), so the canvas keeps its image.
         async function render(z, c, n, wait = true, show = true) {
@@ -1403,15 +1489,19 @@
             if (wait) await device.queue.onSubmittedWorkDone();
             return net;
           }
-          device.queue.submit([net.run(net.nG).finish()]);
-          const lat = toNCHW(await net.read(net.lat, 32768), 1024, 32);
-          if (!(await fullHere())) throw new Error('the full FLUX.2 decoder is not available here');
-          const image = await fullRun(() => fdec.decode(lat));
-          device.queue.writeBuffer(net.img, 0, toNHWC(image, 65536, 3));
-          const enc = device.createCommandEncoder();
-          if (show) draw(enc);
-          device.queue.submit([enc.finish()]);
-          await device.queue.onSubmittedWorkDone();
+          await fullRun(async () => {
+            const dec = await fullHere();
+            if (!dec) throw new Error('the full FLUX.2 decoder is not available here');
+            device.queue.submit([net.run(net.nG).finish()]);
+            return dec.run({
+              head: (e) => e.copyBufferToBuffer(net.lat, 0, dec.latent, 0, 131072),
+              tail: (e) => {
+                e.copyBufferToBuffer(dec.image, 0, net.img, 0, 65536 * 3 * 4);
+                if (show) draw(e);
+              },
+            });
+          });
+          if (wait) await device.queue.onSubmittedWorkDone();
           return net;
         }
 
@@ -1453,24 +1543,30 @@
               size: 16 * n,
               usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
             });
-            const sum = {};
-            for (let rep = 0; rep < 5; rep++) {
-              const enc = net.run(n, qs);
-              enc.resolveQuerySet(qs, 0, 2 * n, rb, 0);
-              device.queue.submit([enc.finish()]);
-              const t = new BigInt64Array((await net.read(rb, 4 * n)).buffer);
-              net.ops.forEach(
-                (op, k) =>
-                  (sum[op.kind] = (sum[op.kind] || 0) + Number(t[2 * k + 1] - t[2 * k]) / 1e6 / 5),
+            try {
+              const sum = {};
+              for (let rep = 0; rep < 5; rep++) {
+                const enc = net.run(n, qs);
+                enc.resolveQuerySet(qs, 0, 2 * n, rb, 0);
+                device.queue.submit([enc.finish()]);
+                const t = new BigUint64Array((await net.read(rb, 4 * n)).buffer);
+                net.ops.forEach(
+                  (op, k) =>
+                    (sum[op.kind] =
+                      (sum[op.kind] || 0) + Number(t[2 * k + 1] - t[2 * k]) / 1e6 / 5),
+                );
+              }
+              log(
+                'GPU time per frame by kernel (ms):\n' +
+                  Object.entries(sum)
+                    .sort((a, b) => b[1] - a[1])
+                    .map(([k, v]) => `  ${v.toFixed(2).padStart(7)}  ${k}`)
+                    .join('\n'),
               );
+            } finally {
+              qs.destroy();
+              rb.destroy();
             }
-            log(
-              'GPU time per frame by kernel (ms):\n' +
-                Object.entries(sum)
-                  .sort((a, b) => b[1] - a[1])
-                  .map(([k, v]) => `  ${v.toFixed(2).padStart(7)}  ${k}`)
-                  .join('\n'),
-            );
           }
         }
 
@@ -1518,50 +1614,61 @@
             )
           )
             todo = todo.filter((c) => have.has(c) && !risky.includes(c));
-          const was = Mdl.code,
-            ids = ['th16', 'gh16', 'full'],
-            keep = ids.map((id) => $(id).checked);
-          $('th16').checked = hasF16;
+          const was = Mdl ? Mdl.code : code,
+            keep = [tHalf, $('gh16').checked, $('full').checked];
+          tHalf = hasF16;
           $('gh16').checked = false;
           $('full').checked = false;
+          syncDecPrecUI();
           const out = [],
             out16 = []; // FP32 and FP16 generator; FFHQ has no FP16 path
-          for (const code of all) {
-            const name = nm(code);
-            if (!todo.includes(code)) {
-              out.push(noFit(code) ? `${name} didn’t fit last time` : `${name} not timed`);
-              continue;
+          try {
+            for (const code of all) {
+              const name = nm(code);
+              if (!todo.includes(code)) {
+                out.push(noFit(code) ? `${name} didn’t fit last time` : `${name} not timed`);
+                continue;
+              }
+              $('gh16').checked = false; // (the switch builds the FP32 generator, the first round's)
+              if (Mdl.code !== code) await switchModel(code);
+              if (Mdl.code !== code) {
+                out.push(`${name} failed`);
+                continue;
+              }
+              // Three rounds, alternating the order so slow drift (GPU clocks, heat) affects both precisions alike; report the median.
+              const modes = Mdl.ffhq || !hasF16 ? [false] : [false, true],
+                got = { false: [], true: [] };
+              await exclusive(async () => {
+                for (let r = 0; r < 3; r++)
+                  for (const half of r % 2 ? [...modes].reverse() : modes) {
+                    $('gh16').checked = half;
+                    status(
+                      `Timing ${MODELS[code].label}, ${half ? 'FP16' : 'FP32'}, round ${r + 1} of 3…`,
+                    );
+                    got[half].push(await throughput());
+                  }
+                status('');
+              });
+              for (const half of modes) {
+                log(
+                  `${MODELS[code].label} ${half ? 'FP16' : 'FP32'}: ${got[half].map((v) => v.toFixed(1)).join(', ')} images/s`,
+                );
+                // an error cut the rounds short (exclusive says what): no median of fewer than three
+                (half ? out16 : out).push(
+                  got[half].length === 3 ? `${name} ${median(got[half]).toFixed(1)}` : `${name} failed`,
+                );
+              }
             }
-            if (Mdl.code !== code) await switchModel(code);
-            if (Mdl.code !== code) {
-              out.push(`${name} failed`);
-              continue;
-            }
-            // Three rounds, alternating the order so slow drift (GPU clocks, heat) affects both precisions alike; report the median.
-            const modes = Mdl.ffhq || !hasF16 ? [false] : [false, true],
-              got = { false: [], true: [] };
-            await exclusive(async () => {
-              for (let r = 0; r < 3; r++)
-                for (const half of r % 2 ? [...modes].reverse() : modes) {
-                  $('gh16').checked = half;
-                  status(
-                    `Timing ${MODELS[code].label}, ${half ? 'FP16' : 'FP32'}, round ${r + 1} of 3…`,
-                  );
-                  got[half].push(await throughput());
-                }
-              status('');
-            });
-            for (const half of modes) {
-              log(
-                `${MODELS[code].label} ${half ? 'FP16' : 'FP32'}: ${got[half].map((v) => v.toFixed(1)).join(', ')} images/s`,
-              );
-              (half ? out16 : out).push(`${name} ${median(got[half]).toFixed(1)}`);
-            }
+          } finally {
+            // whatever happened: the reader's settings and model back
+            [tHalf, $('gh16').checked, $('full').checked] = keep;
+            syncDecPrecUI();
+            if (Mdl.code !== was) await switchModel(was);
           }
-          ids.forEach((id, k) => ($(id).checked = keep[k]));
-          if (Mdl.code !== was) await switchModel(was);
           const i = adapter.info || {},
-            ua = navigator.userAgent.match(/(Edg|Firefox|Chrome|Version)\/(\d+)/);
+            ua =
+              navigator.userAgent.match(/(Edg)\/(\d+)/) ||
+              navigator.userAgent.match(/(Firefox|Chrome|Version)\/(\d+)/);
           const browser = ua
             ? `${{ Edg: 'Edge', Version: 'Safari' }[ua[1]] || ua[1]} ${ua[2]}`
             : navigator.userAgent;
@@ -1654,6 +1761,7 @@
             applied.t = t;
             $('t').value = t;
             eases.delete('t');
+            drawGhosts();
             syncClassText();
           }
           if ($('walkmode').value === 'loop') {
@@ -1672,7 +1780,9 @@
           for (let i = 0; i < Z; i++) u[i] = cur[i] / Rz;
           for (let i = 0; i < Z; i++)
             vel[i] +=
-              k * Math.sqrt(-2 * Math.log(Math.random())) * Math.cos(2 * Math.PI * Math.random());
+              k *
+              Math.sqrt(-2 * Math.log(1 - Math.random())) *
+              Math.cos(2 * Math.PI * Math.random());
           const d = dot(vel, u);
           for (let i = 0; i < Z; i++) vel[i] -= d * u[i];
           unit(vel);
@@ -1686,8 +1796,11 @@
           }
         }
         let noiseGen = 0; // changes with every new noise array (seed, truncation or model)
-        let refineDead = false; // the full FLUX.2 decoder failed to start here (see refineFailed)
+        let decoderOK = true,
+          refineDead = false, // the full FLUX.2 decoder failed here, until FLUX.2 is clicked again (see refineFailed)
+          curSig = null;
         const drawNoise = () => {
+          if (!Mdl) return;
           noise = tgauss(Mdl.N, noiseSeed, thr('tn'));
           noiseGen++;
         };
@@ -1726,8 +1839,11 @@
             .replace(/=+$/, '');
         const unb64u = (s) =>
           Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), (ch) => ch.charCodeAt(0));
-        const framed = window.top !== window,
-          hist = framed ? top.history : history; // inside the project page (index.html)
+        let framed = false;
+        try {
+          framed = window.top !== window && !!window.top.location.origin;
+        } catch {}
+        const hist = framed ? top.history : history; // inside the project page (index.html)
         // There, the page's address follows the generator only once the reader has used it (not on every visit).
         let used = !framed;
         for (const ev of ['pointerdown', 'keydown', 'input'])
@@ -1739,7 +1855,9 @@
             { capture: true, passive: true },
           );
         function stateURL() {
-          const q = new URLSearchParams({ m: Mdl.code, s: seed });
+          const mcode = Mdl ? Mdl.code : code,
+            ffhq = Mdl ? Mdl.ffhq : MODELS[mcode].ffhq;
+          const q = new URLSearchParams({ m: mcode, s: seed });
           if (explicit && typeof Float16Array === 'function')
             q.set('z', b64u(new Uint8Array(Float16Array.from(cur).buffer))); // no Float16Array (Chrome < 135): no z in the link
           else if (theta) q.set('th', (theta % (2 * Math.PI)).toFixed(4));
@@ -1747,7 +1865,7 @@
           if (+$('tz').value < 4) q.set('tz', $('tz').value); // links carry the targets
           if (+$('tn').value < 4) q.set('tn', $('tn').value);
           if (+$('psi').value !== 1) q.set('p', $('psi').value);
-          if (!Mdl.ffhq) {
+          if (!ffhq) {
             q.set('a', $('ca').value);
             q.set('b', $('cb').value);
             if (+$('t').value) q.set('t', $('t').value);
@@ -1758,21 +1876,25 @@
         const randSeed = () => 1 + Math.floor(Math.random() * 999999); // six digits at most: fits the seed boxes
         function applyURL() {
           // inputs from the URL; anything missing keeps its default
-          const num = (k, d) => (Q.has(k) && Number.isFinite(+Q.get(k)) ? +Q.get(k) : d);
+          const num = (k, d) => (Q.has(k) && Number.isFinite(+Q.get(k)) ? +Q.get(k) : d),
+            cls = (k, d) => {
+              const v = Math.floor(num(k, d));
+              return v >= 0 && v < names.length ? v : d;
+            };
           seed = num('s', 587535);
           noiseSeed = num('n', 623867); // no seeds in the link: open on this sample
           $('tz').value = num('tz', 4);
           $('tn').value = num('tn', 4);
           $('psi').value = num('p', 1);
-          $('ca').value = num('a', 207);
-          $('cb').value = num('b', 281);
+          $('ca').value = cls('a', 207);
+          $('cb').value = cls('b', 281);
           $('t').value = num('t', 0);
           for (const k in applied) applied[k] = +$(k).value; // a link opens on its values, without easing
           drawZ();
           if (Q.has('z')) {
             try {
               const z = new Float32Array(new Float16Array(unb64u(Q.get('z')).buffer));
-              if (z.length === Z) {
+              if (z.length === Z && z.every(Number.isFinite) && dot(z, z) > 0) {
                 setPoint(z);
                 explicit = true;
               }
@@ -1817,54 +1939,72 @@
             }
           }
           $('inopts').hidden = !!m.ffhq;
-          $('decseg').style.visibility = m.ffhq || refineDead ? 'hidden' : 'visible'; // FFHQ: no precision options, no FLUX.2 decoder
+          $('decseg').style.visibility = m.ffhq ? 'hidden' : 'visible'; // FFHQ: no precision options, no FLUX.2 decoder
         };
         async function switchModel(code) {
-          busy = true;
+          setBusy(true);
+          curSig = null;
           while (inflight) await new Promise((r) => setTimeout(r, 5));
           const prev = Mdl;
           tryAgain(code); // a model that didn't fit last time loads only on a click: this is one
-          loading(code); // crash memory (caps.js), till one frame is done
           try {
             const m = await loadModel(code);
-            if (prev) for (const k in prev.nets) prev.nets[k].net.destroy(); // free the old model's GPU memory
+            if (prev) {
+              for (const k in prev.nets) prev.nets[k].net.destroy(); // free the old model's GPU memory
+              prev.nets = {}; // gone: if this switch fails, getNet builds them again
+            }
             Mdl = m;
             showModel(m);
             drawNoise();
             status('Preparing the model…');
-            await getNet();
-            // Browsers may compile shaders on first use (Firefox: ~20 s), so finish one frame off screen before clearing the message.
-            status('Compiling shaders…');
-            await render(zNow(), classVec(), noise, true, false);
-            loaded(code);
+            await getNet(); // built, and one frame finished off screen
             status('');
             markSaved();
           } catch (e) {
-            loaded(code); // an error, not a crash
             log('Couldn’t load the model: ' + e);
-            status(`Couldn’t load the model: ${e.message || e}`);
-            if (prev && Mdl !== prev) {
-              // go back to the model that worked; its networks are rebuilt from its weights on demand
+            if (Mdl !== prev) {
+              // go back to the model that worked (none, if this was the first); its networks are built again from its
+              // weights, here, so that the message below is not replaced by their progress line
               for (const k in Mdl.nets) Mdl.nets[k].net.destroy();
               Mdl = prev;
-              showModel(prev);
-              drawNoise();
+              if (prev) {
+                showModel(prev);
+                drawNoise();
+                await getNet().catch(() => {}); // (if that fails too, the frames say so)
+              }
             } else if (prev) setModelUI(prev.code);
+            // what happened, and a button that tries the same model again
+            status(`Couldn’t load ${MODELS[code].label}. ${sentence(e)}`, () => switchModel(code));
           }
-          busy = false;
+          setBusy(false);
           dirty = true;
+          if (Mdl && gotModel) gotModel();
         }
+        // the first model in: the rest of the page starts then (after a failure, by Retry or another model's button)
+        let gotModel = null;
+        const firstModel = new Promise((r) => {
+          gotModel = r;
+        });
 
         // ---- controls ----
+        // busy: a model is loading, or a check, benchmark, grid, save or speed report is running, and nothing else starts.
+        // The buttons that would start something are disabled meanwhile, and the tools while there is no model.
+        const setBusy = (b) => {
+          busy = b;
+          for (const id of ['check', 'bench', 'report', 'grid', 'gridnext', 'save'])
+            $(id).disabled = b || !Mdl;
+          document.querySelectorAll('.mbtn').forEach((el) => (el.disabled = b));
+        };
         const exclusive = async (fn) => {
-          busy = true;
+          setBusy(true);
           while (inflight) await new Promise((r) => setTimeout(r, 5));
           try {
             await fn();
           } catch (e) {
             log('ERROR: ' + e);
+            status(`Couldn’t finish: ${e.message || e}`); // in place of its progress line, which would stay up
           }
-          busy = false;
+          setBusy(false);
           dirty = true;
         };
         // Model buttons show the download size, or "saved" once the weights are in this browser's storage (any version).
@@ -1924,6 +2064,45 @@
           dirty = true;
           markGrid();
         };
+        // ---- Sliders: the thumb is the target, the image follows ----
+        // Moving a slider only sets its target, so the thumb always responds at once. Each rendered frame then moves the
+        // applied value a step along a straight line from where it was to the target, landing on it exactly after
+        // EASE_FRAMES frames; a new movement restarts the line from the current applied value, so nothing queues up. A ghost
+        // dot on the track shows the applied value while it catches up.
+        const EASE_FRAMES = 4,
+          eases = new Map(); // slider id -> { from, k }
+        const ease = (id) => {
+          eases.set(id, { from: applied[id], k: 0 });
+        };
+        const APPLY = { t: () => {}, psi: () => {}, tz: () => applyTz(), tn: () => drawNoise() };
+        function stepEases() {
+          for (const [id, e] of eases) {
+            const to = +$(id).value,
+              done = ++e.k >= EASE_FRAMES;
+            applied[id] = done ? to : e.from + (to - e.from) * (e.k / EASE_FRAMES);
+            APPLY[id]();
+            if (done) eases.delete(id);
+          }
+          drawGhosts();
+        }
+        function drawGhosts() {
+          for (const id of ['t', 'psi', 'tz', 'tn']) {
+            const el = $(id),
+              g = $(id + 'g'),
+              lo = +el.min,
+              hi = +el.max;
+            const show =
+              eases.has(id) &&
+              el.offsetWidth > 0 &&
+              Math.abs(applied[id] - +el.value) > (hi - lo) * 0.005;
+            g.style.display = show ? 'block' : 'none';
+            if (show) {
+              // the thumb centre runs from half a thumb (8 px) in from each end of the track
+              g.style.left = `${el.offsetLeft + 8 + ((applied[id] - lo) / (hi - lo)) * (el.offsetWidth - 16)}px`;
+              g.style.top = `${el.offsetTop + el.offsetHeight / 2}px`;
+            }
+          }
+        }
         $('t').oninput = () => {
           syncClassText();
           ease('t');
@@ -1991,7 +2170,7 @@
           }
         });
         $('save').onclick = () => {
-          if (!busy)
+          if (!busy && Mdl)
             exclusive(async () => {
               // save the image on screen (exact pixels) as a PNG
               // The full FLUX.2 decoder's image, when that is the one showing, is read from the decoder's image buffer (the
@@ -2085,20 +2264,21 @@
                 tryAgain('flux2'); // a click is a fresh try (caps.js)
                 $(id).parentElement.classList.remove('nofit');
               }
-              dirty = true;
+              if (id === 'th16') tHalf = (!gpuReady || hasF16) && $('th16').checked;
+              dirty = true; // the next frame builds the network it needs (getNet: one build at a time)
             }),
         );
         $('check').onclick = () => {
-          if (!busy) exclusive(check);
+          if (!busy && Mdl) exclusive(check);
         };
         $('bench').onclick = () => {
-          if (!busy) exclusive(bench);
+          if (!busy && Mdl) exclusive(bench);
         };
         $('report').onclick = async () => {
           if (busy) return;
           $('report').disabled = true;
           try {
-            if (device || (await startGPU())) await speedReport();
+            await speedReport();
           } catch (e) {
             log('ERROR: ' + e);
           }
@@ -2109,7 +2289,7 @@
           (b) =>
             (b.onclick = () => {
               if (gatePick) gatePick(b.dataset.m);
-              else if (!busy && Mdl && b.dataset.m !== Mdl.code) switchModel(b.dataset.m);
+              else if (!busy && (!Mdl || b.dataset.m !== Mdl.code)) switchModel(b.dataset.m); // (no model: the first one failed)
             }),
         );
         // Paper figure classes: set class A (blend 0), keep z and noise.
@@ -2143,53 +2323,61 @@
               im = fctx.createImageData(256, 256),
               c = classVec(),
               psi = applied.psi;
-            for (let k = 0; k < 16; k++) {
-              const sd = start + k,
-                z = tgauss(Z, sd, thr('tz')).map((v) => psi * v);
-              status(`Making sample ${k + 1} of 16…`);
-              const net = await render(z, c, noise, true, false),
-                px = await net.read(net.img, 196608);
-              for (let i = 0; i < 65536; i++) {
-                im.data[4 * i] = px[3 * i] * 255;
-                im.data[4 * i + 1] = px[3 * i + 1] * 255;
-                im.data[4 * i + 2] = px[3 * i + 2] * 255;
-                im.data[4 * i + 3] = 255;
+            try {
+              for (let k = 0; k < 16; k++) {
+                const sd = start + k,
+                  z = tgauss(Z, sd, thr('tz')).map((v) => psi * v);
+                status(`Making sample ${k + 1} of 16…`);
+                const net = await render(z, c, noise, true, false),
+                  px = await net.read(net.img, 196608);
+                for (let i = 0; i < 65536; i++) {
+                  im.data[4 * i] = px[3 * i] * 255;
+                  im.data[4 * i + 1] = px[3 * i + 1] * 255;
+                  im.data[4 * i + 2] = px[3 * i + 2] * 255;
+                  im.data[4 * i + 3] = 255;
+                }
+                fctx.putImageData(im, 0, 0);
+                let cell = box.children[k];
+                if (!cell) {
+                  cell = box.appendChild(document.createElement('canvas'));
+                  cell.width = cell.height = 192;
+                }
+                cell.title = `z seed ${sd}`;
+                cell.dataset.seed = sd;
+                cell.classList.toggle('cur', sd === seed);
+                cell.getContext('2d').drawImage(full, 0, 0, 192, 192);
+                cell.onclick = () => setSeed(sd);
               }
-              fctx.putImageData(im, 0, 0);
-              let cell = box.children[k];
-              if (!cell) {
-                cell = box.appendChild(document.createElement('canvas'));
-                cell.width = cell.height = 192;
-              }
-              cell.title = `z seed ${sd}`;
-              cell.dataset.seed = sd;
-              cell.classList.toggle('cur', sd === seed);
-              cell.getContext('2d').drawImage(full, 0, 0, 192, 192);
-              cell.onclick = () => setSeed(sd);
+              markGrid();
+            } finally {
+              status('');
             }
-            status('');
-            markGrid();
           });
         }
         $('grid').onclick = () => {
-          if (!busy) showGrid(seed);
+          if (!busy && Mdl) showGrid(seed);
         };
         $('gridnext').onclick = () => {
-          if (!busy) showGrid(gridStart === null ? seed : gridStart + 16);
+          if (!busy && Mdl) showGrid(gridStart === null ? seed : gridStart + 16);
+        };
+        // A short note under the row of buttons, gone after 2.5 s
+        let noteT = 0;
+        const note = (s) => {
+          $('shared').textContent = s;
+          clearTimeout(noteT);
+          noteT = setTimeout(() => {
+            $('shared').textContent = '';
+          }, 2500);
         };
         $('share').onclick = async () => {
           const url = stateURL();
           hist.replaceState(null, '', url);
           try {
             await navigator.clipboard.writeText(url);
-            $('shared').textContent = 'Link copied';
+            note('Link copied');
           } catch (e) {
-            $('shared').textContent =
-              "Couldn't copy the link. You can copy it from the address bar.";
+            note("Couldn't copy the link. You can copy it from the address bar.");
           }
-          setTimeout(() => {
-            $('shared').textContent = '';
-          }, 2500);
         };
 
         // ---- start: inputs from the URL, then the model ----
@@ -2214,17 +2402,27 @@
         // loads at once. The model buttons pick which one the button loads.
         let first = code;
         markSaved();
+        status('Loading…'); // the checks below ask the servers, which can take seconds on a bad connection
         const have = await savedModels(),
           fAt = await fullDecoderAt(),
           decoderCached = await savedInBrowser((fAt ? fAt.base : DATA) + 'vae_dec.bin');
-        // The full decoder for still images: fetched and used as it is needed, where its files are. On a phone or tablet,
-        // or once it killed the tab here (caps.js), only after a click on FLUX.2 (decAsk): offered, not on by default.
-        const decoderOK = !!fAt,
-          decAsk = !!decWhy;
-        if (decAsk) $('refine').checked = false;
+        status('');
+        // The full decoder for still images: fetched and used as it is needed, where its files are (decoderOK: unless the
+        // servers say they are nowhere; one that could not be asked counts as there, and the fetch then says). On a phone
+        // or tablet, or once it killed the tab here (caps.js), only after a click on FLUX.2 (decAsk): offered, not on by
+        // default.
+        decoderOK = !!fAt;
+        const decAsk = !!decWhy;
+        if (decAsk || !decoderOK) $('refine').checked = false;
+        if (!decoderOK) {
+          const b = document.querySelector('.dbtn[data-d="flux2"]');
+          b.disabled = true;
+          b.title = 'FLUX.2: the full decoder isn’t available here';
+        }
         const DECODER_MB = 199; // vae_dec.bin, fetched once the first image is still (ImageNet models; FFHQ has none)
         const totalMB = (c) =>
-          parseInt(SIZES[c]) + (MODELS[c].ffhq || decoderCached || decAsk ? 0 : DECODER_MB);
+          parseInt(SIZES[c]) +
+          (MODELS[c].ffhq || !decoderOK || decoderCached || decAsk ? 0 : DECODER_MB);
         if (!have.has(code) || noFit(code))
           first = await new Promise((go) => {
             const b = document.createElement('button'),
@@ -2248,7 +2446,7 @@
         else await untilOnScreen(); // a saved model loads without a click, but not while the page scrolls past
         if (!(await startGPU())) return;
         await switchModel(first);
-        if (!Mdl) return;
+        await firstModel;
 
         // ---- Full FLUX.2 decoder for still images ----
         // Once nothing has changed for 0.4 s, the current latent goes to the full FLUX.2 decoder, and its image fades in over
@@ -2261,7 +2459,7 @@
           rwNext = null,
           reqSig = null,
           hqSig = null,
-          curSig = null,
+          failSig = null,
           tSubmit = 0;
         // No decode starts while a mouse button or finger is down: a decode cannot be stopped once on the GPU, so one started
         // during a pause mid-drag would hold up the frames when the drag goes on.
@@ -2281,10 +2479,18 @@
             },
             true,
           );
+        addEventListener(
+          'pointermove',
+          (e) => {
+            if (e.pointerType === 'mouse' && !e.buttons) ptrDown = false;
+          },
+          true,
+        ); // a release a context menu took is never seen (as map.html: pressed)
         const sigNow = () =>
           [
             Mdl.code,
             $('gh16').checked,
+            hasF16 && tHalf,
             noiseGen,
             $('ca').value,
             $('cb').value,
@@ -2304,7 +2510,8 @@
           hqSig = null;
         };
         function refineFailed(err) {
-          // e.g. its files are not here, or it does not fit: keep TAEF2, drop the option, note it in the Developer log
+          // e.g. its download stalled, or it does not fit: back to TAEF2, with the reason under the image; a click on
+          // FLUX.2 tries again (refineDead: no decode is tried until then)
           log('Full FLUX.2 decoder unavailable: ' + err);
           if (rw) rw.terminate();
           rw = null;
@@ -2313,7 +2520,10 @@
           reqSig = null;
           refineDead = true;
           hideHQ();
-          $('decseg').style.visibility = 'hidden';
+          $('refine').checked = false;
+          setDecUI();
+          syncDec();
+          status(`FLUX.2 stopped. ${sentence(err)} Click FLUX.2 to retry.`);
         }
         // The full decoder, run on this page: rw.postMessage({ sig }) starts a decode; onRefined gets { ready } once its files
         // are found (refineWorker), then { img, sig } as each decode ends ({ sig } alone when it was cancelled).
@@ -2326,20 +2536,23 @@
           hqShow = null;
         const local = {
           terminate() {
-            if (stillDec) fdec.cancel();
+            if (stillDec && fdec) fdec.cancel();
           },
           postMessage(m) {
             stillDec = true;
             let img = false;
-            fullRun(() =>
-              fdec.run({
-                head: (e) => e.copyBufferToBuffer(hqLat, 0, fdec.latent, 0, 131072),
+            fullRun(async () => {
+              const d = await fullHere();
+              if (!d) throw new Error('the full FLUX.2 decoder is not available here');
+              if (document.hidden) d.pause();
+              return d.run({
+                head: (e) => e.copyBufferToBuffer(hqLat, 0, d.latent, 0, 131072),
                 tail: (e) => {
                   if (m.sig === curSig && refineOn())
-                    img = hqShow.encode(e, [{ buffer: fdec.image, w: 256 }]);
+                    img = hqShow.encode(e, [{ buffer: d.image, w: 256 }]);
                 },
-              }),
-            ).then(
+              });
+            }).then(
               () => {
                 stillDec = false;
                 onRefined({ img, sig: m.sig });
@@ -2352,11 +2565,16 @@
             );
           },
         };
+        document.addEventListener('visibilitychange', () => {
+          if (!fdec) return;
+          if (document.hidden) fdec.pause();
+          else fdec.resume();
+        });
         function refineWorker() {
           if (rw) return;
           rw = local;
           rwBusy = true;
-          fullHere().then(
+          fullRun(() => fullHere(), false).then(
             (d) => {
               if (rw !== local) return;
               if (d) onRefined({ ready: true });
@@ -2371,6 +2589,12 @@
           },
           get wgsl() {
             return !!fdec;
+          },
+          get half() {
+            return fdec ? fdec.half : null;
+          },
+          get gpuMB() {
+            return fdec ? fdec.gpuMB : 0;
           },
           get decodes() {
             return fullN.decodes;
@@ -2409,7 +2633,7 @@
           reqSig = sig;
           refineWorker();
           const { net } = await getNet();
-          if (sig !== curSig || !rw) {
+          if (busy || !Mdl || Mdl.ffhq || !net.lat || sig !== curSig || !rw) {
             if (reqSig === sig) reqSig = null;
             return;
           }
@@ -2432,7 +2656,7 @@
           hq.classList.toggle('on', $('refine').checked && hqSig !== null && hqSig === curSig);
           requestAnimationFrame(() => requestAnimationFrame(() => hq.classList.remove('now')));
         };
-        const setDecUI = () =>
+        const setDecUI = () => {
           document
             .querySelectorAll('.dbtn')
             .forEach((b) =>
@@ -2441,14 +2665,21 @@
                 String((b.dataset.d === 'flux2') === $('refine').checked),
               ),
             );
+          syncDecPrecUI();
+        };
         document.querySelectorAll('.dbtn').forEach(
           (b) =>
             (b.onclick = () => {
-              if (b.dataset.d === 'flux2') {
+              const toFlux = b.dataset.d === 'flux2';
+              if (toFlux) {
                 tryAgain('flux2'); // a click is a fresh try (caps.js)
                 b.classList.remove('nofit');
+                if (refineDead) status(''); // after a failure too (refineFailed): its message goes
+                refineDead = false;
+                // FLUX.2 decodes still images only, so while the walk plays the click changes nothing on screen
+                if ($('walk').checked) note('FLUX.2 shows when the walk stops');
               }
-              $('refine').checked = b.dataset.d === 'flux2';
+              $('refine').checked = toFlux;
               $('refine').dispatchEvent(new Event('change'));
               setDecUI();
               syncDec();
@@ -2472,51 +2703,15 @@
         });
         syncDec();
 
-        // ---- Sliders: the thumb is the target, the image follows ----
-        // Moving a slider only sets its target, so the thumb always responds at once. Each rendered frame then moves the
-        // applied value a step along a straight line from where it was to the target, landing on it exactly after
-        // EASE_FRAMES frames; a new movement restarts the line from the current applied value, so nothing queues up. A ghost
-        // dot on the track shows the applied value while it catches up.
-        const EASE_FRAMES = 4,
-          eases = new Map(); // slider id -> { from, k }
-        const ease = (id) => {
-          eases.set(id, { from: applied[id], k: 0 });
-        };
-        const APPLY = { t: () => {}, psi: () => {}, tz: () => applyTz(), tn: () => drawNoise() };
-        function stepEases() {
-          for (const [id, e] of eases) {
-            const to = +$(id).value,
-              done = ++e.k >= EASE_FRAMES;
-            applied[id] = done ? to : e.from + (to - e.from) * (e.k / EASE_FRAMES);
-            APPLY[id]();
-            if (done) eases.delete(id);
-          }
-          drawGhosts();
-        }
-        function drawGhosts() {
-          for (const id of ['t', 'psi', 'tz', 'tn']) {
-            const el = $(id),
-              g = $(id + 'g'),
-              lo = +el.min,
-              hi = +el.max;
-            const show =
-              eases.has(id) &&
-              el.offsetWidth > 0 &&
-              Math.abs(applied[id] - +el.value) > (hi - lo) * 0.005;
-            g.style.display = show ? 'block' : 'none';
-            if (show) {
-              // the thumb centre runs from half a thumb (8 px) in from each end of the track
-              g.style.left = `${el.offsetLeft + 8 + ((applied[id] - lo) / (hi - lo)) * (el.offsetWidth - 16)}px`;
-              g.style.top = `${el.offsetTop + el.offsetHeight / 2}px`;
-            }
-          }
-        }
-
         // Up to two frames in flight on the WGSL path, so the GPU never waits for the page; one when frames are slow
         // (latency over 90 ms), so a slow GPU always draws recent inputs. fps = frames completed per second.
         // The walk advances with time, not frames: speed is radians per second along the sphere (see walkStep).
         // The address bar follows the inputs, at most once a second, so it can be copied or bookmarked at any time.
         function frame() {
+          if (!Mdl) {
+            requestAnimationFrame(frame);
+            return;
+          }
           const full = !Mdl.ffhq && $('full').checked,
             cap = full ? 1 : capN,
             tNow = performance.now();
@@ -2546,7 +2741,7 @@
             inflight++;
             const sig = (curSig = sigNow());
             tSubmit = tNow;
-            if (stillDec && reqSig !== sig) fdec.cancel(); // the image being decoded in full is no longer the one shown
+            if (stillDec && fdec && reqSig !== sig) fdec.cancel(); // the image being decoded in full is no longer the one shown
             // A different image hides the full-decoder one when it is drawn, not when started, so the old TAEF2 image never shows.
             render(zNow(), classVec(), noise).then(
               () => {
@@ -2560,12 +2755,13 @@
               (e) => {
                 inflight--;
                 logOnce('ERROR: ' + e);
+                status(`Couldn’t make the image. ${sentence(e)}`); // under the image, not only in the Developer log
               },
             );
             urlDirty = true;
           }
           if (!refineOn()) {
-            if (hqSig) hideHQ();
+            if (hqSig && (!decoderOK || refineDead || Mdl.ffhq || $('full').checked)) hideHQ();
           } else if (
             !busy &&
             !dirty &&
@@ -2575,11 +2771,13 @@
             tNow - tSubmit > 400 &&
             curSig &&
             curSig !== hqSig &&
-            curSig !== reqSig
+            curSig !== reqSig &&
+            curSig !== failSig
           )
             startRefine(curSig).catch((e) => {
               reqSig = null;
-              log('ERROR: ' + e);
+              failSig = curSig;
+              logOnce('ERROR: ' + e);
             });
           // Not while walking: the address bar is written once the walk stops.
           if (urlDirty && used && !busy && !$('walk').checked && tNow - tUrl > 1000) {
@@ -2682,6 +2880,31 @@
           }
         };
       })();
+    </script>
+    <script>
+      // Offline: sw.js keeps a copy of the pages' files (see its first lines); ?nosw removes it.
+      addEventListener('load', () => {
+        const sw = navigator.serviceWorker;
+        if (!sw) return;
+        if (new URLSearchParams(location.search).has('nosw')) {
+          // (the worker serves this page until it is reloaded, and would fill the cache again)
+          sw.getRegistration().then((r) =>
+            r ? r.unregister().then(() => location.reload()) : caches.delete('r3gan2-shell-v1'),
+          );
+          return;
+        }
+        // a first visit: once the worker takes over, it is told what the page loaded before it
+        if (!sw.controller)
+          sw.addEventListener(
+            'controllerchange',
+            () =>
+              sw.controller.postMessage(
+                performance.getEntriesByType('resource').map((e) => e.name),
+              ),
+            { once: true },
+          );
+        sw.register('sw.js');
+      });
     </script>
   </body>
 </html>

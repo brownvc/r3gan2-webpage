@@ -17,7 +17,7 @@ check.failed = 0
 
 with sync_playwright() as p:
     b = p.chromium.launch(channel='chrome', headless=not __import__('os').environ.get('HEADED'), args=['--enable-unsafe-webgpu'])
-    c = b.new_context(viewport={'width': 1200, 'height': 800}, has_touch=True)
+    c = b.new_context(service_workers='block', viewport={'width': 1200, 'height': 800}, has_touch=True)
     pg = c.new_page(); errors = []
     pg.on('console', lambda m: errors.append(m.text) if m.type == 'error' else None)
     pg.on('pageerror', lambda e: errors.append(str(e)))

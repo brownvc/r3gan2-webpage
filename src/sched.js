@@ -5,18 +5,25 @@
 // Exports: createSched() -> sched (below); planSlices, which cuts a network's ops into submits; the limits CEIL and
 // GPUQ (below).
 //
-//   sched.source({ name, priority, next(can) -> job | null })   lower priority goes first. can: { image, preview, mini,
-//                         slice } says which kinds may start now; job = { kind, run() -> Promise, pause?(), resume?() }.
+//   sched.source({ name, priority, weight?, next(can) -> job | null })   lower priority goes first. can: { image,
+//                         preview, mini, slice } says which kinds may start now; job = { kind, n?, run() -> Promise,
+//                         pause?(), resume?() } (n: the tiles it carries, 1 if not said). Sources at one priority take
+//                         turns on the GPU's queue by the tiles they have had, for their weight (1 if not said).
 //                         Returns a function that removes the source.
 //   sched.poke()          a source has new work, or a new order
 //   sched.touch()         any input;  sched.moved(): the view changed (pan, zoom, fling, glide, arrow keys, playback)
 //   sched.frame(t)        a frame of the page was drawn at time t (for the frame times)
 //   sched.run(kind, fn)   work that starts now whatever the limits, counted like the rest (a path's frame)
 //   sched.hold(why) / release(why)    held for any reason, nothing starts and a refine under way is held
+//   sched.setFastMove(on) sets initial warm/conservative pacing hint from measured GPU speed
+//   sched.reset()         resets per-model pacing/health state (called on model swap; preserves display interval & delay)
+//   sched.noteBatch(b)    records peak batch size submitted in the current window for frame-drop backoff
+//   sched.batchCeil       live power-of-two batch cap (1..256), halved on sustained frame drops and restored smoothly
+//   sched.stillScale      live closed-loop compositor-health scale (0.2..1.0) shrinking still/touched budget & sliceTarget
 //   sched.state           'moving' (the view changed in the last MOVE_MS) | 'touched' (input in the last IDLE_MS) | 'still'
 //   sched.work(w, ctx)    GPU work for the queue (below): w = { peek() -> ms of its next submit, or null when it has no
 //                         more; step() -> submits that, and returns a promise of when the GPU has done it; fail?(e) }
-//   sched.context         while a job's run() (or run's fn) is being called: { kind, priority }, else null. A caller
+//   sched.context         while a job's run() (or run's fn) is being called: { kind, priority, src, n }, else null. A caller
 //                         that makes GPU work takes it then and hands it to work(), which orders the queue by it.
 //
 // Kinds: 'image' (a tile's full pass), 'preview' (its latent only), 'mini' (a noise-globe tile), 'slice' (a refine
@@ -31,7 +38,7 @@
 // of about GPUQ.slice ms of GPU time (planSlices), and only a budget of them is submitted and not yet done (by the
 // estimate described at drainAt, below): GPUQ.still when the page is left alone, GPUQ.touched after input, and while
 // the view moves GPUQ.moving x level, where level (0 to 1) follows the frames: a quarter-second with two or more frames
-// over 1.5 display intervals halves it, two clean ones in a row add 0.15; a movement starts at half the level the last
+// over max(interval + 4, 1.35 * interval) halves it, two clean ones in a row add 0.15; a movement starts at half the level the last
 // one ended at (the first at 0: one submit at a time). A submit goes when it fits, or alone when nothing is queued.
 // A path frame (run(): priority 0) waiting on the queue lets it hold at least GPUQ.still, for the work begun ahead of
 // it as well, so that a movement's small budget does not hold the frame up.
@@ -50,7 +57,7 @@
 //                  little enough that each frame's own submit reaches the GPU soon.
 //   GPUQ.deep      the ceiling (ms) on one acknowledgement's lateness in stats.late.
 export const CEIL = { image: 16, preview: 16, mini: 8, slice: 1 };
-export const GPUQ = { slice: 6, still: 32, touched: 12, moving: 16, deep: 48 };
+export const GPUQ = { slice: 5, still: 16, touched: 9, moving: 14, deep: 48 };
 
 // Ops [from, upTo) cut into consecutive slices of at most target ms (ms[k]: op k's time), each taking as many ops as
 // fit; an op over target is a slice of its own. No ops: one empty slice. -> [[from, b], [b, c], ..., [y, upTo]]
@@ -76,6 +83,7 @@ export function createSched({
   timer = (fn, ms) => setTimeout(fn, ms),
   MOVE_MS = 300,
   IDLE_MS = 1500,
+  smoothMove = false,
 } = {}) {
   const sources = [],
     inflight = { image: 0, preview: 0, mini: 0, slice: 0 },
@@ -83,16 +91,40 @@ export function createSched({
     refines = new Set();
   let lastMove = -1e9,
     lastTouch = -1e9,
-    level = 0,
+    fastMove = !!smoothMove,
+    level = fastMove ? 0.8 : 0,
+    hadSlowMove = false,
     context = null;
-  // frame times: idle gaps give the display's interval; while moving, quarter-second windows drive the level
-  const idle = [];
+  // lowPower: a desktop/laptop browser whose active GPU did not meet fastGPU (<12 ms/tile). Uses strict moving queue
+  // ceilings and zero delay()-padded backlog while moving so compute never starves compositor frames on laptop GPUs.
+  const lowPower = () => !!smoothMove && !fastMove;
+  // frame times: idle gaps give the display's interval; fastGaps estimates high-refresh displays even before idle
+  // calibration completes; quarter-second busy windows drive level (moving) and stillScale (still/touched)
+  const idle = [],
+    fastGaps = [];
+  const MAX_BATCH = 256;
   let interval = 1000 / 60,
-    lastFrame = 0,
-    winStart = 0,
+    lastFrame = null,
+    winStart = null,
     winSlow = 0,
     clean = 0,
-    slowFrames = 0;
+    slowFrames = 0,
+    stillScale = 1,
+    lastRafSlowAt = -1e9,
+    batchCeil = MAX_BATCH,
+    peakBatch = 1,
+    bWinStart = null,
+    bWinSlow = 0,
+    bCleanMs = 0,
+    bGaps = [], // this busy window's frame gaps
+    epGap = 0, // the median gap when this run of cuts began (stillScale left 1)
+    moveClean = 0;
+  const ivEst = () =>
+    idle.length >= 10
+      ? interval
+      : fastGaps.length >= 3
+        ? Math.min(interval, fastGaps.slice().sort((a, b) => a - b)[fastGaps.length >> 1])
+        : interval;
   const state = () => {
     const t = now();
     return t - lastMove < MOVE_MS ? 'moving' : t - lastTouch < IDLE_MS ? 'touched' : 'still';
@@ -115,36 +147,61 @@ export function createSched({
   // corrections so far). Never earlier: an acknowledgement says only that the work is done.
   // The reporting delay is the least lateness of the last 3 submits made with nothing unacknowledged (the GPU had done
   // all it was given, so their lateness is the browser's reporting, not work ahead of them), of those acknowledged in the
-  // last second: such a submit can still wait behind other GPU work (the first one, behind the page's start-up). With no
-  // such submit in the last second it counts as 0, and the next time the queue is full it is let empty (probing: nothing
-  // goes until every acknowledgement is in), so that the next submit measures it: about one acknowledgement's wait a
-  // second while work is waiting.
+  // last PROBE_MS (10 s): such a submit can still wait behind other GPU work (the first one, behind the page's start-up).
+  // With no fresh probe in the last 10 s it reuses lastDelay until the next time the queue is full and probes (letting
+  // queued drain to 0 so the next submit refreshes it, without re-arming probing while that probe is in flight).
   // ACK_CAP (ms): unacknowledged work (queued: submitted, not yet acknowledged) is also capped at the reporting delay
   // plus the budget and one slice, and at most ACK_CAP, against estimates far too low. The delay comes only from
   // submits made with nothing unacknowledged: measured from every acknowledgement it would include the backlog itself,
   // the cap would rise with it, and the queue would run far ahead of the frames.
   let drainAt = 0,
     shift = 0,
-    armed2 = false,
-    probing = false;
+    armed2At = Infinity,
+    probing = false,
+    probeInFlight = false,
+    lastDelay = 0,
+    wdLat = 0,
+    qWinStart = null,
+    qWinHigh = 0,
+    qCleanAt = 0;
   const ACK_CAP = 250,
+    PROBE_MS = 10000,
     lates = [];
   const delay = () => {
     const t = now();
     let d = Infinity;
-    for (const [at, l] of lates) if (t - at < 1000) d = Math.min(d, l);
-    return d === Infinity ? 0 : d;
+    for (const [at, l] of lates) if (t - at < PROBE_MS) d = Math.min(d, l);
+    if (d !== Infinity) {
+      lastDelay = d;
+      return d;
+    }
+    return lastDelay;
   };
-  const fresh = () => lates.some(([at]) => now() - at < 1000),
+  const fresh = () => lates.some(([at]) => now() - at < PROBE_MS),
     full = () => {
-      if (!fresh()) probing = true;
-    }; // the queue is full: probe if the delay is not measured
+      if (!fresh() && !probeInFlight) probing = true;
+    }; // the queue is full: probe if the delay is not measured (never re-arm while an idle probe awaits ack)
   // what is still ahead of the GPU: the estimate, but never more than what is not yet acknowledged (that much is done)
   const ahead = () => Math.min(Math.max(0, drainAt - now()), queued);
   // (late, how late acknowledgements come, is kept for the stats only: the queue goes by its estimate, see drainAt)
   const budget = () => {
-    const st = state();
-    return st === 'still' ? GPUQ.still : st === 'touched' ? GPUQ.touched : GPUQ.moving * level;
+    const st = state(),
+      iv = ivEst();
+    if (st === 'still') return GPUQ.still * stillScale; // one budget on every GPU: nobody is touching the page
+    if (st === 'touched')
+      return (
+        (lowPower()
+          ? Math.min(GPUQ.touched, 4.5)
+          : fastMove
+            ? Math.min(GPUQ.touched, Math.max(6, 0.9 * iv))
+            : GPUQ.touched) * stillScale
+      );
+    const cap = fastMove
+      ? Math.min(GPUQ.moving, Math.max(4.5, Math.min(11, 0.82 * iv)))
+      : lowPower()
+        ? Math.min(4.5, Math.max(2.5, 0.32 * iv))
+        : GPUQ.moving;
+    return cap * level;
   };
   function can() {
     if (holds.size) return null;
@@ -165,12 +222,12 @@ export function createSched({
       context = was;
     }
   };
-  function start(job, priority) {
+  function start(job, priority, src = null) {
     inflight[job.kind]++;
     if (job.kind === 'slice') refines.add(job);
     let p;
     try {
-      p = Promise.resolve(call({ kind: job.kind, priority }, () => job.run()));
+      p = Promise.resolve(call({ kind: job.kind, priority, src, n: job.n || 1 }, () => job.run()));
     } catch (e) {
       p = Promise.reject(e);
     }
@@ -193,7 +250,7 @@ export function createSched({
             self.onError(e);
           }
           if (!job) break;
-          start(job, src.priority);
+          start(job, src.priority, src);
         }
     settle();
     feed();
@@ -210,7 +267,11 @@ export function createSched({
           begun ||
           works.reduce(
             (b, y) =>
-              !b || y.priority < b.priority || (y.priority === b.priority && y.seq < b.seq) ? y : b,
+              !b ||
+              y.priority < b.priority ||
+              (y.priority === b.priority && (vt(y) < vt(b) || (vt(y) === vt(b) && y.seq < b.seq)))
+                ? y
+                : b,
             null,
           );
         if (!x) break;
@@ -235,19 +296,40 @@ export function createSched({
         if (a > 0 && a + ms > limit) {
           full(); // full: look again when enough of it is estimated done (no acknowledgement needed)
           // when it fits (a + ms <= limit), or, for a submit larger than the budget, when nothing is ahead (a = 0)
-          if (!armed2) {
-            armed2 = true;
-            timer(
-              () => {
-                armed2 = false;
-                feed();
-              },
-              Math.max(1, ms <= limit ? a + ms - limit : a),
-            );
+          const wait = Math.max(1, ms <= limit ? a + ms - limit : a),
+            at = now() + wait;
+          if (at < armed2At) {
+            armed2At = at;
+            timer(() => {
+              if (armed2At <= at) armed2At = Infinity;
+              feed();
+            }, wait);
           }
           break;
         }
-        if (queued > 0 && queued + ms > Math.min(ACK_CAP, delay() + limit + GPUQ.slice)) {
+        const stNow = state(),
+          mv = stNow === 'moving',
+          iv = ivEst();
+        // When moving at level ~0 on an adaptive GPU (slow GPU or sustained moving stutter), allow strictly one short
+        // unacknowledged slice in flight; also never stack a second oversized slice (ms > limit) while another moving
+        // slice is unacknowledged so heavy models cannot overshoot peakQ/wdLat behind the compositor.
+        if (smoothMove && mv && !frameWaits && queued > 0 && (level < 0.1 || ms > limit)) {
+          full();
+          break;
+        }
+        const slicePad = Math.min(GPUQ.slice, Math.max(2.5, GPUQ.slice * stillScale));
+        const ackCap =
+          lowPower() && mv
+            ? Math.min(ACK_CAP, limit + Math.min(GPUQ.slice, 3.0))
+            : fastMove && mv
+              ? Math.min(
+                  ACK_CAP,
+                  Math.min(delay(), Math.max(4, 0.7 * iv)) +
+                    limit +
+                    Math.min(GPUQ.slice, Math.max(2.0, 0.35 * iv)),
+                )
+              : Math.min(ACK_CAP, delay() + limit + slicePad);
+        if (queued > 0 && queued + ms > ackCap) {
           full();
           break;
         } // acknowledgements behind: wait for them
@@ -258,7 +340,10 @@ export function createSched({
           continue;
         }
         const t = now(),
-          idle = queued === 0;
+          idle = queued === 0,
+          subSt = stNow;
+        if (idle) probeInFlight = true;
+        if (begun !== x && x.src) x.src.vt = vt(x) + x.n / (x.src.weight || 1); // served: its tiles, for its weight
         begun = x;
         queued += ms;
         drainAt = Math.max(t, drainAt) + ms;
@@ -267,19 +352,60 @@ export function createSched({
           .catch(() => {})
           .then(() => {
             // a failed submit is its work's to report
-            const l = Math.max(0, now() - t - a - ms);
+            const tn = now();
+            const l = Math.max(0, tn - t - a - ms);
             late += 0.1 * (Math.min(GPUQ.deep, l) - late);
-            const err = now() - delay() - (mark + shift);
+            if (idle) {
+              probeInFlight = false;
+              lates.push([tn, l]);
+              if (lates.length > 3) lates.shift();
+            }
+            const err = tn - delay() - (mark + shift);
             if (err > 0) {
               drainAt += err;
               shift += err;
             } // done later than estimated
-            if (idle) {
-              lates.push([now(), l]);
-              if (lates.length > 3) lates.shift();
+            const wd = Math.max(0, tn - t);
+            wdLat = wdLat === 0 ? wd : wdLat + 0.18 * (Math.min(GPUQ.deep * 2, wd) - wdLat);
+            // GPU-side compositor backpressure loop: Chrome JS rAF can stay 6.9 ms while D3D12 queues 15-26 ms ahead
+            // of present. Track actual queue+exec wait (wd - delay()) and gently tighten stillScale/level when high.
+            if (smoothMove && !idle) {
+              const ivA = ivEst(),
+                mvAck = subSt === 'moving' && state() === 'moving',
+                qWait = Math.max(0, wd - delay()),
+                curBud = budget(),
+                qLim = mvAck
+                  ? Math.max(8.5, curBud + 3, 1.2 * ivA)
+                  : Math.max(18, curBud + 4, 2.0 * ivA);
+              if (qWinStart === null) qWinStart = tn;
+              if (qWait > qLim) {
+                qWinHigh++;
+                qCleanAt = tn;
+              }
+              if (tn - qWinStart >= 250) {
+                if (qWinHigh >= 3) {
+                  if (mvAck) level = Math.max(0.25, level * 0.75);
+                  else stillScale = Math.max(0.35, +(stillScale * 0.85).toFixed(3));
+                  qCleanAt = tn;
+                } else if (
+                  qWinHigh === 0 &&
+                  !mvAck &&
+                  stillScale < 1 &&
+                  tn - qCleanAt >= 500 &&
+                  tn - lastRafSlowAt >= 1000
+                ) {
+                  stillScale = Math.min(1, +(stillScale + 0.08).toFixed(3));
+                  qCleanAt = tn;
+                }
+                qWinStart = tn;
+                qWinHigh = 0;
+              }
             }
             queued = Math.max(0, queued - ms);
-            if (queued < 1e-6) queued = 0;
+            if (queued < 1e-6) {
+              queued = 0;
+              if (drainAt > tn) drainAt = tn;
+            }
             feed();
           });
       }
@@ -288,6 +414,7 @@ export function createSched({
     }
     if (left) Promise.resolve().then(pump);
   }
+  const vt = (y) => (y.src && y.src.vt) || 0; // a work's source: tiles it has had on the queue, over its weight
   function drop(x, e) {
     works.splice(works.indexOf(x), 1);
     if (begun === x) begun = null;
@@ -355,7 +482,15 @@ export function createSched({
       return p;
     },
     work(w, ctx) {
+      // a source with nothing waiting joins level with the least served of those waiting: no credit saved up while idle
+      const src = (ctx && ctx.src) || null;
+      if (src && !works.some((y) => y.src === src)) {
+        const vts = works.filter((y) => y.src).map(vt);
+        if (vts.length) src.vt = Math.max(src.vt || 0, Math.min(...vts));
+      }
       works.push({
+        src,
+        n: (ctx && ctx.n) || 1,
         w,
         kind: ctx ? ctx.kind : 'image',
         priority: ctx ? ctx.priority : 1,
@@ -373,8 +508,8 @@ export function createSched({
     },
     moved() {
       if (state() !== 'moving') {
-        level /= 2;
-        winStart = 0;
+        level = fastMove && !hadSlowMove ? Math.max(0.8, Math.min(level, 0.95)) : level / 2;
+        winStart = null;
         winSlow = 0;
         clean = 0;
       } // a new movement
@@ -382,13 +517,65 @@ export function createSched({
       arm();
       settle();
     },
+    setFastMove(on) {
+      const next = !!smoothMove && !!on;
+      if (next === fastMove) return;
+      fastMove = next;
+      if (!fastMove && state() !== 'moving' && level > 0.25) level = 0;
+      else if (fastMove && !hadSlowMove && state() !== 'moving' && level < 0.8) level = 0.8;
+      if (fastMove && works.length) feed();
+    },
+    reset() {
+      level = fastMove ? 0.8 : 0;
+      hadSlowMove = false;
+      stillScale = 1;
+      batchCeil = MAX_BATCH;
+      peakBatch = 1;
+      winStart = null;
+      winSlow = 0;
+      clean = 0;
+      moveClean = 0;
+      bWinStart = null;
+      bWinSlow = 0;
+      bCleanMs = 0;
+      bGaps.length = 0;
+      epGap = 0;
+      lastRafSlowAt = -1e9;
+      wdLat = 0;
+      qWinStart = null;
+      qWinHigh = 0;
+      qCleanAt = 0;
+      late = 0;
+      probing = false;
+      probeInFlight = false;
+      if (queued === 0) {
+        drainAt = now();
+        shift = 0;
+      }
+      armed2At = Infinity;
+    },
     frame(t) {
+      if (lastFrame === null) {
+        lastFrame = t;
+        return;
+      }
       const gap = t - lastFrame;
       lastFrame = t;
       if (!(gap > 0 && gap < 1000)) return;
+      if (gap >= 4 && gap <= 20 && fastGaps.length < 20) fastGaps.push(gap);
+      const gpuBusy = queued > 0 || works.length > 0;
+      const backoffBatch = () => {
+        const ref = peakBatch > 1 ? Math.min(batchCeil, peakBatch) : batchCeil;
+        const p2 = 1 << (31 - Math.clz32(Math.max(1, ref)));
+        batchCeil = Math.max(1, p2 >> 1);
+        bCleanMs = 0;
+        peakBatch = 1;
+      };
+      const iv = ivEst();
       if (state() !== 'moving') {
-        // the display's interval: the median of recent frames with nothing moving
-        if (gap < 100) {
+        // the display's interval: the median of recent GPU-idle frames only (never let busy startup fill frames
+        // poison a 60/120 Hz screen down to 30 Hz and blind the slow-frame detector).
+        if (gap < 100 && !gpuBusy) {
           idle.push(gap);
           if (idle.length > 60) idle.shift();
           if (idle.length >= 10)
@@ -397,24 +584,90 @@ export function createSched({
               Math.max(4, idle.slice().sort((a, b) => a - b)[idle.length >> 1]),
             );
         }
+        // Closed-loop compositor-health controller while GPU work is active (works even before idle calibration via
+        // ivEst): in any 250 ms busy window with >=2 frames over max(iv + 5, 1.45 * iv), steps down stillScale
+        // (shrinking queue depth & sliceTarget) and halves batchCeil once stillScale <= 0.55; recovers on clean windows.
+        if (gpuBusy) {
+          if (bWinStart === null) bWinStart = t - gap;
+          bGaps.push(gap);
+          const slow = gap > Math.max(iv + 5, 1.45 * iv);
+          if (slow) {
+            bWinSlow++;
+            bCleanMs = 0;
+            lastRafSlowAt = t;
+          } else {
+            bCleanMs += gap;
+          }
+          if (t - bWinStart >= 250) {
+            const med = bGaps.slice().sort((a, b) => a - b)[bGaps.length >> 1];
+            // Frames slow for a reason that is not this page's work (on battery, hot, power saving, a slower display):
+            // a whole window run at a deep cut is as slow as when the cutting began, so cutting does not help. The
+            // frames' time is then the display's interval now; the budget and batches come back. ponytail: one
+            // test (a deep cut that did not shorten the median gap by 10%); upgrade to a cut-vs-gap fit if it misfires.
+            if (bWinSlow >= 2 && stillScale <= 0.35 && epGap && med >= 0.9 * epGap) {
+              interval = Math.min(34, med);
+              idle.length = 0;
+              fastGaps.length = 0;
+              stillScale = 1;
+              batchCeil = MAX_BATCH;
+              epGap = 0;
+            } else if (bWinSlow >= 2) {
+              if (stillScale === 1) epGap = med;
+              stillScale = Math.max(0.2, +(stillScale * 0.65).toFixed(3));
+              if (stillScale <= 0.55) backoffBatch();
+            } else {
+              if (stillScale < 1 && bCleanMs >= 500) stillScale = Math.min(1, +(stillScale + 0.1).toFixed(3));
+              peakBatch = 1;
+              // quicker frames than the interval (plugged in again): the interval follows them down
+              if (bGaps.length >= 5 && med < 0.85 * interval) interval = Math.max(4, med);
+            }
+            if (stillScale === 1) epGap = 0;
+            bWinStart = t;
+            bWinSlow = 0;
+            bGaps.length = 0;
+          }
+          if (bCleanMs >= 1000) {
+            if (batchCeil < MAX_BATCH) batchCeil = Math.min(MAX_BATCH, batchCeil << 1);
+            if (stillScale < 1) stillScale = Math.min(1, +(stillScale + 0.15).toFixed(3));
+            bCleanMs = 0;
+          }
+        } else {
+          bWinStart = null;
+          bWinSlow = 0;
+          bGaps.length = 0;
+        }
+        if (works.length) feed();
         return;
       }
-      if (!winStart) winStart = t - gap;
-      if (gap > 1.5 * interval) {
+      if (winStart === null) winStart = t - gap;
+      if (gap > Math.max(iv + 4, 1.35 * iv)) {
         winSlow++;
         slowFrames++;
+        lastRafSlowAt = t;
       }
-      if (t - winStart < 250) return;
+      if (t - winStart < 250) {
+        if (works.length) feed();
+        return;
+      }
       if (winSlow >= 2) {
+        hadSlowMove = true;
         level = level < 0.1 ? 0 : level / 2;
+        if (smoothMove && level <= 0.4 && gpuBusy) backoffBatch();
         clean = 0;
-      } else if (++clean >= 2) {
-        level = Math.min(1, level + 0.15);
+        moveClean = 0;
+      } else if (++clean >= (fastMove ? 1 : 2)) {
+        level = Math.min(1, level + (fastMove ? 0.2 : 0.15));
+        if (level >= 0.6) hadSlowMove = false;
         clean = 0;
-        feed();
+        if (smoothMove && level >= 0.8 && batchCeil < MAX_BATCH && ++moveClean >= 4) {
+          batchCeil = Math.min(MAX_BATCH, batchCeil << 1);
+          moveClean = 0;
+        }
       }
       winStart = t;
       winSlow = 0;
+      peakBatch = 1;
+      if (works.length) feed();
     },
     hold(why) {
       if (!holds.has(why)) {
@@ -434,6 +687,15 @@ export function createSched({
     get level() {
       return level;
     },
+    noteBatch(b) {
+      if (b > peakBatch) peakBatch = b;
+    },
+    get batchCeil() {
+      return batchCeil;
+    },
+    get stillScale() {
+      return stillScale;
+    },
     get held() {
       return holds.size > 0;
     },
@@ -452,8 +714,11 @@ export function createSched({
     get stats() {
       return {
         interval,
+        ivEst: ivEst(),
         slowFrames,
         level,
+        stillScale,
+        wdLat,
         state: state(),
         holds: [...holds],
         queued,

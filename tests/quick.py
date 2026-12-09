@@ -8,7 +8,7 @@ import os, subprocess, sys, time
 from playwright.sync_api import sync_playwright
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
 URL = (sys.argv[1] if len(sys.argv) > 1 else 'http://localhost:8768/').rstrip('/') + '/'
-NODE = ['timing_test', 'tiles_test', 'sched_test', 'caps_test', 'path_test', 'globe_test']
+NODE = ['timing_test', 'tiles_test', 'sched_test', 'caps_test', 'path_test', 'globe_test', 'noiseglobe_test']
 t0 = time.time(); fails = []
 def check(ok, msg):
     print(('ok   ' if ok else 'FAIL ') + msg, flush=True)
@@ -17,7 +17,7 @@ def check(ok, msg):
 procs = {n: subprocess.Popen(['node', os.path.join(HERE, n + '.mjs')], cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                              env={**os.environ, 'QUICK': '1'}) for n in NODE}
 with sync_playwright() as p:
-    ctx = p.chromium.launch_persistent_context(os.path.join(HERE, '.profile'), channel='chrome', headless=not __import__('os').environ.get('HEADED'), viewport={'width': 800, 'height': 600},
+    ctx = p.chromium.launch_persistent_context(os.path.join(HERE, '.profile'), service_workers='block', channel='chrome', headless=not __import__('os').environ.get('HEADED'), viewport={'width': 800, 'height': 600},
                                                args=['--enable-unsafe-webgpu'])
     pg = ctx.pages[0] if ctx.pages else ctx.new_page(); pg.set_default_timeout(60000); errs = []
     pg.on('pageerror', lambda e: errs.append(str(e)[:200]))
@@ -62,8 +62,8 @@ with sync_playwright() as p:
     # the globe, at its smallest level
     s = view('layout=globe&glevel=5&flux=0&nf=0', 'window.__globe && __globe.made > 20', 'globe')
     if s is not None: check(True, f'globe (level 5) makes tiles: {pg.evaluate("__globe.made")} in {s:.1f} s'); check(not errs, f'globe: no console errors {errs[:2]}')
-    # the noise globe on the flat map
-    s = view('flux=0&ng=1', 'window.__noise && __noise.shown && __noise.tiles >= 20', 'noise globe')
+    # the noise globe on the flat map (shown by default)
+    s = view('flux=0', 'window.__noise && __noise.shown && __noise.tiles >= 20', 'noise globe')
     if s is not None: check(True, f'noise globe makes tiles: {pg.evaluate("__noise.tiles")} in {s:.1f} s'); check(not errs, f'noise globe: no console errors {errs[:2]}')
     ctx.close()
 

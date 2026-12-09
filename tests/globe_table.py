@@ -29,7 +29,7 @@ NAME = '' if EVICT else A[0]
 URL = (A[1] if len(A) > 1 else 'http://localhost:8768/').rstrip('/') + '/map.html?'
 DIR = os.path.join(HERE, '.globe_table', NAME)
 BASE = 'layout=globe&glevel=5&flux=0&nf=0&n=1'
-HIDE = '#stats, #mini, #gmini, #minicap, #rail, #railtab, #pathwin { display: none !important; } #labels { visibility: hidden !important; }'
+HIDE = '#stats, #gpucard, #mini, #gmini, #minicap, #rail, #railtab, #pathwin { display: none !important; } #labels { visibility: hidden !important; }'
 WRAP = '(() => { const r = document.getElementById("wrap").getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; })()'
 G = 'window.__globe && __globe.on && __globe.level === 5'
 READY = f'{G} && __globe.inView > 0 && __globe.left === 0 && __globe.made > 0'
@@ -130,7 +130,7 @@ def evict(pg):
 
 with sync_playwright() as p:
     b = p.chromium.launch(channel='chrome', headless=not os.environ.get('HEADED'), args=['--enable-unsafe-webgpu'])
-    c = b.new_context(viewport={'width': 400, 'height': 300} if EVICT else {'width': 1200, 'height': 800}); errs = []; c.add_init_script(LIMIT)
+    c = b.new_context(service_workers='block', viewport={'width': 400, 'height': 300} if EVICT else {'width': 1200, 'height': 800}); errs = []; c.add_init_script(LIMIT)
     pg = c.new_page(); pg.set_default_timeout(180000)
     pg.on('console', lambda m: errs.append(m.text) if (m.type == 'error' and 'favicon' not in m.text) or (m.type == 'warning' and 'WebGPU error' in m.text) else None)
     pg.on('pageerror', lambda e: errs.append(str(e)))

@@ -676,6 +676,31 @@ redirect_from: r3gan2/
 
       <footer class="logos" data-logos="brown-cs nsf"></footer>
     </main>
-    <script type="module" src="src/page.js?v=20261204a"></script>
+    <script type="module" src="src/page.js?v=20261207p"></script>
+    <script>
+      // Offline: sw.js keeps a copy of the pages' files (see its first lines); ?nosw removes it.
+      addEventListener('load', () => {
+        const sw = navigator.serviceWorker;
+        if (!sw) return;
+        if (new URLSearchParams(location.search).has('nosw')) {
+          // (the worker serves this page until it is reloaded, and would fill the cache again)
+          sw.getRegistration().then((r) =>
+            r ? r.unregister().then(() => location.reload()) : caches.delete('r3gan2-shell-v1'),
+          );
+          return;
+        }
+        // a first visit: once the worker takes over, it is told what the page loaded before it
+        if (!sw.controller)
+          sw.addEventListener(
+            'controllerchange',
+            () =>
+              sw.controller.postMessage(
+                performance.getEntriesByType('resource').map((e) => e.name),
+              ),
+            { once: true },
+          );
+        sw.register('sw.js');
+      });
+    </script>
   </body>
 </html>

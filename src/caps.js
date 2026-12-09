@@ -2,7 +2,8 @@
 // one assessment says what the machine is; every answer comes with a reason to show.
 //   createCaps(nav, adapter, device, features?, { budgetMB }?) -> caps   (lab.js: lab.caps)
 //   isSmall(navigator)  a phone or tablet, or a device reporting 4 GB of memory or less (lab.js: SMALL_DEVICE)
-//   loading, loaded, noFit, tryAgain   crash memory (below)
+//   loading, loaded, noFit, tryAgain   crash memory (below): a build that killed this tab is not started again unasked
+//   batchHeld, batchBuilt              crash memory for batches (below): after a batched build killed this tab
 //   FEATURES            what each gated feature needs: desktop (a hardware GPU; warned on a phone or tablet), gpuMB (GPU
 //                       memory it holds while in use); exported for the tests
 //   assess(...)         the machine: small, software, memGB, the GPU's limits; exported for the tests
@@ -22,7 +23,7 @@
 export const FEATURES = {
   m: { label: 'R3GAN2-M', desktop: true },
   l: { label: 'R3GAN2-L', desktop: true },
-  flux2: { label: 'the full FLUX.2 decoder', desktop: true, gpuMB: 448 }, // flux2dec.js holds 412 MB: weights, three registers of activations
+  flux2: { label: 'the full FLUX.2 decoder', desktop: true, gpuMB: 400 }, // flux2dec.js holds 366 MB: weights, peak-sized registers with aliased attention
   glevel8: { label: 'globe level 8', desktop: true }, // 655,362 tiles; offered wherever its build then fits (fitBeside)
 };
 
@@ -45,29 +46,86 @@ export async function fitBeside(tryAll, held, drop, mayDrop = () => true) {
   return { result, dropped };
 }
 
-// Crash memory, for both pages: loading(item) just before a large load (a model's weights: s, m, l, ffhq; the full
-// decoder: flux2), loaded(item) once it is built and has run. A marker still there as the next page opens means that
-// load killed the tab: it is recorded as not fitting (noFit), until tryAgain(item) (a click on it). A page left normally
-// (pagehide) clears the marker. No storage (private mode): no memory, never an error.
-// ponytail: one marker for the browser; two tabs loading at once can blame each other's load.
+// Crash memory, for both pages: loading(item) once a large load's bytes are all here and its GPU build is finishing (a
+// model's weights: s, m, l, ffhq; the full decoder: flux2), loaded(item) once it is built and has run. A marker still
+// there as this tab's next page opens means that build killed the tab: it is recorded as not fitting (noFit), until
+// tryAgain(item) (a click on it).
+// The marker is the tab's own (sessionStorage, which a reload after a crash keeps), so another tab's load is never
+// blamed. The download is not marked: a tab closed or killed while it waits on the network says nothing about memory.
+// A page left normally (pagehide) clears the marker, and so does a hidden tab, which the browser may discard at any
+// time. The record is the browser's (localStorage). No storage (private mode): no memory, never an error.
+// ponytail: a crash is remembered only when the same tab reloads (not when the crashed tab is closed), and only from
+// the last byte on (not a tab killed earlier, as the weights stream to the GPU). A heartbeat in localStorage would
+// cover the first, a marker from the first upload the second.
+// Batches (lab.js builds a network for up to 256 tiles at once, and grows its buffers while running): such a build or
+// growth marks the model and 'batch' together, loading(code, 'batch'). A tab it kills blames the model first, as any
+// build's does (noFit: greyed, never started unasked, nor a larger one), and holds the batches, for this tab alone:
+//   - the next build is for one tile at a time (batchHeld), and its network is not grown;
+//   - once that build has succeeded (batchBuilt), the build after it may use batches again;
+//   - a second tab killed with batches keeps them off in this tab for good.
+// The state is the tab's (sessionStorage 'r3gan2-batch'): '1' held after one, 'again' being tried again, 'off'.
+// A batched build can also take the whole machine down (a GPU timeout the driver does not recover from), and a restart
+// loses sessionStorage. So a batched build also leaves the browser a marker with its time (localStorage BATCHLOAD); one
+// found older than a minute (a build is seconds; a younger one is another tab's, under way) holds batches in every tab
+// for a day (BATCHOFF, the time it ends).
 const LOADING = 'r3gan2-loading',
-  NOFIT = 'r3gan2-nofit-';
-const store = (f) => {
+  BATCH = 'r3gan2-batch',
+  BATCHLOAD = 'r3gan2-batchload',
+  BATCHOFF = 'r3gan2-batchoff',
+  NOFIT = 'r3gan2-nofit2-'; // (r3gan2-nofit-: the records of an earlier marker shared by every tab, which blamed loads falsely; left unread)
+const store = (f, where = 'localStorage') => {
   try {
-    return f(localStorage);
+    return f(globalThis[where]);
   } catch (e) {
     return null;
   }
 };
-store((s) => {
+const tab = (f) => store(f, 'sessionStorage');
+const visible = () => typeof document === 'undefined' || !document.hidden;
+tab((s) => {
   const k = s.getItem(LOADING);
-  if (k) s.setItem(NOFIT + k, '1');
+  for (const item of k ? k.split(' ') : [])
+    if (item === 'batch') {
+      s.setItem(BATCH, s.getItem(BATCH) ? 'off' : '1'); // (set already: 'again', so the second)
+      store((l) => l.removeItem(BATCHLOAD)); // this tab's own: held here, as above
+    } else store((l) => l.setItem(NOFIT + item, '1'));
   s.removeItem(LOADING);
 });
-if (typeof addEventListener === 'function')
-  addEventListener('pagehide', () => store((s) => s.removeItem(LOADING)));
-export const loading = (item) => store((s) => s.setItem(LOADING, item));
-export const loaded = (item) => store((s) => s.getItem(LOADING) === item && s.removeItem(LOADING));
+store((l) => {
+  l.removeItem(LOADING); // the earlier, shared marker
+  const t = +l.getItem(BATCHLOAD);
+  if (t && Date.now() - t > 60e3) {
+    l.setItem(BATCHOFF, String(Date.now() + 864e5));
+    l.removeItem(BATCHLOAD);
+  }
+});
+let batchMarked = false; // this tab left BATCHLOAD
+const unmark = () => {
+  if (batchMarked) store((l) => l.removeItem(BATCHLOAD));
+  batchMarked = false;
+};
+if (typeof addEventListener === 'function') {
+  const clear = () => (tab((s) => s.removeItem(LOADING)), unmark());
+  addEventListener('pagehide', clear);
+  if (typeof document !== 'undefined')
+    document.addEventListener('visibilitychange', () => visible() || clear());
+}
+// loading(item) or loading(item, 'batch'); loaded(item) ends it, whatever was marked with it
+export const loading = (...items) => {
+  if (!visible()) return;
+  tab((s) => s.setItem(LOADING, items.join(' ')));
+  if (items.includes('batch')) batchMarked = !!store((l) => (l.setItem(BATCHLOAD, String(Date.now())), true));
+};
+export const loaded = (item) =>
+  tab((s) => {
+    if ((s.getItem(LOADING) || '').split(' ')[0] !== item) return;
+    s.removeItem(LOADING);
+    unmark();
+  });
+// whether this tab's builds are held to one tile at a time; and a build held so has succeeded
+export const batchHeld = () =>
+  ['1', 'off'].includes(tab((s) => s.getItem(BATCH))) || +store((l) => l.getItem(BATCHOFF)) > Date.now();
+export const batchBuilt = () => tab((s) => s.getItem(BATCH) === '1' && s.setItem(BATCH, 'again'));
 export const noFit = (item) => !!store((s) => s.getItem(NOFIT + item));
 export const tryAgain = (item) => store((s) => s.removeItem(NOFIT + item));
 export const NOFIT_WHY = 'didn’t fit here last time',
@@ -110,18 +168,44 @@ export function createCaps(nav, adapter, device, features = FEATURES, { budgetMB
     return m.small ? { ok: true, why: '', warn: WARN_WHY } : yes;
   }
   // WebGPU does not say how much memory is free, so this asks for that much, sees whether it came (an out-of-memory
-  // error says no), and frees it at once.
+  // error says no), and frees it at once. Pass { yield: true } during active rendering to allocate smaller 128 MiB
+  // chunks with a macrotask yield between chunks (each in its own synchronous error scope) so multi-hundred-MiB probes
+  // never cause a synchronous multi-frame rAF freeze.
   // Limitation: a system that lends the GPU its main memory (Windows does) can say yes and then run slowly; scoped()
   // and the GPU-lost notice cover what this misses. A timed test after the allocation would catch it.
-  async function room(mb) {
-    const chunk = Math.min(256 * 2 ** 20, m.limits.buffer),
+  async function room(mb, { yield: yieldChunk = false } = {}) {
+    let left = Math.ceil(mb * 2 ** 20);
+    if (!(left > 0)) return true;
+    const chunk = Math.min((yieldChunk ? 128 : 256) * 2 ** 20, m.limits.buffer),
       bufs = [];
-    device.pushErrorScope('out-of-memory');
-    for (let left = mb * 2 ** 20; left > 0; left -= chunk)
-      bufs.push(device.createBuffer({ size: Math.min(chunk, left), usage: 0x80 })); // 0x80: GPUBufferUsage.STORAGE
-    const err = await device.popErrorScope();
-    for (const b of bufs) b.destroy();
-    return !err;
+    if (!yieldChunk) {
+      device.pushErrorScope('out-of-memory');
+      let pop;
+      try {
+        for (; left > 0; left -= chunk)
+          bufs.push(device.createBuffer({ size: Math.min(chunk, left), usage: 0x80 })); // 0x80: GPUBufferUsage.STORAGE
+      } finally {
+        pop = device.popErrorScope();
+        for (const b of bufs) b.destroy();
+      }
+      return !(await pop);
+    }
+    try {
+      for (; left > 0; left -= chunk) {
+        device.pushErrorScope('out-of-memory');
+        let pop;
+        try {
+          bufs.push(device.createBuffer({ size: Math.min(chunk, left), usage: 0x80 })); // 0x80: GPUBufferUsage.STORAGE
+        } finally {
+          pop = device.popErrorScope();
+        }
+        if (await pop) return false;
+        if (left > chunk) await new Promise((r) => setTimeout(r, 0));
+      }
+      return true;
+    } finally {
+      for (const b of bufs) b.destroy();
+    }
   }
   // Whether mib could be had once `freed` MiB now held is let go, asked while it is still held: room() for what
   // would still be missing; under a budget, by its sums (heldMiB: all that is held now, the part to free included).
@@ -144,14 +228,19 @@ export function createCaps(nav, adapter, device, features = FEATURES, { budgetMB
       device.pushErrorScope('out-of-memory');
       device.pushErrorScope('validation');
       let value = null,
-        err = null;
+        err = null,
+        vp,
+        op;
       try {
-        value = await t.make();
+        const res = t.make();
+        value = res && typeof res.then === 'function' ? await res : res;
       } catch (e) {
         err = e;
+      } finally {
+        vp = device.popErrorScope();
+        op = device.popErrorScope();
       }
-      const v = await device.popErrorScope(),
-        oom = await device.popErrorScope();
+      const [v, oom] = await Promise.all([vp, op]);
       if (!(v || oom || err)) return { value, index };
       if (value)
         try {

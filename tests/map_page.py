@@ -18,7 +18,7 @@ check.failed = 0
 
 with sync_playwright() as p:
     b = p.chromium.launch(channel='chrome', headless=not __import__('os').environ.get('HEADED'), args=['--enable-unsafe-webgpu'])
-    c = b.new_context(viewport={'width': 1200, 'height': 800})
+    c = b.new_context(service_workers='block', viewport={'width': 1200, 'height': 800})
     pg = c.new_page(); errors = []
     pg.on('console', lambda m: errors.append(m.text) if m.type == 'error' else None)
     pg.on('pageerror', lambda e: errors.append(str(e)))
@@ -26,8 +26,9 @@ with sync_playwright() as p:
     g = lambda: pg.evaluate(G)
     pressed = lambda sel: pg.get_attribute(sel, 'aria-pressed')
 
-    # the flat map, as map.html: All classes fills its view
-    pg.goto(URL, wait_until='load')
+    # the flat map, as map.html: All classes fills its view (ng=0: the small noise globe starts hidden, its field on; it is
+    # shown by its button further down. Shown by default: the panel pages below, which do not pass ng)
+    pg.goto(URL + '?ng=0', wait_until='load')
     pg.wait_for_function(f'{V} && {V}.viewTotal > 20 && {V}.left === 0 && {V}.made > 20', timeout=180000)
     s = v(); check(s['layout'] == 'all', f"starts on All classes and fills its view: {s['made']} made of {s['viewTotal']}")
     check(pressed('.lbtn[data-l="all"]') == 'true' and pg.locator('.lbtn[data-l="globe"]').is_enabled(), 'three layouts offered; Globe enabled')
@@ -71,7 +72,7 @@ with sync_playwright() as p:
     check(g()['rot'] != r0 and pg.evaluate(line) > w0 + 300, 'out of Draw mode a drag turns the globe, and the path turns with it')
     pg.click('#pathclear'); pg.wait_for_timeout(300); check(not shown('pathwin') and pg.evaluate(line) < w0 + 300, 'Clear removes it')
     vis = pg.evaluate('''() => ['map', 'globe', 'labels', 'mini', 'gmini', 'minicap', 'minisize'].map((i) => document.getElementById(i).offsetWidth > 0)''')
-    check(vis == [False, True, True, False, False, False, False], f'the globe takes the map\'s place; the noise globe is off by default: {vis}')
+    check(vis == [False, True, True, False, False, False, False], f'the globe takes the map\'s place; the noise globe is hidden (ng=0): {vis}')
     dis = pg.evaluate('''() => ['size', 'draw', 'fillk', 'span', 'soft', 'trunc', 'pause', 'teleport', 'zin'].map((i) => document.getElementById(i).disabled)''')
     check(dis == [False, False, True, False, False, False, False, False, False], f'Fill is off on the globe; Region size (its level) and the rest work: {dis}')
     # the Fill buttons on the globe: Nearest pressed, its title says it is the only order, the others disabled
@@ -148,24 +149,24 @@ with sync_playwright() as p:
     check(ok, f"Conv alone: a new seed remakes the latents in view ({g()['previews'] - p0} of {n0})")
     pg.keyboard.press('+'); pg.keyboard.press('+'); pg.wait_for_timeout(1200)
     pg.click('.dtog[data-d="taef2"]'); pg.wait_for_function(f'{G}.made > {m2}', timeout=120000); check(True, 'TAEF2 back on: tiles are decoded again')
-    # the noise globe: hidden by default (its noise is under the tiles already); shown, it steers the class it names
+    # the noise globe: hidden here by ng=0 (its noise is under the tiles already); shown, it steers the class it names, and
+    # the link drops ng (shown is the default)
     N = 'window.__noise'
     pg.wait_for_function(f'{V}.left === 0', timeout=180000); e2 = g()['epoch']; pg.click('#ngon')
     pg.wait_for_function(f'{N} && {N}.shown && {N}.tiles >= 20', timeout=120000); pg.wait_for_timeout(600)
     cap = pg.inner_text('#minicap'); code = pg.inner_text('#ngcode'); txt = pg.inner_text('#stats')
-    check(g()['epoch'] == e2 and 'Noise for' in cap and 'Shift' in cap and 'Centre:' in txt and 'ng=1' in pg.url, f'the noise globe shows without making tiles again: caption {cap.splitlines()[0]!r}, readout line, link')
-    check('as every class' in code and not pg.evaluate("document.getElementById('noiserow').hidden"), f'its code shows in Advanced: {code!r}')
+    check(g()['epoch'] == e2 and 'drag to spin' in cap and '% of ' in cap and 'variation' in cap and 'ng=' not in pg.url, f'the noise globe shows without making tiles again: caption {cap!r}, link')
+    check('0, 0, 0' in code, f'its code shows in Advanced: {code!r}')
     mb = pg.locator('#gmini').bounding_box(); mx, my = mb['x'] + mb['width'] / 2, mb['y'] + mb['height'] / 2
     def spin(dx=6, dy=-3):
         pg.mouse.move(mx, my); pg.mouse.down()
         for k in range(10): pg.mouse.move(mx + dx * k, my + dy * k)
         pg.wait_for_timeout(150); pg.mouse.up()
     pg.wait_for_function(f'{V}.left === 0', timeout=180000); n0 = pg.evaluate(N); e3 = g()['epoch']; spin(); pg.wait_for_timeout(400); n1 = pg.evaluate(N); s = g()
-    check(len(n1['spun']) >= 1 and n1['Mm'] == n0['Mm'] and s['epoch'] == e3 and 0 < s['stale'] < s['madeCells'], f"a spin turns the named class's noise only ({list(n1['spun'])}) and remakes its tiles only: {s['stale']} of {s['madeCells']}")
+    check(len(n1['spun']) >= 1 and s['epoch'] == e3 and 0 < s['stale'] < s['madeCells'], f"a spin turns the named class's noise only ({list(n1['spun'])}) and remakes its tiles only: {s['stale']} of {s['madeCells']}")
     pg.wait_for_timeout(1300)  # the link follows within a second
-    check(n1['view'] != n0['view'] and 'as every class' not in pg.inner_text('#ngcode') and 'nc=' in pg.url, f"the small globe turns, its code and the link follow: {pg.inner_text('#ngcode')!r}")
-    pg.keyboard.down('Shift'); spin(-5, 4); pg.keyboard.up('Shift'); pg.wait_for_timeout(300); n2 = pg.evaluate(N)
-    check(n2['Mm'] != n1['Mm'] and g()['epoch'] > e3, "a Shift-spin turns every class's noise")
+    check(n1['view'] != n0['view'] and '0, 0, 0' not in pg.inner_text('#ngcode') and 'nc=' in pg.url, f"the small globe turns, its code and the link follow: {pg.inner_text('#ngcode')!r}")
+    n2 = n1  # (a Shift-spin once turned every class's noise: gone, a spin turns the named class's only)
     v0 = n2['view']; pg.mouse.move(cx, cy); pg.mouse.down(); pg.mouse.move(cx + 80, cy + 30, steps=8); pg.wait_for_timeout(150); pg.mouse.up(); pg.wait_for_timeout(300); n3 = pg.evaluate(N)
     check(n3['view'] == v0 and max(abs(a - b) for a, b in zip(n3['front'], n3['centre'])) < 1e-3, "turning the class globe leaves the noise globe still, facing the centre's noise")
     # M is the minimap's key: the noise globe stays
@@ -202,7 +203,7 @@ with sync_playwright() as p:
     pg.wait_for_function(f'{V}.made > {m4}', timeout=60000); check(True, 'and those tiles are made again')
     pg.wait_for_function(f'{V}.left === 0', timeout=180000)
     pg.keyboard.press('n'); pg.wait_for_timeout(500)  # N: the noise globe's key
-    check(pg.evaluate("document.getElementById('gmini').offsetWidth") == 0 and 'ng=' not in pg.url and 'Centre:' not in pg.inner_text('#stats'), 'off again: no noise globe, no readout line, not in the link')
+    check(pg.evaluate("document.getElementById('gmini').offsetWidth") == 0 and 'ng=0' in pg.url and 'Centre:' not in pg.inner_text('#stats'), 'off again: no noise globe, no readout line, ng=0 in the link')
     pg.wait_for_function(f'{V}.left === 0', timeout=180000)
     # Conv alone on the flat map: a new seed makes the latents shown again (no stale tiles)
     pg.click('.dtog[data-d="taef2"]'); pg.wait_for_timeout(500); s = v(); p0, n0 = s['previews'], s['viewTotal']; pg.click('#nnext')
@@ -225,20 +226,20 @@ with sync_playwright() as p:
     TOG = "[...document.querySelectorAll('.dtog')].map((b) => [b.dataset.d, b.getAttribute('aria-pressed'), b.disabled, getComputedStyle(b, '::before').content])"
     pgd = c.new_page(); pgd.goto(URL.split('?')[0] + '?nf=0&n=1', wait_until='load'); pgd.wait_for_function(f'{V} && {V}.made > 0', timeout=180000)
     st = pgd.evaluate(TOG); pgd.close()
-    check([s[:3] for s in st] == [['conv', 'true', False], ['taef2', 'true', False], ['flux2', 'true', False]] and all('✓' in s[3] for s in st[:2]) and '…' in st[2][3], f'the decoders by default: all three on, Conv and TAEF2 ticked, FLUX.2 pending: {st}')
-    # FLUX.2 on but its decoder not loaded shows pending, not ticked: at the default view (it loads only where a view
-    # draws 256 px) it is pressed, marked pending (data-pending, '…' for the tick), not busy, its title says it loads when
-    # you zoom in. At 140 px a tile, where refining starts: busy while it loads (aria-busy seen true), then ticked once
-    # loaded (__lab.full.wgsl), no longer pending or busy.
-    FX = "(() => { const b = document.querySelector('.dtog[data-d=flux2]'); return [b.getAttribute('aria-pressed'), b.hasAttribute('data-pending'), b.getAttribute('aria-busy'), getComputedStyle(b, '::before').content, b.title, __lab.full.wgsl]; })()"
+    check([s[:3] for s in st] == [['conv', 'true', False], ['taef2', 'true', False], ['flux2', 'true', False]] and all('✓' in s[3] for s in st), f'the decoders by default: all three on and ticked (FLUX.2 on looks on, loaded or not): {st}')
+    # FLUX.2 on but its decoder not loaded looks on (ticked), marked pending (data-pending): at the default view (it
+    # loads only where a view draws 256 px) it is pressed, not busy, and its title and the line under the decoders
+    # (#dechelp) say it loads when you zoom in. At 140 px a tile, where refining starts: busy while it loads (aria-busy
+    # seen true), then loaded (__lab.full.wgsl), no longer pending or busy, and the line no longer speaks of loading.
+    FX = "(() => { const b = document.querySelector('.dtog[data-d=flux2]'); return [b.getAttribute('aria-pressed'), b.hasAttribute('data-pending'), b.getAttribute('aria-busy'), getComputedStyle(b, '::before').content, b.title, __lab.full.wgsl, document.getElementById('dechelp').textContent]; })()"
     pgd = c.new_page(); pgd.on('pageerror', lambda e: errors.append(str(e))); pgd.goto(URL.split('?')[0] + '?nf=0&n=1', wait_until='load'); pgd.wait_for_function(f'{V} && {V}.left === 0 && {V}.made > 0', timeout=180000)
     st = pgd.evaluate(FX); pgd.close()
-    check(st[0] == 'true' and st[1] and st[2] != 'true' and '✓' not in st[3] and '…' in st[3] and 'loads when you zoom in' in st[4] and not st[5], f'FLUX.2 at the default view: pressed, pending, not loaded: {st[:4]}, title …{st[4][-40:]!r}, loaded {st[5]}')
+    check(st[0] == 'true' and st[1] and st[2] != 'true' and '✓' in st[3] and 'loads when you zoom in' in st[4] and not st[5] and 'Zoom in close and FLUX.2 loads' in st[6], f'FLUX.2 at the default view: pressed, ticked, pending, not loaded: {st[:4]}, title …{st[4][-40:]!r}, loaded {st[5]}, line {st[6]!r}')
     BUSY = "window.__busy = []; new MutationObserver((ms) => { for (const m of ms) if (m.target.dataset && m.target.dataset.d === 'flux2') window.__busy.push(m.target.getAttribute('aria-busy')); }).observe(document, { subtree: true, attributes: true, attributeFilter: ['aria-busy'] });"
     pgd = c.new_page(); pgd.on('pageerror', lambda e: errors.append(str(e))); pgd.add_init_script(BUSY); pgd.goto(URL.split('?')[0] + '?layout=all&nf=0&mini=0&zoom=140', wait_until='load')
     pgd.wait_for_function('window.__lab && __lab.full.wgsl', polling=200, timeout=300000); pgd.wait_for_timeout(500)
     st = pgd.evaluate(FX); busy = pgd.evaluate('window.__busy'); pgd.close()
-    check('true' in busy and st[0] == 'true' and not st[1] and st[2] != 'true' and '✓' in st[3] and 'load' not in st[4].lower(), f'FLUX.2 at 140 px a tile: busy while it loads (aria-busy {busy}), then ticked: {st[:4]}, title …{st[4][-40:]!r}')
+    check('true' in busy and st[0] == 'true' and not st[1] and st[2] != 'true' and '✓' in st[3] and 'load' not in st[4].lower() and 'loads' not in st[6], f'FLUX.2 at 140 px a tile: busy while it loads (aria-busy {busy}), then loaded: {st[:4]}, title …{st[4][-40:]!r}, line {st[6]!r}')
     # TAEF2 off, with FLUX.2 on (the default): Conv alone. FLUX.2 is not made the decoder (no GET of its weights, the lab's
     # decoder stays TAEF2) and keeps its pressed state, idle (its title says so); a pan brings new tiles that get latents
     # only (no decode), and nothing dims. TAEF2 on again: decoding resumes and the view completes.
@@ -265,14 +266,14 @@ with sync_playwright() as p:
     def rail(pr, what):
         sw, cw, bad = pr.evaluate(RAIL); check(sw <= cw and not bad, f'the panel fits ({what}): scroll width {sw} of {cw}, past its edge: {bad}')
     # The screen shows only what the decoders on make. A filled view (the flat map; the globe), TAEF2 off: once the fill is
-    # done, no tile in view is drawn from a decode (each shows its latent: PREVIEW, and no size above the latent's held),
+    # done, no tile in view is drawn from a decode (each shows its latent: PREVIEW, and none of the decodes' sizes, 64 px and up, held),
     # none dimmed meanwhile, FLUX.2's weights never asked for. TAEF2 on: the view is decoded again. [tiles in view, drawn
     # from a decode, refined] from the stores' tables (bits: PREVIEW 1, REFINED 4).
     DECF = """(() => { const F = __tiles.flat, on = F.onScreen, big = F.tiers.slice(2, 5), seen = new Set(); let n = 0, d = 0, r = 0;
         for (const T of F.tiers.slice(0, 5)) for (const k of T.keys()) if (!seen.has(k) && (!on || on(k))) { seen.add(k); n++;
             if (!F.table.flagOf(k, 1) || big.some((t) => t.has(k))) d++; if (F.table.flagOf(k, 4)) r++; } return [n, d, r]; })()"""
-    DECG = """(() => { const S = __tiles.globe, on = S.onScreen, T = S.tiers.slice(0, -1); let n = 0, d = 0, r = 0;
-        for (const c of T[0].keys()) if (!on || on(c)) { n++; if (!S.table.flagOf(c, 1) || T.slice(1).some((t) => t.has(c))) d++; if (S.table.flagOf(c, 4)) r++; } return [n, d, r]; })()"""
+    DECG = """(() => { const S = __tiles.globe, on = S.onScreen, big = S.tiers.slice(2, 5); let n = 0, d = 0, r = 0;
+        for (const c of S.tiers[0].keys()) if (!on || on(c)) { n++; if (!S.table.flagOf(c, 1) || big.some((t) => t.has(c))) d++; if (S.table.flagOf(c, 4)) r++; } return [n, d, r]; })()"""
     DIMMAX = "window.__dm = 0; setInterval(() => { const o = window.__globe && __globe.on ? __globe : window.__v2; if (o) __dm = Math.max(__dm, o.dimmed[0]); }, 50);"
     for what, q, V_, DEC in [('the flat map', '', V, DECF), ('the globe', '&layout=globe', G, DECG)]:
         pgd = c.new_page(); got = []; pgd.on('pageerror', lambda e: errors.append(str(e)))
@@ -316,35 +317,37 @@ with sync_playwright() as p:
             new MutationObserver(() => seen.push(st.textContent)).observe(st, { childList: true, characterData: true, subtree: true });
             window.__sayDone = false; __lab.setOptions({ decoder: 'flux2' }).finally(() => { window.__sayDone = true; });
             setTimeout(() => __lab.loadFull().catch(() => {}), 300); }"""
-        cs = b.new_context(viewport={'width': 1000, 'height': 700}); pgd = cs.new_page(); pgd.on('pageerror', lambda e: errors.append(str(e))); held = []
+        cs = b.new_context(service_workers='block', viewport={'width': 1000, 'height': 700}); pgd = cs.new_page(); pgd.on('pageerror', lambda e: errors.append(str(e))); held = []
         pgd.route('**/vae_dec.bin*', lambda r: held.append(r) if r.request.method == 'GET' else r.continue_())
         pgd.goto(URL.split('?')[0] + '?nf=0&n=1&flux=0', wait_until='load'); pgd.wait_for_function(f'{V} && {V}.made > 0', timeout=180000)
         pgd.evaluate(SAY); pgd.wait_for_timeout(1500); nh = len(held)
         for r in held: r.continue_()
         pgd.unroute('**/vae_dec.bin*'); pgd.wait_for_function('window.__sayDone', timeout=300000); seen = pgd.evaluate('window.__say'); cs.close()
         check(nh == 1 and any('Starting the FLUX.2 decoder' in s for s in seen), f"a quiet FLUX.2 load during a loud one leaves its messages: {nh} GET held; shown {list(dict.fromkeys(s[:40] for s in seen if s))}")
-    pgd = c.new_page(); pgd.route('**/vae_dec.json*', lambda r: r.abort()); pgd.goto(URL.split('?')[0] + '?nf=0&n=1', wait_until='load'); pgd.wait_for_function(f'{V} && {V}.made > 0', timeout=180000)
+    # (a 404, the servers' own no: a check that cannot be made counts as maybe there, lab.js fullDecoderAt)
+    pgd = c.new_page(); pgd.route('**/vae_dec.json*', lambda r: r.fulfill(status=404)); pgd.goto(URL.split('?')[0] + '?nf=0&n=1', wait_until='load'); pgd.wait_for_function(f'{V} && {V}.made > 0', timeout=180000)
     st = pgd.evaluate(TOG)
     check([s[:3] for s in st] == [['conv', 'true', False], ['taef2', 'true', False], ['flux2', 'false', True]] and '✓' not in st[2][3], f'FLUX.2 not available: disabled and shown off, no tick: {st}')
-    # a decoder click there keeps the link's FLUX.2 setting (flux=1, for a machine that has it), shows FLUX.2 off and does not switch to it
+    # a decoder click there does not write FLUX.2 off into the link (flux is the reader's choice only: none here, so a
+    # machine that has FLUX.2 opens the link with it on), shows FLUX.2 off and does not switch to it
     for _ in range(2): pgd.evaluate("document.querySelector('.dtog[data-d=conv]').click()"); pgd.wait_for_timeout(400)
     fx = (re.search(r'[?&]flux=(\d)', pgd.url) or [None, None])[1]; st2 = pgd.evaluate(TOG)[2][1]; dec = pgd.evaluate('window.__lab.options.decoder'); pgd.close()
-    check(fx == '1' and st2 == 'false' and dec == 'taef2', f'FLUX.2 not available, Conv off and on: the link keeps flux={fx}, FLUX.2 shows pressed={st2}, decoder {dec}')
+    check(fx != '0' and st2 == 'false' and dec == 'taef2', f'FLUX.2 not available, Conv off and on: the link does not say FLUX.2 off (flux={fx}), FLUX.2 shows pressed={st2}, decoder {dec}')
     # The panel never scrolls sideways (rail, above), at 1200 px and at a phone's 390 px. States: the noise globe on (its
     # Noise row), Advanced open, Draw on, Use more GPU memory on with a 70-letter GPU name, the globe (its Fill buttons,
     # all but Nearest disabled), TAEF2 off (FLUX.2 idle); then FLUX.2 not available with the GPU line's longest form (four screenfuls
     # refused). (FLUX.2 ticked: above, at 140 px a tile.)
     for w, h in ((1200, 900), (390, 844)):
-        cr = b.new_context(viewport={'width': w, 'height': h}); pr = cr.new_page(); pr.on('pageerror', lambda e: errors.append(str(e)))
-        pr.goto(URL.split('?')[0] + '?n=1&ng=1', wait_until='load'); pr.wait_for_function(f'{V} && {V}.made > 0', timeout=180000)
-        pr.wait_for_function("!document.getElementById('noiserow').hidden", timeout=180000); rail(pr, f'{w} px, noise globe on')
+        cr = b.new_context(service_workers='block', viewport={'width': w, 'height': h}); pr = cr.new_page(); pr.on('pageerror', lambda e: errors.append(str(e)))
+        pr.goto(URL.split('?')[0] + '?n=1', wait_until='load'); pr.wait_for_function(f'{V} && {V}.made > 0', timeout=180000)
+        pr.wait_for_function("!document.getElementById('minicap').hidden", timeout=180000); rail(pr, f'{w} px, noise globe on')
         pr.evaluate("document.querySelector('details').open = true"); rail(pr, f'{w} px, Advanced open')
         pr.evaluate("document.getElementById('draw').click()"); rail(pr, f'{w} px, Draw on'); pr.evaluate("document.getElementById('draw').click()")
         pr.evaluate("__lab.gpuName = 'W'.repeat(70); document.getElementById('bigmem').click()"); pr.wait_for_function("__v2.mem.on && document.getElementById('gpu').textContent.includes('WWWW')", timeout=60000)
         rail(pr, f'{w} px, more GPU memory, a 70-letter GPU name')
         pr.evaluate("document.querySelector('.lbtn[data-l=globe]').click()"); pr.wait_for_function(f'{G} && {G}.on', timeout=180000); pr.wait_for_timeout(500); rail(pr, f'{w} px, the globe')
         pr.evaluate("document.querySelector('.dtog[data-d=taef2]').click()"); pr.wait_for_timeout(300); rail(pr, f'{w} px, the globe, TAEF2 off'); pr.close()
-        pr = cr.new_page(); pr.route('**/vae_dec.json*', lambda r: r.abort()); pr.goto(URL.split('?')[0] + '?nf=0&n=1&mem=1&capmb=300', wait_until='load')
+        pr = cr.new_page(); pr.route('**/vae_dec.json*', lambda r: r.fulfill(status=404)); pr.goto(URL.split('?')[0] + '?nf=0&n=1&mem=1&capmb=300', wait_until='load')
         pr.wait_for_function(f'{V} && {V}.made > 0', timeout=180000); pr.evaluate("document.querySelector('details').open = true"); pr.wait_for_timeout(300)
         rail(pr, f"{w} px, FLUX.2 not available, the GPU line {pr.evaluate('document.getElementById(`gpu`).textContent')[-40:]!r}"); cr.close()
     # the minimap: a dragged rectangle (of the map's shape) becomes the view; a click goes there; M or its button hides it
@@ -520,12 +523,12 @@ with sync_playwright() as p:
     # The globe's names and grid are drawn by WebGPU with its tiles (globeview.js), placed only when something they depend on changed:
     # complete and still for 2 s, placed at most once. After each change below, the names showing are those a forced placement gives (to
     # All classes and back: the view's show()): the shot after the change and the one after the forced placement the same (same()).
-    # #labels (the 2D layer) is empty with no path and holds the path once one is drawn. (#stats is hidden, as its text changes; and the
+    # #labels (the 2D layer) is empty with no path and holds the path once one is drawn. (#stats and the GPU card are hidden, as their text and chart change; and the
     # path window's frame, as the forced placement clears it.)
     pg9 = c.new_page(); pg9.on('console', lambda m: (errors if m.type == 'error' else warns).append(m.text) if m.type in ('error', 'warning') else None)
     pg9.on('pageerror', lambda e: errors.append(str(e)))
     pg9.goto(URL.split('?')[0] + '?flux=0&nf=0&n=1&layout=globe&glevel=5', wait_until='load'); pg9.bring_to_front(); pg9.mouse.move(5, 5)
-    pg9.add_style_tag(content='#stats { display: none !important; } #pathcv { visibility: hidden !important; }')
+    pg9.add_style_tag(content='#stats, #gpucard { display: none !important; } #pathcv { visibility: hidden !important; }')
     def gstill():  # the view complete, then nothing more made for 1.4 s
         pg9.wait_for_function(GLOBE_READY, polling=100, timeout=180000); last = None
         while (s := pg9.evaluate('[__globe.made, __globe.previews, __globe.left]')) != last: last = s; pg9.wait_for_timeout(1400)
@@ -557,14 +560,14 @@ with sync_playwright() as p:
     check(o9 == 0, f'the globe, the path cleared: #labels empty again ({o9} pixels with alpha > 0)')
     pg9.set_viewport_size({'width': 1000, 'height': 700}); pg9.wait_for_timeout(500); after('the window made smaller')
     pg9.close()
-    # Stale tiles dimmed: after a truncation change, the tiles in view not yet made again read as stale (drawn dimmed:
+    # Stale tiles dimmed (keep=1; by default a slider's new value clears the map, below): after a truncation change, the tiles in view not yet made again read as stale (drawn dimmed:
     # __v2.dimmed / __globe.dimmed: [stale, of them fully dimmed at once (STALE_OLD), not]) and those made again do not, and none
     # skipped the fade; a second change part way keeps the stale ones dim (STALE_OLD); once the view is full again none is stale.
     SETT = "(x) => { const s = document.getElementById('trunc'); s.value = x; s.dispatchEvent(new Event('input')); }"
     MID = "(() => { const d = %s.dimmed; return d[0] > 0 && d[2] > 0; })()"
     for what, q, V_, READY in [('the flat map', '', '__v2', FLAT_READY), ('the globe', '&layout=globe', '__globe', GLOBE_READY)]:
         ps = c.new_page(); ps.on('console', lambda m: (errors if m.type == 'error' else warns).append(m.text) if m.type in ('error', 'warning') else None); ps.on('pageerror', lambda e: errors.append(str(e)))
-        ps.goto(URL.split('?')[0] + '?flux=0&nf=0&n=1' + q, wait_until='load'); ps.bring_to_front(); ps.mouse.move(5, 5)
+        ps.goto(URL.split('?')[0] + '?flux=0&nf=0&n=1&keep=1' + q, wait_until='load'); ps.bring_to_front(); ps.mouse.move(5, 5)
         ps.wait_for_function(READY, polling=100, timeout=180000); d0 = ps.evaluate(V_ + '.dimmed')
         check(d0[0] == 0 and d0[2] > 0 and (V_ != '__v2' or ps.evaluate('__v2.drawn') == 'table'), f'{what}, full: none of the {d0[2]} tiles in view stale')
         ps.evaluate(SETT, 0.6); ps.wait_for_function(V_ + '.dimmed[0] > 0', polling=20, timeout=5000)
@@ -580,10 +583,20 @@ with sync_playwright() as p:
     # Dimming follows what is generated, not how it is decoded: on a full view, FP16 TAEF2 and then FP16 generator make every
     # tile again (the epoch moves) but dim none (the most __v2.dimmed / __globe.dimmed read stale over the 1.5 s after each
     # click, every frame). And a tile showing only its latent (latents first, lead=inf, paused before any decode) is not
-    # dimmed by a Truncation change: it was never decoded.
+    # dimmed by a Truncation change: it was never decoded (keep=1, as for every case below where tiles stay through a change).
     PEAK = """(V) => new Promise((done) => { const t0 = performance.now(); let peak = 0;
         (function f() { peak = Math.max(peak, window[V].dimmed[0]); if (performance.now() - t0 < 1500) requestAnimationFrame(f); else done(peak); })(); })"""
+    # Without keep=1 a Truncation change clears the view and makes it again from the centre: the epoch moves, no tile reads
+    # stale in any frame of the 1.5 s after it, and the view fills again.
     for what, q, V_, READY in [('the flat map', '', '__v2', FLAT_READY), ('the globe', '&layout=globe', '__globe', GLOBE_READY)]:
+        ps = c.new_page(); ps.on('console', lambda m: (errors if m.type == 'error' else warns).append(m.text) if m.type in ('error', 'warning') else None); ps.on('pageerror', lambda e: errors.append(str(e)))
+        ps.goto(URL.split('?')[0] + '?flux=0&nf=0&n=1' + q, wait_until='load'); ps.bring_to_front(); ps.mouse.move(5, 5)
+        ps.wait_for_function(READY, polling=100, timeout=180000); e0 = ps.evaluate(V_ + '.epoch'); ps.evaluate(SETT, 0.6); peak = ps.evaluate(PEAK, V_)
+        ps.wait_for_function(READY, polling=100, timeout=180000); d2 = ps.evaluate(V_ + '.dimmed')
+        check(peak == 0 and ps.evaluate(V_ + '.epoch') > e0 and d2[0] == 0 and d2[2] > 0, f'{what}, by default: a Truncation change clears the view (at most {peak} tiles stale meanwhile) and fills it again ({d2[2]} tiles, none stale)')
+        ps.close()
+    # The precision boxes, by default (the view cleared and made again) and, on the flat map, with keep=1 (decoded again in place):
+    for what, q, V_, READY in [('the flat map', '', '__v2', FLAT_READY), ('the globe', '&layout=globe', '__globe', GLOBE_READY), ('the flat map, keep=1', '&keep=1', '__v2', FLAT_READY)]:
         ps = c.new_page(); ps.on('console', lambda m: (errors if m.type == 'error' else warns).append(m.text) if m.type in ('error', 'warning') else None); ps.on('pageerror', lambda e: errors.append(str(e)))
         ps.goto(URL.split('?')[0] + '?flux=0&nf=0&n=1&zoom=25' + q, wait_until='load'); ps.bring_to_front(); ps.mouse.move(5, 5)
         ps.evaluate("document.querySelector('details').open = true"); got = []
@@ -595,7 +608,7 @@ with sync_playwright() as p:
         check(all(on and peak == 0 and de > 0 for _, on, peak, de in got), f'{what}: FP16 TAEF2, then FP16 generator: tiles made again, none dimmed ([box, enabled, most stale, epochs moved]: {got})')
         ps.close()
     ps = c.new_page(); ps.on('pageerror', lambda e: errors.append(str(e)))
-    ps.goto(URL.split('?')[0] + '?flux=0&nf=0&n=1&zoom=25&lead=inf', wait_until='load'); ps.bring_to_front(); ps.mouse.move(5, 5)
+    ps.goto(URL.split('?')[0] + '?flux=0&nf=0&n=1&zoom=25&lead=inf&keep=1', wait_until='load'); ps.bring_to_front(); ps.mouse.move(5, 5)
     ps.wait_for_function("window.__v2 && __v2.previews >= 300 && (document.getElementById('pause').click(), true)", polling=50, timeout=180000)
     ps.wait_for_timeout(600); s0 = ps.evaluate('[__v2.made, __v2.previews, __v2.dimmed]')
     ps.evaluate(SETT, 0.6); ps.wait_for_timeout(600); s1 = ps.evaluate('[__v2.made, __v2.epoch, __v2.dimmed]')
@@ -610,7 +623,7 @@ with sync_playwright() as p:
         (function f() { const d = window[V].dimmed; if (at === null && pv() > p0) at = d[0]; if ((at !== null && d[0] === 0) || performance.now() - t0 > 120000) done([at, d[0]]); else requestAnimationFrame(f); })(); })"""
     for what, q, V_, READY, key in [('the flat map', '', '__v2', FLAT_READY, 'ArrowRight'), ('the globe', '&layout=globe', '__globe', GLOBE_READY, 'ArrowLeft')]:
         ps = c.new_page(); ps.on('pageerror', lambda e: errors.append(str(e)))
-        ps.goto(URL.split('?')[0] + '?flux=0&nf=0&n=1&zoom=25' + q, wait_until='load'); ps.bring_to_front(); ps.mouse.move(5, 5)
+        ps.goto(URL.split('?')[0] + '?flux=0&nf=0&n=1&zoom=25&keep=1' + q, wait_until='load'); ps.bring_to_front(); ps.mouse.move(5, 5)
         ps.wait_for_function(READY, polling=100, timeout=180000); ps.click('#pause')
         ps.keyboard.down(key); ps.wait_for_timeout(500); ps.keyboard.up(key); ps.wait_for_timeout(1500)
         ps.evaluate(SETT, 0.6); ps.wait_for_timeout(400)
@@ -631,10 +644,10 @@ with sync_playwright() as p:
             else if (k !== undefined) { let n = 0; for (const x of s) if (!started.has(x)) n++; done([n, started.size]); L[m] = f; }
             return f(...a); }; };
         wrap('generate', 4); wrap('preview', 3); setTimeout(() => done([null, started.size]), 120000); })"""
-    cf = b.new_context(viewport={'width': 1000, 'height': 700})
+    cf = b.new_context(service_workers='block', viewport={'width': 1000, 'height': 700})
     for fl in ('', '&fill=hilbert'):
         ps = cf.new_page(); ps.on('pageerror', lambda e: errors.append(str(e)))
-        ps.goto(URL.split('?')[0] + '?flux=0&nf=0&n=1&layout=endless&zoom=15' + fl, wait_until='load'); ps.bring_to_front(); ps.mouse.move(5, 5)
+        ps.goto(URL.split('?')[0] + '?flux=0&nf=0&n=1&layout=endless&zoom=15&keep=1' + fl, wait_until='load'); ps.bring_to_front(); ps.mouse.move(5, 5)
         ps.wait_for_function("window.__v2 && __v2.drawn === 'pyramid' && __v2.viewTotal > 0 && __v2.left === 0 && __v2.made > 0", polling=200, timeout=400000)
         n0 = ps.evaluate('__v2.viewTotal'); ps.click('#pause'); ps.keyboard.press('-'); ps.wait_for_timeout(1500)
         n1, olds = ps.evaluate('__v2.viewTotal'), ps.evaluate(OLDS); ps.evaluate(SETT, 0.6); ps.wait_for_timeout(400)
@@ -649,7 +662,7 @@ with sync_playwright() as p:
     # kept latents never run short): off, most decodes run the generator again (Generated
     # about twice the tiles made); on, the 4,096 kept cover the view (Generated about the tiles made). Where the budget
     # (capmb) refuses 4, the fit steps down to 2 and the readout says so.
-    cm = b.new_context(viewport={'width': 1000, 'height': 700})
+    cm = b.new_context(service_workers='block', viewport={'width': 1000, 'height': 700})
     def mpage(q):
         pm = cm.new_page(); pm.on('console', lambda m: (errors if m.type == 'error' else warns).append(m.text) if m.type in ('error', 'warning') else None); pm.on('pageerror', lambda e: errors.append(str(e)))
         pm.goto(URL.split('?')[0] + '?flux=0&nf=0&n=1' + q, wait_until='load'); pm.bring_to_front(); pm.mouse.move(5, 5); return pm
@@ -696,7 +709,7 @@ with sync_playwright() as p:
     # are presented at most every 50 ms); (b) ArrowRight held 2 s: at least 0.8 of the rAF rate. (d) complete and still, then each
     # change, made by the page's own controls: the last tile of a refill after a new seed, a Conv switch (with Conv alone, so the tiles
     # show latents and the switch recolours them), hiding the rail; a screenshot 400 ms later equals one after a forced draw (the flat
-    # map: a pointer move; the globe: to All classes and back, which places its names afresh), mean under 0.5. (#stats and the minimaps
+    # map: a pointer move; the globe: to All classes and back, which places its names afresh), mean under 0.5. (#stats, the GPU card and the minimaps
     # are hidden, as their text and drawing have their own clocks.) All classes also: names worked out again while paused, 250 ms
     # after. (e) a path playing: at least 0.8 of the rAF rate.
     RATE = """([key, ms]) => new Promise((done) => { const get = new Function('return ' + key), p0 = get(), t0 = performance.now(); let n = 0;
@@ -727,7 +740,7 @@ with sync_playwright() as p:
         check(l1 > 0 and 12 <= p <= 21, f'{what}, 2 s of a still fill ({l0} -> {l1} tiles to go): {p:.1f} presents a second (rAF {r:.0f})')
         pd.keyboard.down('ArrowRight'); p, r = pd.evaluate(RATE, [P, 2000]); pd.keyboard.up('ArrowRight')
         check(p >= 0.8 * r, f'{what}, ArrowRight held 2 s: {p:.1f} presents a second, rAF {r:.1f}')
-        pd.add_style_tag(content='#stats, #mini, #minibtns, #minicap, #gmini { display: none !important; }')
+        pd.add_style_tag(content='#stats, #gpucard, #mini, #minibtns, #minicap, #gmini { display: none !important; }')
         def after(change, act):  # complete and still; the change; a shot 400 ms after it (after the refill's last tile, for a new seed)
             still(); act()
             if change != 'seed': pd.wait_for_timeout(400); a = shot()

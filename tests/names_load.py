@@ -35,7 +35,7 @@ HOOK = """(() => { const t = window.__t = { ready: -1, flat: { req: -1, made: -1
       const p = o(...a); Promise.resolve(p).then(() => { if (s.made < 0) { s.made = performance.now(); s.at = look(); } }, () => {}); return p; }; } } }); })()"""
 
 def first_made(b, q, view):
-    pg = b.new_context(viewport={'width': 1600, 'height': 1000}).new_page(); pg.set_default_timeout(180000)
+    pg = b.new_context(service_workers='block', viewport={'width': 1600, 'height': 1000}).new_page(); pg.set_default_timeout(180000)
     cdp = pg.context.new_cdp_session(pg); cdp.send('Emulation.setCPUThrottlingRate', {'rate': 4})
     pg.add_init_script(HOOK); pg.goto(URL + q, wait_until='load')
     pg.wait_for_function(f'window.__t.{view}.made > 0', polling=100)
@@ -43,7 +43,7 @@ def first_made(b, q, view):
 
 COLD = 15e6
 def cold(b, q, view):
-    pg = b.new_context(viewport={'width': 1600, 'height': 1000}).new_page(); pg.set_default_timeout(180000)
+    pg = b.new_context(service_workers='block', viewport={'width': 1600, 'height': 1000}).new_page(); pg.set_default_timeout(180000)
     cdp = pg.context.new_cdp_session(pg); cdp.send('Network.enable')
     cdp.send('Network.emulateNetworkConditions', {'offline': False, 'latency': 0, 'downloadThroughput': COLD, 'uploadThroughput': -1})
     pg.add_init_script(HOOK); pg.goto(URL + q, wait_until='load')
@@ -53,7 +53,7 @@ def cold(b, q, view):
 
 READY_MS, WAIT = 450, 3
 def blocked(b, q, pattern):  # -> the first tile's time and the 'names at load' timings' count then and WAIT s later
-    pg = b.new_context(viewport={'width': 1600, 'height': 1000}).new_page(); pg.set_default_timeout(180000)
+    pg = b.new_context(service_workers='block', viewport={'width': 1600, 'height': 1000}).new_page(); pg.set_default_timeout(180000)
     pg.route(pattern, lambda r: r.abort()); pg.add_init_script(HOOK); pg.goto(URL + q, wait_until='load')
     pg.wait_for_function('window.__t.flat.req > 0 || window.__t.globe.req > 0', polling=100); pg.wait_for_timeout(1000)
     n0 = pg.evaluate("performance.getEntriesByName('names at load').length"); pg.wait_for_timeout(1000 * WAIT)
@@ -61,7 +61,7 @@ def blocked(b, q, pattern):  # -> the first tile's time and the 'names at load' 
     return s, n0, n1
 
 def no_weights(b):  # the weights' download fails (their HEAD still answers), the globe's layout is never answered
-    pg = b.new_context(viewport={'width': 1600, 'height': 1000}).new_page(); pg.set_default_timeout(180000)
+    pg = b.new_context(service_workers='block', viewport={'width': 1600, 'height': 1000}).new_page(); pg.set_default_timeout(180000)
     pg.route('**/imagenet_*_weights.bin*', lambda r: r.continue_() if r.request.method == 'HEAD' else r.abort())
     held = []; pg.route('**/imagenet_*_classlayout.json', lambda r: held.append(r))  # held: answered (aborted) only once the check is done
     pg.add_init_script(HOOK); pg.goto(URL + '?layout=globe&flux=0&nf=0', wait_until='load')
@@ -75,7 +75,7 @@ PAINT = """window.addEventListener('DOMContentLoaded', () => { const p = window.
   new MutationObserver(() => { if (p.set < 0 && document.getElementById('status').textContent.startsWith('Preparing')) p.set = performance.now(); }).observe(document.getElementById('status'), { childList: true, characterData: true, subtree: true });
   if (p.can) new PerformanceObserver((l) => { for (const e of l.getEntries()) p.loaf.push([e.startTime, e.duration, e.renderStart, e.styleAndLayoutStart]); }).observe({ type: 'long-animation-frame', buffered: true }); })"""
 def warm_rest(b):  # a warm load at 4x CPU: the status's time, the rest's start, and the long frames that hold it in their rendering
-    ctx = b.new_context(viewport={'width': 1600, 'height': 1000}); ctx.add_init_script(HOOK)
+    ctx = b.new_context(service_workers='block', viewport={'width': 1600, 'height': 1000}); ctx.add_init_script(HOOK)
     pg = ctx.new_page(); pg.set_default_timeout(180000); pg.goto(URL + '?zoom=25&flux=0&nf=0', wait_until='load')
     pg.wait_for_function('window.__t.flat.req > 0', polling=100); pg.wait_for_timeout(1500); pg.close()  # the weights now in the browser's cache
     pg = ctx.new_page(); pg.set_default_timeout(180000); ctx.new_cdp_session(pg).send('Emulation.setCPUThrottlingRate', {'rate': 4})

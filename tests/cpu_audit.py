@@ -39,7 +39,7 @@ def summary(prof, wall):
 out = {}
 with sync_playwright() as p:
     for case in CASES:
-        ctx = p.chromium.launch_persistent_context(os.path.join(HERE, '.profile'), channel='chrome', headless=False, viewport={'width': 1600, 'height': 1000}, args=['--enable-unsafe-webgpu'])
+        ctx = p.chromium.launch_persistent_context(os.path.join(HERE, '.profile'), service_workers='block', channel='chrome', headless=False, viewport={'width': 1600, 'height': 1000}, args=['--enable-unsafe-webgpu'])
         ctx.add_init_script(INIT); pg = ctx.pages[0] if ctx.pages else ctx.new_page(); pg.set_default_timeout(180000)
         pg.goto('http://localhost:8768/map.html?' + Q[case], wait_until='load'); pg.bring_to_front(); pg.mouse.move(5, 995)
         pg.wait_for_function('window.__lab && window.__v2 && __v2.viewTotal > 0')

@@ -219,6 +219,40 @@ const tests = {
     const q = h.at();
     assert.ok(Math.abs(q.x - (p.points[2].x + p.points[3].x) / 2) < 1e-9, 'interpolates');
   },
+  boomerangFastStep() {
+    const p = new Path({ step: 0.1 });
+    p.penDown(0, 0, 0.1);
+    let x = 0;
+    while (p.points.length < 10) p.penMove((x += 0.05), 0);
+    p.penUp();
+    const h = new Playhead(p);
+    h.s = p.tip;
+    h.arrived = true;
+    h.dir = -1;
+    // speed 15 over length 9: 9 down to 0, then 6 up to 6 heading +1
+    h.advance(15);
+    assert.equal(h.s, 6);
+    assert.equal(h.dir, 1);
+  },
+  quickStrokeNotMissed() {
+    const p = new Path({ step: 0.1 });
+    draw(p, sweep(0, 0, 1, 0, 40));
+    p.penUp();
+    const h = new Playhead(p);
+    while (!h.arrived) h.advance(1);
+    assert.equal(h.arrived, true);
+    h.advance(1); // now heading back (dir = -1)
+    assert.equal(h.dir, -1);
+    const sBefore = h.s;
+    // complete an entire new stroke between two advance() calls
+    p.penDown(3, 0, 0.1);
+    p.penMove(3.5, 0);
+    p.penUp();
+    h.advance(1);
+    assert.equal(h.arrived, false, 'chases the new stroke');
+    assert.equal(h.dir, 1);
+    assert.ok(h.s > sBefore, 'moves forward toward the new tip');
+  },
 };
 let failed = 0;
 for (const [name, fn] of Object.entries(tests)) {

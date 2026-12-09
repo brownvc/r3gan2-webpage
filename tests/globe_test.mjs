@@ -374,6 +374,30 @@ const tests = {
       Math.abs(wm.reduce((s, [, x]) => s + x, 0) - 1) < 1e-6 && wm[0][1] > w0[0][1] && wm[0][1] < 1,
       `halfway to an anchor its weight lies between: ${w0[0][1]} < ${wm[0][1]} < 1`,
     );
+    // smooth across coarse triangle boundaries in every direction (including span = 1 and span = 2)
+    for (const [lvl, alvl] of [
+      [5, 5],
+      [5, 4],
+      [5, 3],
+    ]) {
+      const gm = geodesic(lvl, alvl),
+        nb = neighbours(gm);
+      for (let u = 0; u < gm.n; u += 41) {
+        const cu = vec(gm.centres, u);
+        for (let t = 0; t < 6; t++) {
+          const j = nb[6 * u + t];
+          if (j < 0) continue;
+          const cj = vec(gm.centres, j),
+            pt = unit([0, 1, 2].map((k) => 0.7 * cu[k] + 0.3 * cj[k])),
+            ww = anchorWeights(gm, u, pt, nb),
+            r = unit([0, 1, 2].map((k) => ww.reduce((s, [aa, x]) => s + x * gm.centres[3 * aa + k], 0)));
+          assert.ok(
+            Math.acos(Math.min(1, dot(r, pt))) < 1e-4,
+            `lvl ${lvl}/${alvl} cell ${u} -> ${j}: anchorWeights jumped`,
+          );
+        }
+      }
+    }
   },
   anchorLevels() {
     // Morphing's stops (map.html): anchors every 1, 2 or 8 cells are the tiling 0, 1 or 3 levels coarser
@@ -546,6 +570,165 @@ const tests = {
         `after a pan, cell ${c} moved`,
       );
   },
+  gridTargetsGeodesicSmooth() {
+    // on the real curved geodesic tiling at close zoom, panning across Voronoi centre-cell boundaries must stay
+    // sub-pixel smooth (no 10-30 px teleport when centreCell switches or boundary cells enter/leave)
+    const gs = geodesic(6),
+      nb = neighbours(gs),
+      bk = cellBuckets(gs.centres),
+      N = gs.n,
+      rad = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      const s = gs.cellStart[i],
+        k = gs.cellStart[i + 1] - s;
+      let r = 0;
+      for (let j = 0; j < k; j++) {
+        const q = 3 * (s + j);
+        r = Math.max(
+          r,
+          Math.hypot(
+            gs.corners[q] - gs.centres[3 * i],
+            gs.corners[q + 1] - gs.centres[3 * i + 1],
+            gs.corners[q + 2] - gs.centres[3 * i + 2],
+          ),
+        );
+      }
+      rad[i] = r;
+    }
+    const meanRad = rad.reduce((s, x) => s + x, 0) / N,
+      maxRad = rad.reduce((m, r) => Math.max(m, r), 0);
+    const W = 1600,
+      H = 900,
+      hw = W / 2,
+      hh = H / 2,
+      S = 260 / (2 * meanRad);
+    const mul = (A, B) =>
+      [0, 1, 2].flatMap((i) =>
+        [0, 1, 2].map((j) => A[3 * i] * B[j] + A[3 * i + 1] * B[3 + j] + A[3 * i + 2] * B[6 + j]),
+      );
+    let Rm = [1, 0, 0, 0, 1, 0, 0, 0, 1],
+      gst = {},
+      prevT = null,
+      prevCentre = -1,
+      switches = 0,
+      maxErr = 0;
+    const near = new Int32Array(N);
+    for (let f = 0; f < 220; f++) {
+      const ax = 4 / S,
+        ay = 1.4 / S,
+        cy = Math.cos(ax),
+        sy = Math.sin(ax),
+        cx = Math.cos(ay),
+        sx = Math.sin(ay);
+      Rm = mul(mul([1, 0, 0, 0, cx, -sx, 0, sx, cx], [cy, 0, sy, 0, 1, 0, -sy, 0, cy]), Rm);
+      const mgnMax = maxRad * S * 4,
+        nv = cellsNear(bk, Rm, Math.hypot(hw + mgnMax, hh + mgnMax) / S, near, false),
+        vis = [],
+        vpos = new Map();
+      let best = -2,
+        centreCell = -1;
+      for (let t = 0, e = nv < 0 ? N : nv; t < e; t++) {
+        const i = nv < 0 ? t : near[t],
+          x = gs.centres[3 * i],
+          y = gs.centres[3 * i + 1],
+          z = gs.centres[3 * i + 2],
+          vz = Rm[6] * x + Rm[7] * y + Rm[8] * z;
+        if (vz <= 0) continue;
+        const vx = (Rm[0] * x + Rm[1] * y + Rm[2] * z) * S,
+          vy = (Rm[3] * x + Rm[4] * y + Rm[5] * z) * S,
+          mgn = rad[i] * S * 4;
+        if (Math.abs(vx) > hw + mgn || Math.abs(vy) > hh + mgn) continue;
+        vis.push(i);
+        vpos.set(i, [vx, vy]);
+        if (vz > best) {
+          best = vz;
+          centreCell = i;
+        }
+      }
+      const tg = gridTargets(vis, vpos, nb, gst, centreCell, [
+        hw + 0.5 * mgnMax,
+        hh + 0.5 * mgnMax,
+      ]);
+      const th = Math.atan2(gst.e1[1], gst.e1[0]);
+      let rc = 1,
+        rs = 0;
+      if (Math.abs(th) > 1e-4) {
+        const a = -th * 0.2;
+        rc = Math.cos(a);
+        rs = Math.sin(a);
+        Rm = mul([rc, -rs, 0, rs, rc, 0, 0, 0, 1], Rm);
+      }
+      const curT = new Map();
+      for (const [id, v] of tg) {
+        const vp = vpos.get(id);
+        curT.set(id, [
+          rc * v.T[0] - rs * v.T[1],
+          rs * v.T[0] + rc * v.T[1],
+          rc * vp[0] - rs * vp[1],
+          rs * vp[0] + rc * vp[1],
+          v.w,
+        ]);
+      }
+      if (prevT && f > 25) {
+        if (centreCell !== prevCentre) switches++;
+        for (const [id, cur] of curT) {
+          const pre = prevT.get(id);
+          if (!pre || !cur[4] || !pre[4]) continue;
+          if (Math.abs(cur[0]) > hw || Math.abs(cur[1]) > hh) continue;
+          const err = Math.hypot(cur[0] - pre[0] - (cur[2] - pre[2]), cur[1] - pre[1] - (cur[3] - pre[3]));
+          if (err > maxErr) maxErr = err;
+        }
+      }
+      prevT = curT;
+      prevCentre = centreCell;
+    }
+    assert.ok(switches >= 4, `expected centre-cell switches during pan, got ${switches}`);
+    assert.ok(maxErr < 1.0, `geodesic grid jitter too large across cell switches: ${maxErr.toFixed(2)} px`);
+    // Also exercise panning across a pentagon (5-neighbour defect triggers claim > 1 exclusion with w=0)
+    const pent = Array.from({ length: gs.n }, (_, i) => i).find((i) => nb[6 * i + 5] < 0);
+    assert.ok(pent !== undefined, 'geodesic(6) has pentagons');
+    const pc = vec(gs.centres, pent),
+      px0 = unit(cross(Math.abs(pc[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0], pc)),
+      mgnMax = maxRad * S * 4,
+      pst = {};
+    let pRm = [...px0, ...cross(pc, px0), ...pc],
+      sawExcluded = false;
+    // Start a few cells left of the pentagon and pan straight across it
+    const a0 = -200 / S;
+    pRm = mul([Math.cos(a0), 0, Math.sin(a0), 0, 1, 0, -Math.sin(a0), 0, Math.cos(a0)], pRm);
+    for (let f = 0; f < 40; f++) {
+      const a = 10 / S;
+      pRm = mul([Math.cos(a), 0, Math.sin(a), 0, 1, 0, -Math.sin(a), 0, Math.cos(a)], pRm);
+      const pvis = [],
+        pvpos = new Map();
+      let best = -2,
+        c0 = -1;
+      for (let i = 0; i < gs.n; i++) {
+        const cx = gs.centres[3 * i],
+          cy = gs.centres[3 * i + 1],
+          cz = gs.centres[3 * i + 2],
+          vz = pRm[6] * cx + pRm[7] * cy + pRm[8] * cz;
+        if (vz <= 0) continue;
+        const vx = (pRm[0] * cx + pRm[1] * cy + pRm[2] * cz) * S,
+          vy = (pRm[3] * cx + pRm[4] * cy + pRm[5] * cz) * S;
+        if (Math.abs(vx) > hw + mgnMax || Math.abs(vy) > hh + mgnMax) continue;
+        pvis.push(i);
+        pvpos.set(i, [vx, vy]);
+        if (vz > best) {
+          best = vz;
+          c0 = i;
+        }
+      }
+      const ptg = gridTargets(pvis, pvpos, nb, pst, c0, [hw + 0.5 * mgnMax, hh + 0.5 * mgnMax]);
+      assert.ok(
+        ptg.size === pvis.length &&
+          [...ptg.values()].every((v) => Number.isFinite(v.T[0]) && Number.isFinite(v.T[1])),
+        'pentagon pan gridTargets stays finite',
+      );
+      if ([...ptg.values()].some((v) => v.w === 0)) sawExcluded = true;
+    }
+    assert.ok(sawExcluded, 'panning across pentagon exercises claim > 1 exclusion (w=0)');
+  },
   tierFor() {
     // a resolution tier is used only while the cells in view fit in it, or tiles would be remade forever
     const C = [Infinity, 8192, 512],
@@ -581,6 +764,125 @@ const tests = {
     for (let a = 0; a < 3; a++)
       for (let b = 0; b < 3; b++)
         assert.ok(Math.abs(dot(row(V, a), row(V, b)) - (a === b)) < 1e-4, 'orthonormal');
+  },
+  directionsManyClasses() {
+    // Exercise all three solver paths (1-class ortho, 2..6-class pair-cached Gram Lanczos, 7+-class dense M_k Lanczos)
+    // on random orthonormal class frames, verifying orthonormality, exact Rayleigh share, and sign invariance.
+    let s = 31;
+    const rnd = () => (s = (s * 16807) % 2147483647) / 2147483647 - 0.5;
+    const C = 12,
+      ax = {
+        trace: new Float32Array(C).fill(45),
+        lambda: new Float32Array(C * 8),
+        U: new Float32Array(C * 512),
+      };
+    for (let c = 0; c < C; c++) {
+      const basis = [];
+      for (let j = 0; j < 8; j++) {
+        ax.lambda[c * 8 + j] = (9 - j) * (1 + 0.1 * (c % 3));
+        const v = Array.from({ length: 64 }, rnd);
+        for (const u of basis) {
+          const d = dot(v, u);
+          for (let t = 0; t < 64; t++) v[t] -= d * u[t];
+        }
+        const uv = unit(v);
+        basis.push(uv);
+        ax.U.set(uv, (c * 8 + j) * 64);
+      }
+    }
+    const R0 = new Float32Array(192);
+    for (let a = 0; a < 3; a++) R0.set(unit(Array.from({ length: 64 }, rnd)), a * 64);
+    const mixes = [
+      { 0: 1 },
+      { 0: 0.65, 1: 0.35 },
+      { 0: 0.45, 1: 0.3, 2: 0.15, 3: 0.1 },
+      { 0: 0.35, 1: 0.25, 2: 0.15, 3: 0.1, 4: 0.08, 5: 0.07 },
+      { 0: 0.22, 1: 0.18, 2: 0.14, 3: 0.12, 4: 0.1, 5: 0.09, 6: 0.08, 7: 0.07 },
+      Object.fromEntries(Array.from({ length: 12 }, (_, k) => [k, (12 - k) / 78])),
+    ];
+    for (const mix of mixes) {
+      const { V, share } = directions(mix, ax, R0);
+      assert.ok(V.every(Number.isFinite) && share > 0 && share <= 1, `bad share ${share}`);
+      for (let a = 0; a < 3; a++)
+        for (let b = 0; b < 3; b++)
+          assert.ok(Math.abs(dot(row(V, a), row(V, b)) - (a === b)) < 1e-4, 'orthonormal');
+      // Exact Rayleigh trace tr(V M V^T) / tr must match returned share
+      let ray = 0,
+        tr = 0;
+      for (const k in mix) {
+        const c = +k,
+          w = mix[k];
+        tr += w * ax.trace[c];
+        for (let j = 0; j < 8; j++) {
+          const wl = w * ax.lambda[c * 8 + j],
+            u = ax.U.subarray((c * 8 + j) * 64, (c * 8 + j + 1) * 64);
+          for (let a = 0; a < 3; a++) {
+            let d = 0;
+            for (let t = 0; t < 64; t++) d += V[a * 64 + t] * u[t];
+            ray += wl * d * d;
+          }
+        }
+      }
+      assert.ok(Math.abs(ray / tr - share) < 1e-3, `share mismatch: ${share} vs ${ray / tr}`);
+      // Sign flip on a stored eigenvector must not change V
+      const flipped = { ...ax, U: Float32Array.from(ax.U) };
+      for (let t = 0; t < 64; t++) flipped.U[t] *= -1;
+      const B = directions(mix, flipped, R0).V;
+      const diff = Math.max(...V.map((x, i) => Math.abs(x - B[i])));
+      assert.ok(diff < 1e-3, `sign flip changed V by ${diff} (nc=${Object.keys(mix).length})`);
+    }
+  },
+  directionsSmoothBorder() {
+    // Interpolating across real ImageNet noise axes matches exact reference directions closely with no sign flips.
+    const aj = JSON.parse(readFileSync(new URL('../data/imagenet_s_noiseaxes.json', import.meta.url), 'utf8'));
+    const ab = readFileSync(new URL('../data/imagenet_s_noiseaxes.bin', import.meta.url));
+    const rec = new Float32Array(ab.buffer, ab.byteOffset, ab.byteLength / 4),
+      C = rec.length / 521;
+    const ax = {
+      trace: new Float32Array(C),
+      lambda: new Float32Array(C * 8),
+      U: new Float32Array(C * 512),
+    };
+    for (let c = 0; c < C; c++) {
+      ax.trace[c] = rec[c * 521];
+      ax.lambda.set(rec.subarray(c * 521 + 1, c * 521 + 9), c * 8);
+      ax.U.set(rec.subarray(c * 521 + 9, c * 521 + 521), c * 512);
+    }
+    const R0 = Float32Array.from(aj.R0.flat());
+    let prev = null;
+    for (let step = 0; step <= 20; step++) {
+      const t = step / 20,
+        mix = { 0: 1 - t, 1: t },
+        { V, share } = directions(mix, ax, R0);
+      assert.ok(V.every(Number.isFinite) && share > 0 && share <= 1);
+      for (let a = 0; a < 3; a++)
+        for (let b = 0; b < 3; b++)
+          assert.ok(Math.abs(dot(row(V, a), row(V, b)) - (a === b)) < 1e-4, 'orthonormal');
+      // Exact Rayleigh share check against M = (1 - t) M_0 + t M_1
+      let ray = 0,
+        tr = 0;
+      for (const k in mix) {
+        const c = +k,
+          w = mix[k];
+        tr += w * ax.trace[c];
+        for (let j = 0; j < 8; j++) {
+          const wl = w * ax.lambda[c * 8 + j],
+            u = ax.U.subarray((c * 8 + j) * 64, (c * 8 + j + 1) * 64);
+          for (let a = 0; a < 3; a++) {
+            let d = 0;
+            for (let q = 0; q < 64; q++) d += V[a * 64 + q] * u[q];
+            ray += wl * d * d;
+          }
+        }
+      }
+      assert.ok(Math.abs(ray / tr - share) < 1e-4, `step ${step}: share ${share} vs ${ray / tr}`);
+      if (prev) {
+        let d2 = 0;
+        for (let k = 0; k < 192; k++) d2 += (V[k] - prev[k]) ** 2;
+        assert.ok(Math.sqrt(d2) < 0.75, `sign flip or jump at step ${step}: ${Math.sqrt(d2)}`);
+      }
+      prev = V;
+    }
   },
   noiseField() {
     // the noise point varies smoothly over the globe, every few tiles, and covers the noise sphere
@@ -619,6 +921,259 @@ const tests = {
     );
     assert.ok(norm(mean) < 0.3, `noise points bunched: mean resultant ${norm(mean)}`);
   },
+  directionsReference() {
+    // directions() against the plain version it replaced, kept here as the reference (ref: every row of B built, the
+    // whole Gram or 64 x 64 matrix solved by a cyclic Jacobi, Float64 out): made-up classes, the real model's classes
+    // mixed as the globe mixes them, and mixes whose three largest eigenvalues are equal. Every component within 1e-8,
+    // past the Float32 rounding of the output.
+    const jacobi = (A, n) => {
+      const Q = new Float64Array(n * n);
+      for (let i = 0; i < n; i++) Q[i * n + i] = 1;
+      for (let sweep = 0; sweep < 60; sweep++) {
+        let off = 0;
+        for (let i = 0; i < n; i++) for (let j = i + 1; j < n; j++) off += A[i * n + j] ** 2;
+        if (off < 1e-22) break;
+        for (let p = 0; p < n; p++)
+          for (let q = p + 1; q < n; q++) {
+            const apq = A[p * n + q];
+            if (Math.abs(apq) < 1e-300) continue;
+            const th = (A[q * n + q] - A[p * n + p]) / (2 * apq),
+              t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1));
+            const c = 1 / Math.sqrt(t * t + 1),
+              s = t * c;
+            for (let k = 0; k < n; k++) {
+              const akp = A[k * n + p],
+                akq = A[k * n + q];
+              A[k * n + p] = c * akp - s * akq;
+              A[k * n + q] = s * akp + c * akq;
+            }
+            for (let k = 0; k < n; k++) {
+              const apk = A[p * n + k],
+                aqk = A[q * n + k];
+              A[p * n + k] = c * apk - s * aqk;
+              A[q * n + k] = s * apk + c * aqk;
+            }
+            for (let k = 0; k < n; k++) {
+              const qkp = Q[k * n + p],
+                qkq = Q[k * n + q];
+              Q[k * n + p] = c * qkp - s * qkq;
+              Q[k * n + q] = s * qkp + c * qkq;
+            }
+          }
+      }
+      return Q;
+    };
+    let s = 77;
+    const rnd = () => (s = (s * 16807) % 2147483647) / 2147483647;
+    const C = 40,
+      ax = {
+        trace: new Float32Array(C).fill(45),
+        lambda: new Float32Array(C * 8),
+        U: new Float32Array(C * 512),
+      };
+    for (let c = 0; c < C; c++) {
+      const basis = [];
+      for (let j = 0; j < 8; j++) {
+        ax.lambda[c * 8 + j] = (9 - j) * (0.6 + rnd());
+        const v = Array.from({ length: 64 }, () => rnd() - 0.5);
+        for (const u of basis) {
+          const d = dot(v, u);
+          for (let t = 0; t < 64; t++) v[t] -= d * u[t];
+        }
+        const uv = unit(v);
+        basis.push(uv);
+        ax.U.set(uv, (c * 8 + j) * 64);
+      }
+    }
+    const R0 = new Float32Array(192);
+    for (let a = 0; a < 3; a++) R0.set(unit(Array.from({ length: 64 }, () => rnd() - 0.5)), a * 64);
+    // The reference. Also returns sv, the smallest singular value of the Procrustes matrix R0 V^T: where it is near 0
+    // the nearest orthogonal map is ill-defined (it flips between a rotation and a mirror image across 0), and any two
+    // solvers differ there by their rounding over sv squared.
+    const ref = (mix, axes, R0) => {
+      const Z = 64,
+        rows = [];
+      let tr = 0;
+      for (const key in mix) {
+        const w = mix[key],
+          k = +key;
+        tr += w * axes.trace[k];
+        for (let j = 0; j < 8; j++) {
+          const sc = Math.sqrt(Math.max(0, w * axes.lambda[k * 8 + j]));
+          rows.push(Float64Array.from({ length: Z }, (_, t) => axes.U[(k * 8 + j) * Z + t] * sc));
+        }
+      }
+      const r = rows.length,
+        V = new Float64Array(3 * Z),
+        n = r > Z ? Z : r,
+        A = new Float64Array(n * n);
+      if (r > Z) {
+        for (const b of rows)
+          for (let i = 0; i < Z; i++) for (let j = 0; j < Z; j++) A[i * Z + j] += b[i] * b[j];
+      } else
+        for (let i = 0; i < r; i++)
+          for (let j = 0; j < r; j++) A[i * r + j] = dot(rows[i], rows[j]);
+      const Q = jacobi(A, n),
+        ev = Array.from({ length: n }, (_, i) => [A[i * n + i], i])
+          .sort((a, b) => b[0] - a[0])
+          .slice(0, 3);
+      ev.forEach(([l, i], a) => {
+        if (r > Z) for (let t = 0; t < Z; t++) V[a * Z + t] = Q[t * Z + i];
+        else
+          for (let j = 0; j < r; j++)
+            for (let t = 0; t < Z; t++) V[a * Z + t] += (Q[j * r + i] / Math.sqrt(l)) * rows[j][t];
+      });
+      const Cm = new Float64Array(9),
+        CtC = new Float64Array(9);
+      for (let a = 0; a < 3; a++)
+        for (let b = 0; b < 3; b++)
+          for (let t = 0; t < Z; t++) Cm[a * 3 + b] += R0[a * Z + t] * V[b * Z + t];
+      for (let a = 0; a < 3; a++)
+        for (let b = 0; b < 3; b++)
+          for (let k = 0; k < 3; k++) CtC[a * 3 + b] += Cm[k * 3 + a] * Cm[k * 3 + b];
+      const Y = jacobi(CtC, 3),
+        Q3 = new Float64Array(9);
+      let sv = Infinity;
+      for (let j = 0; j < 3; j++) {
+        const sj = Math.sqrt(Math.max(CtC[j * 3 + j], 0));
+        sv = Math.min(sv, sj);
+        for (let a = 0; a < 3; a++) {
+          let x = 0; // X's column j = C y_j / s_j, and Q3 = X Y^T
+          for (let k = 0; k < 3; k++) x += Cm[a * 3 + k] * Y[k * 3 + j];
+          for (let b = 0; b < 3; b++) Q3[a * 3 + b] += (x / sj) * Y[b * 3 + j];
+        }
+      }
+      const out = new Float64Array(3 * Z);
+      for (let a = 0; a < 3; a++)
+        for (let t = 0; t < Z; t++)
+          for (let b = 0; b < 3; b++) out[a * Z + t] += Q3[a * 3 + b] * V[b * Z + t];
+      return { V: out, share: (ev[0][0] + ev[1][0] + ev[2][0]) / tr, sv };
+    };
+    let skipped = 0,
+      done = 0;
+    const same = (mix, axes, R, what) => {
+      const b = ref(mix, axes, R);
+      if (b.sv < 1e-3) return void skipped++;
+      const a = directions(mix, axes, R);
+      done++;
+      assert.ok(Math.abs(a.share - b.share) < 1e-9, `${what}: share differs`);
+      for (let k = 0; k < 192; k++) {
+        const d = Math.abs(a.V[k] - b.V[k]);
+        // 1e-8, and half a Float32 step at this size: directions() returns Float32
+        assert.ok(d <= 1e-8 + 6e-8 * Math.abs(b.V[k]), `${what}: directions differ by ${d}`);
+      }
+    };
+    for (let it = 0; it < 300; it++) {
+      const n = it < 20 ? 1 : it < 80 ? 2 : 3 + (it % 10), // 20 of one class, 60 of two, the rest of 3 to 12
+        mix = {};
+      let t = 0;
+      while (Object.keys(mix).length < n) mix[Math.floor(rnd() * C)] = 0.05 + rnd();
+      for (const c in mix) t += mix[c];
+      for (const c in mix) mix[c] /= t;
+      same(mix, ax, R0, `made-up classes, mix ${it} (${n} classes)`);
+    }
+    // the three largest eigenvalues equal: one class alone, and with a second class orthogonal to it and weaker
+    const ax3 = {
+        trace: Float32Array.of(45, 45),
+        lambda: Float32Array.of(2, 2, 2, 1, 1, 0.5, 0.5, 0.1, 1, 1, 1, 1, 0.5, 0.5, 0.1, 0.1),
+        U: new Float32Array(16 * 64),
+      },
+      v16 = [];
+    for (let i = 0; i < 16; i++) {
+      const v = Array.from({ length: 64 }, () => rnd() - 0.5);
+      for (let pass = 0; pass < 2; pass++)
+        for (const u of v16) {
+          const d = dot(v, u);
+          for (let t = 0; t < 64; t++) v[t] -= d * u[t];
+        }
+      v16.push(unit(v));
+      ax3.U.set(v16[i], i * 64);
+    }
+    same({ 0: 1 }, ax3, R0, 'triple root, one class');
+    same({ 0: 0.6, 1: 0.4 }, ax3, R0, 'triple root, two classes');
+    // two of the three nearly equal (1 and 1 + 2e-10) in a Gram matrix that is full, so that its tridiagonal form does
+    // not split: inverse iteration alone gives two vectors that are not orthogonal there (eigTop3 keeps them so).
+    // B = W D Q, with Q the 16 orthonormal vectors above, D the eigenvalues wanted (their square roots in B) and W a random
+    // 16 x 16 rotation: B^T B has those eigenvalues, and B's rows (in doubles; they need not be unit) are two
+    // classes' axes of strength 1.
+    const W = [];
+    for (let i = 0; i < 16; i++) {
+      const v = Array.from({ length: 16 }, () => rnd() - 0.5);
+      for (let pass = 0; pass < 2; pass++)
+        for (const u of W) {
+          const d = dot(v, u);
+          for (let t = 0; t < 16; t++) v[t] -= d * u[t];
+        }
+      W.push(unit(v));
+    }
+    const D = [
+        1,
+        1 + 2e-10,
+        0.75,
+        0.6,
+        0.5,
+        0.4,
+        0.3,
+        0.25,
+        0.2,
+        0.15,
+        0.1,
+        0.08,
+        0.06,
+        0.04,
+        0.02,
+        0.01,
+      ],
+      ax4 = {
+        trace: Float32Array.of(3, 3),
+        lambda: new Float32Array(16).fill(1),
+        U: new Float64Array(16 * 64),
+      };
+    for (let i = 0; i < 16; i++)
+      for (let j = 0; j < 16; j++)
+        for (let t = 0; t < 64; t++) ax4.U[i * 64 + t] += W[i][j] * Math.sqrt(D[j]) * v16[j][t];
+    same({ 0: 1, 1: 1 }, ax4, R0, 'two eigenvalues 2e-10 apart');
+    // the real model's classes, mixed as the globe mixes them (three anchors' classMix around a point, blended, shares
+    // under 0.005 dropped): Class border blend 0.1 (as a fill: 2 to 6 classes, a few more) and 0.4 (up to 30: 64 x 64)
+    const ab = readFileSync(new URL('../data/imagenet_s_noiseaxes.bin', import.meta.url));
+    const rec = new Float32Array(ab.buffer, ab.byteOffset, ab.byteLength / 4),
+      CS = rec.length / 521,
+      axS = {
+        trace: new Float32Array(CS),
+        lambda: new Float32Array(CS * 8),
+        U: new Float32Array(CS * 512),
+      };
+    for (let c = 0; c < CS; c++) {
+      axS.trace[c] = rec[c * 521];
+      axS.lambda.set(rec.subarray(c * 521 + 1, c * 521 + 9), c * 8);
+      axS.U.set(rec.subarray(c * 521 + 9, c * 521 + 521), c * 512);
+    }
+    const json = (f) => JSON.parse(readFileSync(new URL(`../data/${f}`, import.meta.url), 'utf8'));
+    const RS = Float32Array.from(json('imagenet_s_noiseaxes.json').R0.flat()),
+      pts = Float32Array.from(json('imagenet_s_classlayout.json').points.flat()),
+      none = new Set(),
+      spacing = nearestSpacing(pts, none);
+    for (const soft of [0.1, 0.4])
+      for (let it = 0; it < 150; it++) {
+        const p = unit([rnd() - 0.5, rnd() - 0.5, rnd() - 0.5]),
+          mix = {};
+        let t = 0;
+        for (let a = 0; a < 3; a++) {
+          const w = rnd(),
+            m = classMix(pts, unit(p.map((x) => x + 0.04 * (rnd() - 0.5))), soft, none, spacing);
+          for (const c in m) {
+            mix[c] = (mix[c] || 0) + w * m[c];
+            t += w * m[c];
+          }
+        }
+        for (const c in mix) {
+          mix[c] /= t;
+          if (mix[c] < 0.005) delete mix[c];
+        }
+        same(mix, axS, RS, `blend ${soft}, mix ${it} (${Object.keys(mix).length} classes)`);
+      }
+    assert.ok(done > 590 && skipped < 12, `${done} mixes compared, ${skipped} skipped`);
+  },
   tileZ() {
     // a typical sample: the seed's z, except along the 3 directions, where it is the noise point at length sqrt 3
     const { V } = directions({ 0: 1 }, synthAxes(4), E3),
@@ -643,6 +1198,14 @@ const tests = {
       Math.max(...rest(z).map((x, t) => Math.abs(x - rest(Array.from(z0))[t]))) < 1e-5,
       'elsewhere z is the seed’s',
     );
+    // own = true preserves z0's own length along the 3 directions
+    const zOwn = Array.from(tileZ(V, p, 1, z0, true)),
+      ownLen = Math.hypot(dot(Array.from(z0), row(V, 0)), dot(Array.from(z0), row(V, 1)), dot(Array.from(z0), row(V, 2)));
+    for (let a = 0; a < 3; a++)
+      assert.ok(
+        Math.abs(dot(zOwn, row(V, a)) - ownLen * p[a]) < 1e-5,
+        `own=true along direction ${a}: ${dot(zOwn, row(V, a))}`,
+      );
   },
   cellsNear() {
     // the cull keeps every cell the frame's own test keeps, in index order, and visits few close in
@@ -672,7 +1235,8 @@ const tests = {
           Math.abs(dot(Rm.slice(3, 6), p) * S) <= H / 2 + m
         );
       };
-      const n = cellsNear(B, Rm, Math.hypot(W / 2 + m, H / 2 + m) / S, list);
+      const rLim = Math.hypot(W / 2 + m, H / 2 + m) / S;
+      const n = cellsNear(B, Rm, rLim, list);
       const got = (
         n < 0 ? Array.from({ length: N }, (_, i) => i) : Array.from(list.subarray(0, n))
       ).filter(shows);
@@ -681,6 +1245,16 @@ const tests = {
         Array.from({ length: N }, (_, i) => i).filter(shows),
         `view ${k}: the cull lost or reordered cells`,
       );
+      if (n >= 0 && k < 20) {
+        const listU = new Int32Array(N);
+        const nu = cellsNear(B, Rm, rLim, listU, false);
+        assert.equal(nu, n, `view ${k}: unsorted cellsNear count mismatch`);
+        assert.deepEqual(
+          Array.from(listU.subarray(0, nu)).sort((a, b) => a - b),
+          Array.from(list.subarray(0, n)),
+          `view ${k}: unsorted cellsNear set mismatch`,
+        );
+      }
       if (n >= 0 && got.length < 100) {
         visited += n;
         close += got.length;

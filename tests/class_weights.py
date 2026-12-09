@@ -30,7 +30,7 @@ def check(cond, what):
 
 got = {}
 with sync_playwright() as p:
-    ctx = p.chromium.launch_persistent_context(os.path.join(HERE, '.profile'), channel='chrome', headless=not os.environ.get('HEADED'),
+    ctx = p.chromium.launch_persistent_context(os.path.join(HERE, '.profile'), service_workers='block', channel='chrome', headless=not os.environ.get('HEADED'),
                                                viewport={'width': 800, 'height': 600}, args=['--enable-unsafe-webgpu'])
     pg = ctx.pages[0] if ctx.pages else ctx.new_page(); pg.set_default_timeout(180000)
     try:

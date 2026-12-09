@@ -31,7 +31,7 @@ HOOK = """(() => { const t = window.__t = { starts: 0, first: -1, inputs: {}, lo
       return o(...a); }; } } }); })()"""
 
 def fill(b, soft):  # -> page-thread ms per tile started, the long tasks' durations (ms), tiles started, the inputs kept
-    pg = b.new_context(viewport={'width': 1600, 'height': 1000}).new_page(); pg.set_default_timeout(180000)
+    pg = b.new_context(service_workers='block', viewport={'width': 1600, 'height': 1000}).new_page(); pg.set_default_timeout(180000)
     cdp = pg.context.new_cdp_session(pg); cdp.send('Performance.enable')
     pg.add_init_script(HOOK); pg.goto(URL + f'?soft={soft}&flux=0&n=1', wait_until='load')
     pg.wait_for_function('window.__t.first > 0', polling=50)
