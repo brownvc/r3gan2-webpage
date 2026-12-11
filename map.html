@@ -169,6 +169,27 @@
         font-size: 13px;
         color: #ff6b6b;
       }
+      #gpucard > summary {
+        cursor: pointer;
+        list-style: none;
+        font: inherit;
+        margin: 0;
+      } /* the head line opens the details and the chart; not Advanced's summary type */
+      #gpucard > summary .gdev {
+        flex: 1;
+        min-width: 0;
+      } /* the name takes the slack: the percentage and the chevron sit together at the right */
+      #gpucard > summary::-webkit-details-marker {
+        display: none;
+      }
+      #gpucard > summary::after {
+        content: '▸';
+        flex: none;
+        color: rgba(255, 255, 255, 0.55);
+      }
+      #gpucard[open] > summary::after {
+        content: '▾';
+      }
       #gpucard .gutil.idle {
         color: rgba(255, 255, 255, 0.55);
       }
@@ -1094,11 +1115,11 @@
       <canvas id="globe" hidden></canvas>
       <canvas id="labels" hidden></canvas>
       <div id="hudstack">
-        <div id="gpucard" hidden>
-          <div class="ghead">
+        <details id="gpucard" hidden>
+          <summary class="ghead" title="Show or hide the details and the chart">
             <span id="gpudev" class="gdev"></span>
             <span id="gpuutil" class="gutil idle"></span>
-          </div>
+          </summary>
           <div class="gsub">
             <span id="gpuspd"></span>
             <span id="gpuprec" class="gprec"></span>
@@ -1109,7 +1130,7 @@
             height="44"
             aria-label="This page’s GPU work over the last 15 seconds"
           ></canvas>
-        </div>
+        </details>
         <div
           id="stats"
           title="Tiles made so far, and the time to fill this view: here, and with three well-known models at their compute per image"
@@ -1569,7 +1590,7 @@
         explainOff,
         PRESENT_MS,
         sentence,
-      } from './src/lab.js?v=20261208h';
+      } from './src/lab.js?v=20261211c';
       import { tryAgain } from './src/caps.js?v=20261208a';
       import { Path, Playhead } from './src/path.js?v=20261207p';
       import {
@@ -1577,7 +1598,7 @@
         anchorLevelAt,
         globeFiles,
         createNamer,
-      } from './src/globeview.js?v=20261209d';
+      } from './src/globeview.js?v=20261211c';
       import {
         globeSizes,
         flatSizes,
@@ -1594,7 +1615,7 @@
         STALE,
         STALE_OLD,
       } from './src/tiles.js?v=20261207o';
-      import { createNoiseGlobe, axesFiles } from './src/noiseglobe.js?v=20261209e';
+      import { createNoiseGlobe, axesFiles } from './src/noiseglobe.js?v=20261211c';
       import { createLabels } from './src/labels.js?v=20261204b';
       const $ = (id) => document.getElementById(id);
 
@@ -3460,7 +3481,9 @@
             switching
           );
         function nextRefine(can) {
-          if (!can.slice || refining || !refView || !refineCan()) return null;
+          // Only when the map has no tile work waiting: a refine slice takes whatever gap the queue has, and on a fast GPU
+          // that starves tile batches, then the next view change throws the refine away.
+          if (!can.slice || refining || !refView || !refineCan() || inflight || inflightP || want.length) return null;
           const [i0, i1, j0, j1] = refView;
           let best = Infinity,
             bi = 0,
@@ -6202,8 +6225,11 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
         }
         function fillToast(name) {
           // F on the globe says its one order (GLOBE_FILL) and changes nothing
+          toast(`Fill: ${name}`);
+        }
+        function toast(text) {
           const el = $('filltoast');
-          el.textContent = `Fill: ${name}`;
+          el.textContent = text;
           el.classList.add('on');
           clearTimeout(toastT);
           toastT = setTimeout(() => el.classList.remove('on'), 1500);
@@ -6591,6 +6617,7 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
         const GPU_HIST_N = 64;
         const gpuCard = {
           hist: new Float32Array(GPU_HIST_N),
+          bhist: new Float32Array(GPU_HIST_N), // debug: the GPU queue's budget (ms, sched.js) at each tick
           util: 0,
           speed: 0,
           peak: 0,
@@ -6608,11 +6635,13 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           lat: 0, // latents a second, smoothed (shown while no image is decoded)
           chartLabel: `This page’s GPU work${G.stamps ? '' : ' (estimated)'}`,
         };
+        // a click opens or closes the card without focusing its head line (Chrome would ring it); Tab still focuses it
+        $('gpucard').querySelector('summary').onmousedown = (e) => e.preventDefault();
         const imagesOf = (C) => C.made + (C.refinedN || 0); // decoded: by the tiles' decoder, or refined by FLUX.2
         function drawGpuChart() {
           const c = gpuCard.cv,
             g2 = gpuCard.ctx;
-          if (!c || !g2 || document.hidden) return;
+          if (!c || !g2 || document.hidden || !$('gpucard').open) return; // closed: nothing to draw
           const k = devicePixelRatio || 1,
             cw = Math.max(1, c.clientWidth || 248),
             ch = Math.max(1, c.clientHeight || 44),
@@ -6671,6 +6700,18 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
             g2.fillStyle = '#ff6b6b';
             g2.fill();
           }
+          // debug: the queue's budget, a thin blue line on its own scale (top: 64 ms), and its value in the header
+          const BUD_TOP = 64,
+            bh = gpuCard.bhist;
+          g2.beginPath();
+          for (let i = 0; i < n; i++) {
+            const y = yOf(bh[i] / BUD_TOP);
+            if (i === 0) g2.moveTo(i * dx, y);
+            else g2.lineTo(i * dx, y);
+          }
+          g2.strokeStyle = 'rgba(96, 165, 250, 0.9)';
+          g2.lineWidth = 1 * k;
+          g2.stroke();
           // Crisp specific label & axis scale markers inside the chart header band
           const fs = Math.round(9.5 * k);
           g2.font = `500 ${fs}px system-ui, -apple-system, sans-serif`;
@@ -6681,6 +6722,15 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           g2.textAlign = 'right';
           g2.fillStyle = 'rgba(255, 255, 255, 0.36)';
           g2.fillText('100%', pw - Math.round(4 * k), Math.round(2 * k));
+          g2.fillStyle = 'rgba(96, 165, 250, 0.9)';
+          // the most GPU work the queue keeps submitted and not yet done (sched.js budget), and who set it
+          const dm = G.sched.deep,
+            how = dm === 'auto' ? 'auto' : 'fixed, B';
+          g2.textAlign = 'left';
+          g2.textBaseline = 'bottom';
+          g2.fillText(`Queued GPU work ≤ ${bh[n - 1].toFixed(1)} ms (${how})`, Math.round(5 * k), ph - Math.round(2 * k));
+          g2.textBaseline = 'top';
+          g2.textAlign = 'right';
           if (ch >= 38) {
             g2.textBaseline = 'middle';
             g2.fillStyle = 'rgba(255, 255, 255, 0.24)';
@@ -6739,6 +6789,8 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           gpuCard.lastGen = C.gen;
           gpuCard.hist.copyWithin(0, 1);
           gpuCard.hist[GPU_HIST_N - 1] = gpuCard.util;
+          gpuCard.bhist.copyWithin(0, 1);
+          gpuCard.bhist[GPU_HIST_N - 1] = G.sched.budget;
           // the device's kind: software is the browser's own word (caps.js); any other is guessed from the GPU's name
           const pct = Math.round(gpuCard.util * 100),
             pctTxt = G.stamps ? `${pct}%` : `Estimated ${pct}%`,
@@ -6900,7 +6952,8 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
               `<table><tr class="gen"><td>Generated</td><td>${cn(C.gen)}</td><td>${sr('gen')}</td></tr>` +
               (latFirst && !latRaw
                 ? `<tr><td>Decoded (Conv)</td><td>${cn(C.previews)}</td><td>${sr('conv')}</td></tr>`
-                : '') /* raw latents: Generated says it */ + // in the order they happen
+                : '<tr><td>Decoded</td><td></td><td></td></tr>') /* raw latents: Generated says it */ + // in the order they happen
+              // the decoders below as sub-lines of that one
               // Each decoder its own count (a switch keeps what the other made); FLUX.2 says 'refining' (or what loading it is
               // doing) while a refine runs.
               // TAEF2 a row per depth it decoded to: to a stage and its head (32, 64, 128 px; lab.js: depthFor), each with its
@@ -6908,16 +6961,16 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
               stages
                 .map(
                   (d) =>
-                    `<tr><td>Decoded (${d} px)</td><td>${cn(C.byDepth[d])}</td><td>${sr('taef2_' + d)}</td></tr>`,
+                    `<tr><td>– TAEF2 (${d} px)</td><td>${cn(C.byDepth[d])}</td><td>${sr('taef2_' + d)}</td></tr>`,
                 )
                 .join('') +
               ((full) =>
                 full > 0 || (!fluxDec && !staged)
-                  ? `<tr><td>Decoded (TAEF2)</td><td>${cn(full)}</td><td>${sr('taef2')}</td></tr>`
+                  ? `<tr><td>– TAEF2 (256 px)</td><td>${cn(full)}</td><td>${sr('taef2')}</td></tr>`
                   : '')(C.made - C.madeFlux - staged) +
               ((C.refining && (refSeen = performance.now()),
               fluxDec || C.madeFlux || C.refinedN || C.refining)
-                ? `<tr><td>Decoded (FLUX.2)</td><td>${cn(C.madeFlux + C.refinedN)}</td><td style="min-width:4.6em">${C.refining || performance.now() - refSeen < 1000 ? G.full.stage || 'refining' : sr('flux2')}</td></tr>`
+                ? `<tr><td>– FLUX.2 (256 px)</td><td>${cn(C.madeFlux + C.refinedN)}</td><td style="min-width:4.6em">${C.refining || performance.now() - refSeen < 1000 ? G.full.stage || 'refining' : sr('flux2')}</td></tr>`
                 : '') +
               '</table>';
             if (filling) {
@@ -8953,6 +9006,18 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
           else if (e.key === '+' || e.key === '=') zoomBy(1.5);
           else if (e.key === '-' || e.key === '_') zoomBy(1 / 1.5);
           else if ((e.key === 'd' || e.key === 'D') && !e.repeat) setDraw(!drawMode);
+          else if ((e.key === 'b' || e.key === 'B') && !e.repeat) {
+            // a test (not in the panel): the GPU queue's budget to the next power of two above the one in use, 4 to 256 ms
+            // then auto (the default; sched.js: the budget follows the GPU), then 4 again
+            const cur = G.sched.budget,
+              next = G.sched.deep === 'auto' ? 4 : ([4, 8, 16, 32, 64, 128, 256].find((b) => b > cur) ?? 'auto');
+            G.sched.deep = next;
+            toast(
+              next === 'auto'
+                ? `GPU queue: auto (${Math.round(G.sched.budget)} ms)`
+                : `GPU queue: ${next} ms`,
+            );
+          }
           else if (e.key === 'Escape') setDraw(false);
           else if (ARROWS[e.key]) {
             arrows.add(e.key);

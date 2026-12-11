@@ -8,7 +8,7 @@
 // own two textures (tiles.js), made once, the first time it is shown, and it is drawn from them with WebGPU.
 import { geodesic, directions, tileZ, noiseField, noisePoint } from './globe.js?v=20261209d';
 import { tierShape, SAMPLE_WGSL } from './tiles.js?v=20261207o';
-import { fetchRetry } from './lab.js?v=20261208h';
+import { fetchRetry } from './lab.js?v=20261211c';
 
 const unit = (v) => {
   const r = Math.hypot(...v) || 1;

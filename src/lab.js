@@ -15,7 +15,7 @@ import { createFastGAN, fastganBatchInfo } from './fastgan.js?v=20261208h';
 import { DATA } from './config.js';
 import { createCaps, isSmall, loading, loaded, batchHeld, batchBuilt } from './caps.js?v=20261208a';
 import { createFlux2Decoder } from './flux2dec.js?v=20261208h';
-import { createSched, planSlices, GPUQ } from './sched.js?v=20261208g';
+import { createSched, planSlices, GPUQ } from './sched.js?v=20261211c';
 import { createRates, stampsToMs } from './timing.js?v=20261201a';
 import { createTiles, decodeDepth } from './tiles.js?v=20261207o';
 export { DATA };
@@ -1143,11 +1143,14 @@ export async function createLab({ onStatus = () => {} } = {}) {
       opts.maxFullBatch = builtNet.maxFullBatch;
       ensurePreview(builtNet.maxBatch);
       opMs = await opTimes(builtNet);
-      // The batch, fixed here once from the one-tile times: the largest tier whose generator batch takes at most 50 ms
-      // with no kernel of it over 8 ms (both taken as linear in the batch), within a memory cap (48 MiB on a small
-      // device, 320 elsewhere). A fast GPU gets large batches because its tiles are short; a slow one, or a heavy
-      // model, stays at one tile (L on an 880M: 45 ms a tile alone, 46 at 16). Grown inside the build's crash marker,
-      // before the first tile, and never again: nothing is probed mid-fill.
+      // The batch, fixed here once at load: the largest tier whose generator batch takes at most 50 ms with no kernel
+      // of it over 8 ms, within a memory cap (48 MiB on a small device, 320 elsewhere). A batch of B is taken to cost
+      // fixed + perTile * B. From the one-tile times alone that is linear (fixed = 0), which fits a small GPU (880M:
+      // S 7.3 ms a tile, 25.4 at 4) but not a large one, where most of a one-tile pass is the same at any batch. So
+      // when the linear rule already allows 4, the network is grown to 4, a 4-tile generator pass is timed, and the
+      // tier is picked again from the split. A slow GPU or a heavy model stays at one tile (L on an 880M: 45 ms a tile
+      // alone, 46 at 16). Grown inside the build's crash marker, before the first tile, and never again: nothing is
+      // probed mid-fill.
       if (info && opts.forceBatch == null && stamps && half && gHalf) {
         let gen = 0,
           kern = 0;
@@ -1155,29 +1158,49 @@ export async function createLab({ onStatus = () => {} } = {}) {
           gen += opMs[i];
           kern = Math.max(kern, opMs[i]);
         }
-        const want = Math.min(50 / gen, 8 / kern),
-          prevCap = caps.capped(batchCapKey()),
+        const prevCap = caps.capped(batchCapKey()),
           mib = (t) => info.extraMiB(t[0], t[1], t[2]);
-        const tier = [...BATCH_TIERS]
-          .reverse()
-          .find(
-            (t) =>
-              t[0] <= want &&
-              (!prevCap || t[0] <= prevCap.value) &&
-              info.fitsLimits(t[0], t[1], t[2]) &&
-              mib(t) <= (caps.small ? 48 : 320) &&
-              (caps.budgetMB == null || mib(t) <= caps.budgetMB * 0.35),
-          );
-        if (tier) {
+        // cost(B): a B-tile generator pass over a one-tile pass
+        const pick = (cost) =>
+          [...BATCH_TIERS]
+            .reverse()
+            .find(
+              (t) =>
+                gen * cost(t[0]) <= 50 &&
+                kern * cost(t[0]) <= 8 &&
+                (!prevCap || t[0] <= prevCap.value) &&
+                info.fitsLimits(t[0], t[1], t[2]) &&
+                mib(t) <= (caps.small ? 48 : 320) &&
+                (caps.budgetMB == null || mib(t) <= caps.budgetMB * 0.35),
+            );
+        const grow = async (tier) => {
           loading(model.code, 'batch'); // crash memory (caps.js): a tab that dies here holds batches next time
           const ok = await builtNet.growBatch(tier[0], tier[1], tier[2]);
           if (ok) await device.queue.onSubmittedWorkDone();
-          else caps.cap(batchCapKey(), 1, `batch ${tier[0]}/${tier[1]}/${tier[2]} did not fit in GPU memory`);
-          opts.maxBatch = builtNet.maxBatch;
-          opts.maxMidBatch = builtNet.maxMidBatch;
-          opts.maxFullBatch = builtNet.maxFullBatch;
-          ensurePreview(builtNet.maxBatch);
+          else
+            caps.cap(
+              batchCapKey(),
+              builtNet.maxBatch,
+              `batch ${tier[0]}/${tier[1]}/${tier[2]} did not fit in GPU memory`,
+            );
+          return ok;
+        };
+        const tier = pick((b) => b);
+        if (tier && tier[0] < 4) await grow(tier);
+        else if (tier && (await grow(BATCH_TIERS.find((t) => t[0] === 4)))) {
+          const g1 = await genMs(builtNet, 1),
+            g4 = await genMs(builtNet, 4);
+          // ponytail: one 4-tile reading, per tile at least 15% of a one-tile pass against timer noise (0.1 ms steps);
+          // time 16 too if a GPU's batch cost bends well past 4
+          const r = (g4 - g1) / 3 / g1,
+            per = Number.isFinite(r) ? Math.max(0.15, Math.min(1, r)) : 1;
+          const split = pick((b) => 1 - per + per * b); // never below 4: this cost is at most the linear one
+          if (split[0] > 4) await grow(split);
         }
+        opts.maxBatch = builtNet.maxBatch;
+        opts.maxMidBatch = builtNet.maxMidBatch;
+        opts.maxFullBatch = builtNet.maxFullBatch;
+        ensurePreview(builtNet.maxBatch);
       }
       if (held) batchBuilt(); // one tile at a time works here: the build after this one may try batches again
     } finally {
@@ -1228,6 +1251,32 @@ export async function createLab({ onStatus = () => {} } = {}) {
   // Each op's GPU time on this GPU, for cutting a network's work into slices (sched.js: planSlices): with GPU
   // timestamps, per-op passes normalized against fused stage totals (generator + decoder); without timestamps,
   // whole-stage wall times distributed by architectural op weight. Only while nothing else uses the network.
+  // GPU ms of one fused generator pass of `batch` tiles (best of 3), timed like opTimes' fused passes
+  async function genMs(net, batch) {
+    const qs = device.createQuerySet({ type: 'timestamp', count: 2 }),
+      U = GPUBufferUsage,
+      res = device.createBuffer({ size: 16, usage: U.QUERY_RESOLVE | U.COPY_SRC }),
+      out = device.createBuffer({ size: 16, usage: U.MAP_READ | U.COPY_DST });
+    let best = Infinity;
+    try {
+      for (let r = 0; r < 3; r++) {
+        const e = device.createCommandEncoder();
+        net.encodeOps(e, 0, net.nG, { querySet: qs, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 }, batch);
+        e.resolveQuerySet(qs, 0, 2, res, 0);
+        e.copyBufferToBuffer(res, 0, out, 0, 16);
+        device.queue.submit([e.finish()]);
+        await out.mapAsync(GPUMapMode.READ);
+        const ns = new BigUint64Array(out.getMappedRange().slice(0));
+        out.unmap();
+        if (ns[0] && ns[1] > ns[0]) best = Math.min(best, Number(ns[1] - ns[0]) / 1e6);
+      }
+    } finally {
+      qs.destroy();
+      res.destroy();
+      out.destroy();
+    }
+    return best;
+  }
   async function opTimes(net) {
     const N = net.ops.length,
       t = new Float64Array(N).fill(Infinity);
@@ -2040,18 +2089,12 @@ export async function createLab({ onStatus = () => {} } = {}) {
       heldRun = false;
       holdable = canHold;
       fdec.sliceMs = fluxSliceTarget(sched.state);
-      // Fast GPUs with smooth frame pacing double-buffer FLUX.2 slices (<= 2 slices in flight: ~5-6 ms while moving,
-      // ~8-11 ms when still) so GPU utilization stays high during drags as well as still fills. Automatically drops to
-      // strict 1-slice drain + compositor breather on slower GPUs (totalMs >= 90), on small/software devices, or the
-      // moment Chrome drops frames (batchCeil < 8, or sched level < 0.7 while moving).
+      // FLUX.2 slices double-buffered (two in flight) on every GPU, so the GPU always has the next one; the queue's
+      // budget (sched.js) alone limits what is queued. Software devices keep one at a time with a breather.
+      // ponytail (11 Dec): the old test (fast GPU, decode < 90 ms, no slow frames) left an 880M about half idle while
+      // refining.
       let prevDone = null;
-      const canPipeline = () =>
-        !caps.software &&
-        sched.batchCeil >= 8 &&
-        sched.stillScale >= 0.7 &&
-        fdec.totalMs > 0 &&
-        fdec.totalMs < 90 &&
-        (sched.state !== 'moving' || sched.stats.level >= 0.7);
+      const canPipeline = () => !caps.software;
       fdec.queue = (ms, go) =>
         new Promise((yes, no) => {
           let sent = false;

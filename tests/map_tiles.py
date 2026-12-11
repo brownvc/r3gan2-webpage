@@ -80,7 +80,7 @@ RATES = "Object.fromEntries(['gen', 'conv', 'taef2', 'taef2_32', 'taef2_64', 'ta
 MSPER = "Object.fromEntries(['gen', 'conv', 'taef2', 'taef2_32', 'taef2_64', 'taef2_128', 'flux2'].map((s) => [s, __lab.rates.msPer(s)]))"
 def decoded(pg):  # the depth most of the view decoded to (lab.js: a TAEF2 stage and its head, or the full decode): its rate and row
     d = pg.evaluate('__v2.depths'); d = max(d, key=d.get) if d else '256'
-    return ('taef2', 'Decoded (TAEF2)') if d == '256' else (f'taef2_{d}', f'Decoded ({d} px)')
+    return ('taef2', '– TAEF2 (256 px)') if d == '256' else (f'taef2_{d}', f'– TAEF2 ({d} px)')
 
 # One latent preview, with the compute passes it encodes noted: of those that run only the colourings (16 workgroups
 # a colouring), whether each is timed as the fence's decoder pair (query 2), and how many colourings it runs.

@@ -35,7 +35,7 @@ with sync_playwright() as p:
         v = pg.evaluate('({ n: __v2.viewTotal, made: __v2.made, depths: __v2.depths, gen: __lab.rates.msPer("gen"), taef2: __lab.rates.msPer("taef2"), stats: document.getElementById("stats").innerText })')
         check(v['made'] >= v['n'], f"flat map fills: {v['made']} tiles in {s:.1f} s")
         check(not __import__('math').isnan(v['gen'] or float('nan')) or not pg.evaluate('__lab.stamps'), f"stage times: generator {v['gen']} ms, TAEF2 {v['taef2']} ms")
-        check('Generated' in v['stats'] and 'Decoded (128 px)' in v['stats'], 'the readout shows the stages')  # the default view's decodes: to 128 px
+        check('Generated' in v['stats'] and 'TAEF2 (128 px)' in v['stats'], 'the readout shows the stages')  # the default view's decodes: to 128 px
         # at the starting zoom (84 px a tile: larger than 64 px and at most 128, so drawn from 128 px) TAEF2 decodes to its
         # 128 px stage and head, not fully
         check(v['depths'].get('128', 0) >= v['n'] and not v['depths'].get('256') and not v['depths'].get('64') and not v['depths'].get('32'), f"default view decodes to 128 px: {v['depths']}")

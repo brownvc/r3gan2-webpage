@@ -57,7 +57,7 @@
 //                  little enough that each frame's own submit reaches the GPU soon.
 //   GPUQ.deep      the ceiling (ms) on one acknowledgement's lateness in stats.late.
 export const CEIL = { image: 16, preview: 16, mini: 8, slice: 1 };
-export const GPUQ = { slice: 5, still: 16, touched: 9, moving: 14, deep: 48 };
+export const GPUQ = { slice: 5, still: 32, touched: 32, moving: 32, deep: 48 };
 
 // Ops [from, upTo) cut into consecutive slices of at most target ms (ms[k]: op k's time), each taking as many ops as
 // fit; an op over target is a slice of its own. No ops: one empty slice. -> [[from, b], [b, c], ..., [y, upTo]]
@@ -184,25 +184,64 @@ export function createSched({
   // what is still ahead of the GPU: the estimate, but never more than what is not yet acknowledged (that much is done)
   const ahead = () => Math.min(Math.max(0, drainAt - now()), queued);
   // (late, how late acknowledgements come, is kept for the stats only: the queue goes by its estimate, see drainAt)
-  const budget = () => {
-    const st = state(),
-      iv = ivEst();
-    if (st === 'still') return GPUQ.still * stillScale; // one budget on every GPU: nobody is touching the page
-    if (st === 'touched')
-      return (
-        (lowPower()
-          ? Math.min(GPUQ.touched, 4.5)
-          : fastMove
-            ? Math.min(GPUQ.touched, Math.max(6, 0.9 * iv))
-            : GPUQ.touched) * stillScale
-      );
-    const cap = fastMove
-      ? Math.min(GPUQ.moving, Math.max(4.5, Math.min(11, 0.82 * iv)))
-      : lowPower()
-        ? Math.min(4.5, Math.max(2.5, 0.32 * iv))
-        : GPUQ.moving;
-    return cap * level;
-  };
+  let deep = 'auto'; // the default: the budget follows the GPU (11 Dec)
+  // deep (B key, a test): ms of GPU work queued whatever the state (0: the normal budget; 'auto': below)
+  // ponytail: one flat 32 ms budget in every state and on every GPU, not cut for slow frames (11 Dec: tried with the B
+  // key on an 880M; the 9-14 ms budgets, and 4.5 ms x level on a GPU not classed fast, left the GPU about half idle in
+  // Preview and after a click). Upgrade: a gentler cut if a slower GPU stutters at 32.
+  // deep 'auto' (B key, a test): the budget follows the GPU, from 16 ms. Looked at on an acknowledgement, once 400 ms
+  // have passed with work to do (dry time, nothing queued and nothing waiting, is left out, so an idle page changes
+  // nothing). Halved when the GPU is behind its estimates: the least-late acknowledgement of a submit made with work
+  // ahead of it came over max(slice, budget / 4) after the reporting delay. Else doubled when the budget held work back
+  // and the GPU was under 90% busy: ms acknowledged plus the estimate's corrections (shift), per ms of wall time.
+  // ponytail: busy is from the queue's own estimates, not live timestamps, and a late page thread delays every
+  // acknowledgement alike (the least of a window is taken against that); 4 s without growing after a cut is the only
+  // hysteresis. Upgrade: lab.js's gpuMsTotal through a hook if this misreads.
+  // A doubling is kept only if the next window is at least 5% busier; if not, the budget goes back down and does not
+  // grow again for 10 s (11 Dec: lateness alone never brought it down from 256 ms, as a deep queue with good estimates
+  // is never late). ponytail: at most 64 ms, as the budget is also pan lag (32 ms felt right on an 880M).
+  const AUTO_MAX = 64;
+  let grewFrom = null, // busy in the window before the last doubling, until the window after it is judged
+    auto = 16,
+    aAt = null, // this window: its start, ms acknowledged, shift at its start, least lateness, held back?, dry ms
+    aAck = 0,
+    aShift = 0,
+    aLate = Infinity,
+    aHeld = false,
+    aDry = 0,
+    dryAt = null,
+    aWait = 0; // no growing before this time
+  const budget = () => (deep === 'auto' ? auto : deep || GPUQ.still);
+  function autoAck(tn, ms, ex) {
+    if (!queued && !works.length && dryAt === null) dryAt = tn;
+    if (deep !== 'auto') return;
+    if (aAt === null) {
+      aAt = tn;
+      aAck = aDry = 0;
+      aShift = shift;
+      aLate = Infinity;
+      aHeld = false;
+      return;
+    }
+    aAck += ms;
+    aLate = Math.min(aLate, ex);
+    const wall = tn - aAt - aDry;
+    if (wall < 400) return;
+    const busy = (aAck + shift - aShift) / wall,
+      was = grewFrom;
+    grewFrom = null;
+    if (aLate !== Infinity && aLate > Math.max(GPUQ.slice, auto / 4)) {
+      auto = Math.max(4, auto / 2);
+      aWait = tn + 4000;
+    } else if (was !== null && busy < was * 1.05) {
+      auto = Math.max(4, auto / 2); // the doubling bought nothing: back down
+      aWait = tn + 10000;
+    } else if (aHeld && tn >= aWait && busy < 0.9 && auto < AUTO_MAX) {
+      grewFrom = busy;
+      auto = Math.min(auto * 2, AUTO_MAX);
+    }
+    aAt = null;
+  }
   function can() {
     if (holds.size) return null;
     const free = (k) => inflight[k] < CEIL[k] && !works.some((x) => x.kind === k);
@@ -294,6 +333,7 @@ export function createSched({
         const limit = frameWaits ? Math.max(GPUQ.still, budget()) : budget(),
           a = ahead();
         if (a > 0 && a + ms > limit) {
+          aHeld = true;
           full(); // full: look again when enough of it is estimated done (no acknowledgement needed)
           // when it fits (a + ms <= limit), or, for a submit larger than the budget, when nothing is ahead (a = 0)
           const wait = Math.max(1, ms <= limit ? a + ms - limit : a),
@@ -407,6 +447,7 @@ export function createSched({
               if (drainAt > tn) drainAt = tn;
             }
             feed();
+            autoAck(tn, ms, a > 0 ? Math.max(0, l - delay()) : Infinity);
           });
       }
     } finally {
@@ -496,6 +537,10 @@ export function createSched({
         priority: ctx ? ctx.priority : 1,
         seq: seq++,
       });
+      if (dryAt !== null) {
+        aDry += now() - dryAt; // (auto) the time with no work
+        dryAt = null;
+      }
       feed();
     },
     get context() {
@@ -698,6 +743,19 @@ export function createSched({
     },
     get held() {
       return holds.size > 0;
+    },
+    get base() {
+      return GPUQ.still; // the budget when deep is 0
+    },
+    get deep() {
+      return deep;
+    },
+    set deep(on) {
+      deep = on === 'auto' ? on : +on || 0;
+      auto = 16; // auto starts again each time it is chosen
+      aAt = null;
+      aWait = 0;
+      if (works.length) feed();
     },
     get budget() {
       return budget();
