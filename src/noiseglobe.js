@@ -793,6 +793,9 @@ ${SAMPLE_WGSL}
       sh.latRaw,
       H.map((x) => Math.round(x * 20)).join(),
     ].join('|'); // id: its base z
+    // Another class only once the camera has stopped (sched.js: no view change for MOVE_MS): a pan or turn across the
+    // map passes over many classes, and the globe would start each one's tiles and caption on the way (12 Dec).
+    if (miniMix && mk !== miniMix && G.sched.state === 'moving') return null;
     if (key !== miniKey) {
       if (key !== nextKey) {
         nextKey = key;
