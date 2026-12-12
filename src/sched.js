@@ -211,7 +211,11 @@ export function createSched({
     aDry = 0,
     dryAt = null,
     aWait = 0; // no growing before this time
-  const budget = () => (deep === 'auto' ? auto : deep || GPUQ.still);
+  // Auto never goes below one display frame plus one slice (ivEst: the frame interval the page gets): the page tops up
+  // the queue about once a frame, so less leaves the GPU dry by construction, and the view's draw cannot come sooner than
+  // the next frame anyway (12 Dec: halving to 4 ms during a noise globe spin finished no tiles).
+  const aFloor = () => Math.min(AUTO_MAX, ivEst() + GPUQ.slice);
+  const budget = () => (deep === 'auto' ? Math.max(auto, aFloor()) : deep || GPUQ.still);
   function autoAck(tn, ms, ex) {
     if (!queued && !works.length && dryAt === null) dryAt = tn;
     if (deep !== 'auto') return;
@@ -231,10 +235,10 @@ export function createSched({
       was = grewFrom;
     grewFrom = null;
     if (aLate !== Infinity && aLate > Math.max(GPUQ.slice, auto / 4)) {
-      auto = Math.max(4, auto / 2);
+      auto = Math.max(aFloor(), auto / 2);
       aWait = tn + 4000;
     } else if (was !== null && busy < was * 1.05) {
-      auto = Math.max(4, auto / 2); // the doubling bought nothing: back down
+      auto = Math.max(aFloor(), auto / 2); // the doubling bought nothing: back down
       aWait = tn + 10000;
     } else if (aHeld && tn >= aWait && busy < 0.9 && auto < AUTO_MAX) {
       grewFrom = busy;

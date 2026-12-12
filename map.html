@@ -1590,7 +1590,7 @@
         explainOff,
         PRESENT_MS,
         sentence,
-      } from './src/lab.js?v=20261211c';
+      } from './src/lab.js?v=20261212a';
       import { tryAgain } from './src/caps.js?v=20261208a';
       import { Path, Playhead } from './src/path.js?v=20261207p';
       import {
@@ -1598,7 +1598,7 @@
         anchorLevelAt,
         globeFiles,
         createNamer,
-      } from './src/globeview.js?v=20261211c';
+      } from './src/globeview.js?v=20261212a';
       import {
         globeSizes,
         flatSizes,
@@ -1615,7 +1615,7 @@
         STALE,
         STALE_OLD,
       } from './src/tiles.js?v=20261207o';
-      import { createNoiseGlobe, axesFiles } from './src/noiseglobe.js?v=20261211c';
+      import { createNoiseGlobe, axesFiles } from './src/noiseglobe.js?v=20261212a';
       import { createLabels } from './src/labels.js?v=20261204b';
       const $ = (id) => document.getElementById(id);
 
@@ -4757,24 +4757,32 @@
           G.dropLatents(true); // kept for the old noise (preserves noise globe's 'ng' pool)
           wake();
         }
+        // A spin marks again only once a tile has finished since the last mark (or nothing is in flight, or 1 s has
+        // passed): marking drops every tile in flight, so on a slow GPU or model, marking every 120 ms finished none.
+        let spunDone = -1;
         function flatSpun(cs) {
           if (!cs || !cs.length) return;
           for (const c of cs) spunSet.add(c);
           const gap = pvMode.on ? 200 : 120;
           const go = () => {
-            spunWait = false;
             if (!spunSet.size) return; // already done by a call that came first
             spunAt = performance.now();
+            spunDone = made + previews;
             remakeClasses([...spunSet]);
             spunSet = new Set();
             tNear = 0;
             tFar = 0;
           };
-          if (performance.now() - spunAt > gap) go();
-          else if (!spunWait) {
-            spunWait = true;
-            setTimeout(go, gap);
-          }
+          const tryGo = () => {
+            spunWait = false;
+            const t = performance.now() - spunAt;
+            if (t > gap && (made + previews !== spunDone || (!inflight && !inflightP) || t > 1000)) go();
+            else {
+              spunWait = true;
+              setTimeout(tryGo, gap);
+            }
+          };
+          if (!spunWait) tryGo();
         }
         const flatHost = {
           centre() {
