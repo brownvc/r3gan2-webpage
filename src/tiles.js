@@ -720,18 +720,20 @@ fn tileAt(g: vec4f, slot: u32, uv: vec2f) -> vec3f {
   return vec3f(at / g.z, f32(slot / p2));
 }
 // A tile's colour over a pixel's footprint fw (in uv): one bilinear tap while the pixel covers at most one texel;
-// beyond that four, spread +-(F - 1) / 2 texels on each axis (F: texels the pixel covers on it), so the filter widens
-// smoothly from a single tap (no step as the zoom changes) and is the usual 2 x 2 supersample at a 2x shrink.
+// beyond that k x k, k = ceil(F) from 2 to 4 (F: texels the pixel covers on its longer axis), spread evenly over
+// +-(F - 1) / 2 texels on each axis, so the filter widens smoothly from a single tap (no step as the zoom changes), is
+// the usual 2 x 2 supersample at a 2x shrink, and a tile drawn from a much larger copy does not shimmer.
+// ponytail: 4 x 4 at most; past a 4x shrink the taps spread apart (mipmaps, if that ever shows).
 fn tileColor(t: texture_2d_array<f32>, s: sampler, g: vec4f, slot: u32, uv: vec2f, fw: vec2f) -> vec4f {
-  let n = g.y - 2.0; let f = fw * n;
-  if (max(f.x, f.y) <= 1.0) { let p = tileAt(g, slot, uv); return textureSampleLevel(t, s, p.xy, i32(p.z), 0.0); }
-  let o = 0.5 * max(f - 1.0, vec2f(0.0)) / n;
+  let n = g.y - 2.0; let f = fw * n; let F = max(f.x, f.y);
+  if (F <= 1.0) { let p = tileAt(g, slot, uv); return textureSampleLevel(t, s, p.xy, i32(p.z), 0.0); }
+  let k = u32(clamp(ceil(F), 2.0, 4.0)); let o = max(f - 1.0, vec2f(0.0)) / n;
   var c = vec4f(0.0);
-  for (var b = 0u; b < 2u; b++) { for (var a = 0u; a < 2u; a++) {
-    let p = tileAt(g, slot, uv + (vec2f(f32(a), f32(b)) * 2.0 - 1.0) * o);
+  for (var b = 0u; b < k; b++) { for (var a = 0u; a < k; a++) {
+    let p = tileAt(g, slot, uv + (vec2f(f32(a), f32(b)) / f32(k - 1u) - 0.5) * o);
     c += textureSampleLevel(t, s, p.xy, i32(p.z), 0.0);
   } }
-  return c * 0.25;
+  return c / f32(k * k);
 }
 // A stale tile (STALE): f (0..1, the fade's progress since the remake) of the way to 38% brightness, 30% desaturated.
 fn staleDim(c: vec3f, f: f32) -> vec3f { return mix(c, vec3f(dot(c, vec3f(0.2126, 0.7152, 0.0722))), 0.3 * f) * (1.0 - 0.62 * f); }`;

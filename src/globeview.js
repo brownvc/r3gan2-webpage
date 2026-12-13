@@ -2,7 +2,7 @@
 // and the settings; this view reads them live through env.sh and is told when they change (settings, remake, unrefine,
 // loadModel). The page makes one view per level chosen and keeps them (a level visited keeps its tiles): they share
 // the canvases, and only the one showing draws and listens.
-import { gauss, Z, PRESENT_MS, fetchRetry } from './lab.js?v=20261213s';
+import { gauss, Z, PRESENT_MS, fetchRetry } from './lab.js?v=20261213a';
 import {
   classMix,
   cellMix,
@@ -23,7 +23,7 @@ import {
   REFINED,
   STALE,
   STALE_OLD,
-} from './tiles.js?v=20261207o';
+} from './tiles.js?v=20261213a';
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const ARROWS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
 
@@ -440,10 +440,27 @@ fn cellColor(t: u32, slot: u32, uv: vec2f, fw: vec2f) -> vec4f {
   if (t == 6u) { return tileColor(r32, smp, g, slot, uv, fw); }
   return tileColor(t16, smp, g, slot, uv, fw);
 }
+// A cell's mean colour: 4 x 4 single taps at fixed points across the whole tile. The points are the tile's, not the
+// pixel's, so the mean holds still as the cell moves.
+fn cellMean(t: u32, slot: u32) -> vec4f {
+  var c = vec4f(0.0);
+  for (var b = 0u; b < 4u; b++) { for (var a = 0u; a < 4u; a++) {
+    c += cellColor(t, slot, (vec2f(f32(a), f32(b)) + 0.5) / 4.0, vec2f(0.0));
+  } }
+  return c / 16.0;
+}
 @fragment fn fs(i: O) -> @location(0) vec4f {
   let fw = fwidth(i.uv);
   var col = cellColor(i.ts.x, i.ts.y, i.uv, fw);
   if (i.w > 0.0) { col = mix(col, cellColor(i.ts.z, i.ts.w, i.uv, fw), i.w); }
+  // A cell under 4 px across fades to its mean colour, all of it by 1.5 px: its picture there would only flicker (each
+  // pixel a different texel from frame to frame), and its mean is what it looks like shrunk that far anyway.
+  let fade = 1.0 - smoothstep(1.5, 4.0, 1.0 / max(max(fw.x, fw.y), 1e-6));
+  if (fade > 0.0) {
+    var mean = cellMean(i.ts.x, i.ts.y);
+    if (i.w > 0.0) { mean = mix(mean, cellMean(i.ts.z, i.ts.w), i.w); }
+    col = mix(col, mean, fade);
+  }
   if (i.st != 0u) { return vec4f(staleDim(col.rgb, select(f32(u.t.y) / 65535.0, 1.0, i.st > 1u)) * i.shade, 1.0); }
   return vec4f(col.rgb * i.shade, 1.0);
 }`,
@@ -453,7 +470,18 @@ fn cellColor(t: u32, slot: u32, uv: vec2f, fw: vec2f) -> vec4f {
     vertex: { module: shader, entryPoint: 'vs' },
     fragment: { module: shader, entryPoint: 'fs', targets: [{ format: fmtTex }] },
     primitive: { topology: 'triangle-list' },
+    multisample: { count: 4 },
   });
+  // The tiles are drawn with 4x MSAA (resolved to the canvas): the cells' edges would otherwise crawl as they shrink
+  // and move. The fragment shader still runs once a pixel; the texture follows the canvas's size.
+  let msaa = null;
+  const msaaView = (w, h) => {
+    if (!msaa || msaa.width !== w || msaa.height !== h) {
+      if (msaa) msaa.destroy();
+      msaa = dev.createTexture({ size: [w, h], format: fmtTex, sampleCount: 4, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+    }
+    return msaa.createView();
+  };
   const smp = dev.createSampler({ magFilter: 'linear', minFilter: 'linear' });
   // The store's textures are bound again whenever it has made any anew (grow: a larger window).
   let bind = null;
@@ -1920,10 +1948,17 @@ fn cellColor(t: u32, slot: u32, uv: vec2f, fw: vec2f) -> vec4f {
       dev.queue.writeBuffer(uniBuf, 0, uni);
       TS.syncTable(); // the table's records written since the last frame
       const enc = dev.createCommandEncoder(),
-        target = ctx.getCurrentTexture().createView();
+        cur = ctx.getCurrentTexture(),
+        target = cur.createView();
       const pass = enc.beginRenderPass({
         colorAttachments: [
-          { view: target, clearValue: [0, 0, 0, 1], loadOp: 'clear', storeOp: 'store' },
+          {
+            view: msaaView(cur.width, cur.height),
+            resolveTarget: target,
+            clearValue: [0, 0, 0, 1],
+            loadOp: 'clear',
+            storeOp: 'discard',
+          },
         ],
       });
       if (n) {
@@ -2445,6 +2480,7 @@ fn cellColor(t: u32, slot: u32, uv: vec2f, fw: vec2f) -> vec4f {
       unRefine();
       TS.destroy();
       for (const b of [cellBuf, instBuf, uniBuf, morphBuf]) b.destroy();
+      if (msaa) msaa.destroy();
       Ln.destroy();
       if (Sp) Sp.destroy();
       if (Sg) Sg.destroy();

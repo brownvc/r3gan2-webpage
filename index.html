@@ -362,7 +362,24 @@ redirect_from: r3gan2/
       }
       .map-video {
         display: block;
+        position: relative;
+        container-type: inline-size;
       } /* each video is a link to the map */
+      /* the globe timelapse's speed-up, over the video under its banner (7.4% of its height) */
+      .vnote {
+        position: absolute;
+        left: 1.5%;
+        top: calc(7.4% + 1.3%);
+        padding: 0.45em 0.8em;
+        border-radius: 6px;
+        background: rgba(0, 0, 0, 0.65);
+        color: #fff;
+        font-size: clamp(10px, 2.1cqw, 14px);
+        font-weight: 600;
+        line-height: 1.35;
+        font-variant-numeric: lining-nums;
+        pointer-events: none;
+      }
       .map-video.wide {
         grid-column: 1 / -1;
       }
@@ -635,6 +652,10 @@ redirect_from: r3gan2/
               preload="metadata"
               aria-label="Timelapse of the globe of all 1,000 classes filling in"
             ></video>
+            <span class="vnote"
+              >Timelapse 5× on desktop GPU NVIDIA GeForce RTX 3080<br />40× on laptop iGPU AMD Radeon
+              880M</span
+            >
           </a>
           <a class="map-video wide" href="map.html" aria-label="Open the ImageNet GANdscape">
             <video

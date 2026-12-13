@@ -7,8 +7,8 @@
 // purely random noise and nothing here does any work. The small globe's tiles stay on the GPU: they are stored in its
 // own two textures (tiles.js), made once, the first time it is shown, and it is drawn from them with WebGPU.
 import { geodesic, directions, tileZ, noiseField, noisePoint } from './globe.js?v=20261209d';
-import { tierShape, SAMPLE_WGSL } from './tiles.js?v=20261207o';
-import { fetchRetry } from './lab.js?v=20261213s';
+import { tierShape, SAMPLE_WGSL } from './tiles.js?v=20261213a';
+import { fetchRetry } from './lab.js?v=20261213a';
 
 const unit = (v) => {
   const r = Math.hypot(...v) || 1;
