@@ -276,6 +276,12 @@ const REFS = {
     'NeurIPS 2024',
     '2406.11838',
   ],
+  karpathy: [
+    'A. Karpathy',
+    't-SNE Visualization of CNN Codes',
+    'Web page, 2014',
+    'https://cs.stanford.edu/people/karpathy/cnnembed/',
+  ],
 };
 const refNo = (k) => Object.keys(REFS).indexOf(k) + 1;
 const cite = (k) => (k ? ` <a class="ref" href="#ref-${k}">[${refNo(k)}]</a>` : '');
@@ -545,7 +551,7 @@ startLoop();
 // The map video starts buffering two screens before it shows, so it is not still loading (and stalling the scroll)
 // when it starts to play; it plays only while on screen. (No autoplay attribute: with it the browser fetches and
 // decodes the video from page load.) Reduced motion: it waits for its play button.
-const video = document.querySelector('.map-video video');
+for (const video of document.querySelectorAll('.map-video video'))
 if (video && matchMedia('(prefers-reduced-motion: reduce)').matches) {
   video.controls = true;
   const link = video.closest('a.map-video');

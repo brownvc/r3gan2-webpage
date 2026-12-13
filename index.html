@@ -344,17 +344,37 @@ redirect_from: r3gan2/
       }
 
       /* map and generator */
+      /* two square videos side by side, the noise globe below at full width; wider than the text column */
+      .map-videos {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 12px;
+        width: min(1120px, calc(100vw - 32px));
+        position: relative;
+        left: 50%;
+        transform: translateX(-50%);
+        margin-bottom: 1.5em;
+      }
+      @media (max-width: 640px) {
+        .map-videos {
+          grid-template-columns: 1fr;
+        }
+      }
       .map-video {
         display: block;
-        margin: 0 auto 1.5em;
-        max-width: 560px;
-      } /* the video is a link to the map */
+      } /* each video is a link to the map */
+      .map-video.wide {
+        grid-column: 1 / -1;
+      }
       .map-video video {
         display: block;
         width: 100%;
         aspect-ratio: 1;
         border-radius: 6px;
         background: #000;
+      }
+      .map-video.wide video {
+        aspect-ratio: 16 / 9;
       }
       .map-still {
         display: flex;
@@ -589,21 +609,45 @@ redirect_from: r3gan2/
       <section id="map-section">
         <h2 id="map">GANdscape</h2>
         <p>
-          R3GAN2 is fast enough to fill a zoomable map of all 1,000 ImageNet classes live in your
-          browser.
+          R3GAN2 can fill a zoomable map of all 1,000 ImageNet classes live in your browser,
+          inspired by Karpathy’s t-SNE grid of ImageNet&nbsp;<a data-ref="karpathy"></a>.
         </p>
         <p class="go"><a href="map.html">Open the ImageNet GANdscape</a></p>
-        <a class="map-video" href="map.html" aria-label="Open the ImageNet GANdscape">
-          <video
-            src="./videos/map.mp4"
-            poster="./videos/map-poster.jpg"
-            muted
-            loop
-            playsinline
-            preload="metadata"
-            aria-label="The map being explored: zooming out to all 1,000 classes and panning across it"
-          ></video>
-        </a>
+        <div class="map-videos">
+          <a class="map-video" href="map.html" aria-label="Open the ImageNet GANdscape">
+            <video
+              src="./videos/map.mp4"
+              poster="./videos/map-poster.jpg"
+              muted
+              loop
+              playsinline
+              preload="metadata"
+              aria-label="The map being explored: zooming out to all 1,000 classes and panning across it"
+            ></video>
+          </a>
+          <a class="map-video" href="map.html" aria-label="Open the ImageNet GANdscape">
+            <video
+              src="./videos/globe.mp4"
+              poster="./videos/globe-poster.jpg"
+              muted
+              loop
+              playsinline
+              preload="metadata"
+              aria-label="Timelapse of the globe of all 1,000 classes filling in"
+            ></video>
+          </a>
+          <a class="map-video wide" href="map.html" aria-label="Open the ImageNet GANdscape">
+            <video
+              src="./videos/noiseglobe.mp4"
+              poster="./videos/noiseglobe-poster.jpg"
+              muted
+              loop
+              playsinline
+              preload="metadata"
+              aria-label="Spinning an image's noise globe to vary that sample"
+            ></video>
+          </a>
+        </div>
       </section>
 
       <section id="demo-section">
@@ -676,7 +720,7 @@ redirect_from: r3gan2/
 
       <footer class="logos" data-logos="brown-cs nsf"></footer>
     </main>
-    <script type="module" src="src/page.js?v=20261207p"></script>
+    <script type="module" src="src/page.js?v=20261213b"></script>
     <script>
       // Offline: sw.js keeps a copy of the pages' files (see its first lines); ?nosw removes it.
       addEventListener('load', () => {
