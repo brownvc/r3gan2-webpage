@@ -759,6 +759,7 @@ export function createSched({
       auto = 16; // auto starts again each time it is chosen
       aAt = null;
       aWait = 0;
+      grewFrom = null; // a doubling judged under the old budget would otherwise halve the new one at once
       if (works.length) feed();
     },
     get budget() {

@@ -15,7 +15,7 @@ import { createFastGAN, fastganBatchInfo } from './fastgan.js?v=20261208h';
 import { DATA } from './config.js';
 import { createCaps, isSmall, loading, loaded, batchHeld, batchBuilt } from './caps.js?v=20261208a';
 import { createFlux2Decoder } from './flux2dec.js?v=20261208h';
-import { createSched, planSlices, GPUQ } from './sched.js?v=20261212a';
+import { createSched, planSlices, GPUQ } from './sched.js?v=20261213a';
 import { createRates, stampsToMs } from './timing.js?v=20261201a';
 import { createTiles, decodeDepth } from './tiles.js?v=20261207o';
 export { DATA };
