@@ -6898,6 +6898,15 @@ fn outline(p: vec2f, r: vec4f, w: f32, dash: f32) -> f32 {
             // just above decodes.
             const left = C.left,
               leftP = C.leftP;
+            // TEMP (13 Dec, Jack's 3080 test; revert after): the first time the view fills, in the console: the time from
+            // the first tile made, the tiles made and their rate (and, on the globe, the whole sphere at that rate)
+            const fl = (globalThis.__fill ??= { t0: 0, m0: 0, done: false });
+            if (!fl.t0 && C.made > 0) Object.assign(fl, { t0: performance.now(), m0: C.made });
+            if (fl.t0 && !fl.done && !left && C.viewTotal > 3) {
+              fl.done = true;
+              const s = (performance.now() - fl.t0) / 1000, n = C.made - fl.m0, r = n / s, cells = globeOn && window.__globe ? window.__globe.cells : 0;
+              console.log(`R3GAN2: view filled in ${s.toFixed(1)} s: ${n} tiles, ${r.toFixed(0)}/s${cells ? `; whole globe (${cells} cells) at that rate: ${(cells / r / 60).toFixed(1)} min` : ''}`);
+            }
             // the view complete: the latent pass is over (ponytail: 1 s, so a want list not yet collected after the
             // remake does not read as complete; a view panned away mid-pass ends it when complete there)
             if (passAt && !left && pm - passAt > 1000) {
