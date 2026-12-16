@@ -1,6 +1,6 @@
 // Tests for labels.js's pure part (packShelves: the atlas's layout). Run: node tests/labels_test.mjs
 import assert from 'node:assert/strict';
-import { packShelves } from '../src/labels.js';
+import { packShelves, p90, nameTree } from '../src/labels.js';
 
 // 1,000 names' cells (widths 40-260, heights 28 and 40) at 4096 across: none overlap (1 px apart), all inside W x H,
 // W within maxW, and shelves filled in the order given (left to right along a shelf, shelves top to bottom)
@@ -37,5 +37,39 @@ import { packShelves } from '../src/labels.js';
 }
 // none at all: an empty layout
 assert.deepEqual(packShelves([], 4096), { W: 0, H: 0, at: [] });
+
+// p90: the n-weighted 90th percentile of a key; the list is left as it was
+{
+  const ks = [
+    { n: 1, a: 5 },
+    { n: 8, a: 1 },
+    { n: 1, a: 3 },
+  ];
+  assert.equal(p90(ks, 'a'), 3); // 8 of 10 by a = 1, 9 of 10 by a = 3
+  assert.equal(ks[0].a, 5);
+  assert.equal(p90([{ n: 9, a: 1 }, { n: 1, a: 7 }], 'a'), 1);
+  assert.equal(p90([{ n: 1, a: 2 }, { n: 1, a: 4 }], 'a'), 4);
+  assert.equal(p90([{ n: 3, a0: 6 }], 'a0'), 6);
+  assert.equal(p90([], 'a'), Infinity);
+  assert.equal(p90(new Set([{ n: 1, a: 2 }]), 'a'), 2); // any iterable
+}
+// nameTree: the class tree's maps from each kept class's path (root first, its own node last), walked in keep's order
+{
+  // 0 { 1 { 3: class 0, 4: class 1 }, 2 { 5: class 2 } }, 6: class 3 (a class at the root)
+  const paths = [[0, 1, 3], [0, 1, 4], [0, 2, 5], [6]];
+  const all = nameTree(paths, [0, 1, 2, 3]);
+  assert.deepEqual([...all.leafOf], [[3, 0], [4, 1], [5, 2], [6, 3]]);
+  assert.deepEqual([...all.kids].map(([v, s]) => [v, [...s]]), [[0, [1, 2]], [1, [3, 4]], [2, [5]]]);
+  assert.deepEqual([...all.members], [[0, [0, 1, 2]], [1, [0, 1]], [2, [2]]]);
+  assert.deepEqual([...all.depth], [[0, 0], [1, 1], [3, 2], [4, 2], [2, 1], [5, 2], [6, 0]]);
+  assert.equal(all.kids.has(3), false); // a class's own node has no kids
+  // only the classes kept, in the order given (the maps' orders follow it)
+  const some = nameTree(paths, new Set([2, 0]));
+  assert.deepEqual([...some.leafOf], [[5, 2], [3, 0]]);
+  assert.deepEqual([...some.kids].map(([v, s]) => [v, [...s]]), [[0, [2, 1]], [2, [5]], [1, [3]]]);
+  assert.deepEqual([...some.members], [[0, [2, 0]], [2, [2]], [1, [0]]]);
+  const none = nameTree(paths, []);
+  assert.equal(none.kids.size + none.leafOf.size + none.depth.size + none.members.size, 0);
+}
 
 console.log('labels.js: all checks passed');

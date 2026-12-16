@@ -18,6 +18,7 @@ export function stampsToMs(ns, used) {
 //   add(stage, ms, items = 1, passes = 1)   a result: its GPU time, what it made, the timed passes it took
 //   rate(stage) -> items per second of GPU time, msPer(stage) -> ms an item; null until a window has closed
 //   reset()                                 a new setup: every rate is null again
+//   onRate(stage, ms, items, passes)        (an option) called with every add's arguments, before it is counted
 // A stage's window closes once it is windowMs old and holds enough passes to mean something; until then it keeps
 // growing, and at maxMs it starts again empty. The rate shown is the last closed window's, so it stays when the work
 // stops. Enough passes: the timer ticks in steps of tickMs (0.1 ms in Chrome), so a sum of n times is off by about
@@ -29,6 +30,7 @@ export function createRates({
   maxMs = 10000,
   tickMs = 0.1,
   minPasses = 8,
+  onRate = null,
 } = {}) {
   const stages = new Map(); // stage -> { t0, ms, items, passes, rate, msPer }
   const of = (stage) => {
@@ -53,6 +55,7 @@ export function createRates({
   }
   return {
     add(stage, ms, items = 1, passes = 1) {
+      if (onRate) onRate(stage, ms, items, passes);
       if (!(ms >= 0)) return; // not measured (no GPU timestamps here)
       const s = of(stage);
       close(s);

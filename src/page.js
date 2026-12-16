@@ -385,7 +385,7 @@ drawSamples();
 
 // ---- speed: like an image app, each panel shows its last finished image and waits for the next ----
 // Methods within about 10% of our FID at each size; times from compute per image at one GPU speed.
-const TIERS = {
+const PANELS = {
   s: {
     label: 'FID ≈ 2.1',
     ours: 'r3gan2-s',
@@ -422,10 +422,10 @@ const fmtT = (s) =>
   s < 1 ? `${(s * 1000).toPrecision(2) * 1} ms` : `${s < 10 ? s.toFixed(1) : s.toFixed(0)} s`;
 const tile = (m, k) =>
   `<img src="images/samples/${m}/207_${String(k % M[m].n).padStart(2, '0')}.jpg" alt="">`; // every panel's model has samples (n > 0)
-let tier = 's',
+let panelSet = 's',
   D = [];
 const preload = {};
-const tierList = (t) => [TIERS[t].ours, ...TIERS[t].others].sort((a, b) => tfSmall(a) - tfSmall(b));
+const panelList = (t) => [PANELS[t].ours, ...PANELS[t].others].sort((a, b) => tfSmall(a) - tfSmall(b));
 const panelsHTML = (L) =>
   L.map(
     (
@@ -439,14 +439,14 @@ function lockLabels() {
   const box = $('panels');
   box.style.removeProperty('--who-h');
   let h = 0;
-  for (const t in TIERS) {
-    box.innerHTML = panelsHTML(tierList(t));
+  for (const t in PANELS) {
+    box.innerHTML = panelsHTML(panelList(t));
     for (const w of box.querySelectorAll('.who')) h = Math.max(h, w.offsetHeight);
   }
   box.style.setProperty('--who-h', `${h}px`);
 }
 function restartPanels() {
-  const L = tierList(tier);
+  const L = panelList(panelSet);
   for (const m of L)
     for (let k = 0; k < M[m].n; k++)
       (preload[`${m}${k}`] ||= new Image()).src =
@@ -494,11 +494,11 @@ function stepPanels(dt) {
   }
 }
 seg(
-  $('tiers'),
-  Object.entries(TIERS).map(([k, t]) => [k, t.label]),
-  tier,
+  $('panelSets'),
+  Object.entries(PANELS).map(([k, t]) => [k, t.label]),
+  panelSet,
   (v) => {
-    tier = v;
+    panelSet = v;
     restartPanels();
   },
 );

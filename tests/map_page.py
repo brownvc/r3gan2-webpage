@@ -230,14 +230,14 @@ with sync_playwright() as p:
     # FLUX.2 on but its decoder not loaded looks on (ticked), marked pending (data-pending): at the default view (it
     # loads only where a view draws 256 px) it is pressed, not busy, and its title and the line under the decoders
     # (#dechelp) say it loads when you zoom in. At 140 px a tile, where refining starts: busy while it loads (aria-busy
-    # seen true), then loaded (__lab.full.wgsl), no longer pending or busy, and the line no longer speaks of loading.
-    FX = "(() => { const b = document.querySelector('.dtog[data-d=flux2]'); return [b.getAttribute('aria-pressed'), b.hasAttribute('data-pending'), b.getAttribute('aria-busy'), getComputedStyle(b, '::before').content, b.title, __lab.full.wgsl, document.getElementById('dechelp').textContent]; })()"
+    # seen true), then loaded (__lab.full.loaded), no longer pending or busy, and the line no longer speaks of loading.
+    FX = "(() => { const b = document.querySelector('.dtog[data-d=flux2]'); return [b.getAttribute('aria-pressed'), b.hasAttribute('data-pending'), b.getAttribute('aria-busy'), getComputedStyle(b, '::before').content, b.title, __lab.full.loaded, document.getElementById('dechelp').textContent]; })()"
     pgd = c.new_page(); pgd.on('pageerror', lambda e: errors.append(str(e))); pgd.goto(URL.split('?')[0] + '?nf=0&n=1', wait_until='load'); pgd.wait_for_function(f'{V} && {V}.left === 0 && {V}.made > 0', timeout=180000)
     st = pgd.evaluate(FX); pgd.close()
     check(st[0] == 'true' and st[1] and st[2] != 'true' and '✓' in st[3] and 'loads when you zoom in' in st[4] and not st[5] and 'Zoom in close and FLUX.2 loads' in st[6], f'FLUX.2 at the default view: pressed, ticked, pending, not loaded: {st[:4]}, title …{st[4][-40:]!r}, loaded {st[5]}, line {st[6]!r}')
     BUSY = "window.__busy = []; new MutationObserver((ms) => { for (const m of ms) if (m.target.dataset && m.target.dataset.d === 'flux2') window.__busy.push(m.target.getAttribute('aria-busy')); }).observe(document, { subtree: true, attributes: true, attributeFilter: ['aria-busy'] });"
     pgd = c.new_page(); pgd.on('pageerror', lambda e: errors.append(str(e))); pgd.add_init_script(BUSY); pgd.goto(URL.split('?')[0] + '?layout=all&nf=0&mini=0&zoom=140', wait_until='load')
-    pgd.wait_for_function('window.__lab && __lab.full.wgsl', polling=200, timeout=300000); pgd.wait_for_timeout(500)
+    pgd.wait_for_function('window.__lab && __lab.full.loaded', polling=200, timeout=300000); pgd.wait_for_timeout(500)
     st = pgd.evaluate(FX); busy = pgd.evaluate('window.__busy'); pgd.close()
     check('true' in busy and st[0] == 'true' and not st[1] and st[2] != 'true' and '✓' in st[3] and 'load' not in st[4].lower() and 'loads' not in st[6], f'FLUX.2 at 140 px a tile: busy while it loads (aria-busy {busy}), then loaded: {st[:4]}, title …{st[4][-40:]!r}, line {st[6]!r}')
     # TAEF2 off, with FLUX.2 on (the default): Conv alone. FLUX.2 is not made the decoder (no GET of its weights, the lab's

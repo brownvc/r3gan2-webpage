@@ -1,4 +1,4 @@
-// The auto budget of sched.js (deep = 'auto', the B key). Run: node tests/auto_budget_test.mjs
+// The auto budget of sched.js (fixedBudget = 'auto', the B key). Run: node tests/auto_budget_test.mjs
 import assert from 'node:assert/strict';
 import { createSched } from '../src/sched.js';
 
@@ -10,7 +10,7 @@ function world({ slow = 1, wake = 1 } = {}) {
   const timers = [],
     acks = [];
   const s = createSched({ now: () => t, timer: (fn, ms) => timers.push({ at: t + ms, fn }) });
-  s.deep = 'auto';
+  s.fixedBudget = 'auto';
   const work = (n, ms = 5) => {
     let k = 0;
     s.work({
@@ -78,8 +78,8 @@ function world({ slow = 1, wake = 1 } = {}) {
   const timers = [],
     acks = [],
     slow = () => (t >= 1000 && t < 2500 ? 4 : 1); // the GPU is 4x behind its estimates for 1.5 s, then as before
-  const s = createSched({ now: () => t, timer: (fn, ms) => timers.push({ at: t + ms, fn }), smoothMove: true });
-  s.deep = 'auto';
+  const s = createSched({ now: () => t, timer: (fn, ms) => timers.push({ at: t + ms, fn }) });
+  s.fixedBudget = 'auto';
   s.source({
     name: 'map',
     priority: 1,

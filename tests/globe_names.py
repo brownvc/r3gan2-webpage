@@ -1,4 +1,4 @@
-"""The globe's names: decided once per layout (a zoom range each, globeview.js: nameRanges), so they hold still while it turns,
+"""The globe's names: decided once per layout (a zoom range each, globenames.js: nameRanges), so they hold still while it turns,
 never cover each other, and go from WordNet group names far out to class names close in (Playwright, Chrome with WebGPU).
     python tests/globe_names.py [--only 13] [url]     default url: http://localhost:8768/map.html; --only: those tests
 Reads __globe.names: the names shown, [id, x, y, w, h, a, b] each (id < 1000 a class, else 1000 + its class-square.json node;
@@ -32,7 +32,7 @@ MEMBERS = {}  # node -> its classes not left out
 for c, p in enumerate(PATHS):
     if c not in BLOCKED:
         for v in p[:-1]: MEMBERS.setdefault(v, []).append(c)
-def anchor(v):  # a group's anchor (globeview.js: nameGroups): its class nearest its mean direction
+def anchor(v):  # a group's anchor (globenames.js: nameGroups): its class nearest its mean direction
     m = [sum(PTS[c][k] for c in MEMBERS[v]) for k in range(3)]
     return max(MEMBERS[v], key=lambda c: sum(PTS[c][k] * m[k] for k in range(3)))
 def facing(z, s=0.0):  # rotation rows bringing unit z to the front, upright (globeview.js: facing), then turned so it shows s radii right

@@ -12,8 +12,8 @@
   // mem's bound: it took 32,309,848 bytes at 679de5b (rgba8unorm pictures of whole pills), 4,208,914 with r8unorm cells of
   // the text's ink alone (Chrome on Windows, the test page's fonts); that with 10% to spare, under a fifth of 679de5b's
   const MEM_MAX = Math.floor(4208914 * 1.1);
-  // the 2D canvas calls that drew the names before labels.js (map.html: DYN_FONT, still its fonts, and drawDyn; globeview.js:
-  // drawLabels), kept here as the reference to compare with
+  // the 2D canvas calls that drew the names before labels.js (map.html's DYN_FONT then, labels.js's FONT now:
+  // the same fonts; and drawDyn; globeview.js: drawLabels), kept here as the reference to compare with
   const DYN_FONT = {
     cls: ['600 14px freight-sans-pro, system-ui, sans-serif', 0, 16],
     grp: ['600 17px freight-sans-pro, system-ui, sans-serif', 1.5, 8],

@@ -3,12 +3,16 @@ The Node tests (pure logic, QUICK=1 leaves out the two that sweep every cell of 
 Chrome that loads each view once at 800 x 600 and checks it works: tiles fill, the readout times its stages, input
 during a fill is answered, the globe and the noise globe make tiles, and nothing is logged as an error.
 The browser keeps its profile in tests/.profile (not in git), so the weights (75 MB) are fetched and the generator's
-kernels timed only on the first run. The long suites (map_tiles.py, map_page.py, ...) are for before a push."""
+kernels timed only on the first run. The long suites (map_tiles.py, map_page.py, ...) are for before a push, and so
+is `python tests/visual.py check base` (fixed views of every drawing path against saved screenshots: it needs the GPU
+for about 5 minutes, so it is not run here). After a scheduler or tile-loop change, `python tests/perf.py BASE_REF`
+(paired speed check against a base commit: 10-15 minutes of GPU, laptop on AC and left alone)."""
 import os, subprocess, sys, time
 from playwright.sync_api import sync_playwright
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(HERE)
 URL = (sys.argv[1] if len(sys.argv) > 1 else 'http://localhost:8768/').rstrip('/') + '/'
-NODE = ['timing_test', 'tiles_test', 'sched_test', 'caps_test', 'path_test', 'globe_test', 'noiseglobe_test']
+NODE = ['timing_test', 'tiles_test', 'sched_test', 'auto_budget_test', 'net_test', 'labels_test', 'caps_test', 'path_test', 'globe_test', 'noiseglobe_test', 'worklist_test', 'lab_run_test', 'refine_test', 'input_test', 'gpucard_test', 'showcase_test',
+        'minimap_test', 'dynlabels_test', 'globenames_test']
 t0 = time.time(); fails = []
 def check(ok, msg):
     print(('ok   ' if ok else 'FAIL ') + msg, flush=True)

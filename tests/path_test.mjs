@@ -1,6 +1,6 @@
 // Tests for path.js (the map's path tool: pen, path, playhead). Run: node tests/path_test.mjs
 import assert from 'node:assert/strict';
-import { Path, Playhead } from '../src/path.js';
+import { Path, Playhead, createPen } from '../src/path.js';
 
 const dist = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
 const draw = (path, pts, step = 0.1) => {
@@ -253,7 +253,191 @@ const tests = {
     assert.equal(h.dir, 1);
     assert.ok(h.s > sBefore, 'moves forward toward the new tip');
   },
+  // ---- the pen (createPen): pointer handling, with stub projections (100 px a world unit) ----
+  penThreshold() {
+    const { pen, v, path, log } = rig();
+    assert.equal(v.down(100, 100, ev(1)), true);
+    v.move(105.9, 100, ev(1));
+    assert.equal(pen.stroke.on, false);
+    assert.equal(path.points.length, 0, 'a move under 6 px draws nothing');
+    assert.deepEqual(log, []);
+    v.move(106, 100, ev(1));
+    assert.equal(pen.stroke.on, true);
+    assert.equal(path.drawing, true);
+    assert.equal(path.points[0].x, 1, 'the stroke starts where the pointer went down');
+    assert.equal(path.points[0].y, 1);
+    assert.equal(path.step, 0.04, "the projection's spacing");
+    assert.deepEqual(log, [['start']]);
+    v.move(300, 100, ev(2)); // another pointer: not the pen's
+    assert.equal(pen.stroke.x, 106);
+    v.up(ev(2));
+    assert.ok(pen.stroke);
+    v.up(ev(1));
+    assert.equal(pen.stroke, null);
+    assert.equal(path.drawing, false);
+  },
+  penNeedsDrawMode() {
+    const { pen, v } = rig({ draw: false });
+    assert.equal(v.down(100, 100, ev(1)), false);
+    assert.equal(pen.stroke, null);
+    const r = rig();
+    assert.equal(r.v.down(100, 100, ev(1, 2)), true, 'the right button is taken in Draw mode');
+    assert.equal(r.pen.stroke, null, 'and draws nothing');
+  },
+  penOffTheProjection() {
+    // the globe: no point under the pointer -> no start, no point; tried again on the next move
+    let off = true;
+    const { pen, v, path } = rig({ start: (x, y) => (off ? null : [x / 100, y / 100]) });
+    v.down(100, 100, ev(1));
+    v.move(200, 100, ev(1));
+    assert.equal(pen.stroke.on, false);
+    assert.equal(path.points.length, 0);
+    off = false;
+    v.move(201, 100, ev(1));
+    assert.equal(pen.stroke.on, true);
+    const { v: w, path: q } = rig({ at: () => null });
+    w.down(100, 100, ev(1));
+    w.move(400, 100, ev(1));
+    assert.equal(q.points.length, 1, 'only the first point');
+  },
+  penScrub() {
+    const { pen, v, cls, log } = rig({ draw: false, dot: (x) => x < 50 });
+    assert.equal(v.down(10, 20, ev(7)), true, 'a drag on the dot scrubs in any mode');
+    assert.equal(pen.scrub, 7);
+    assert.equal(pen.stroke, null);
+    assert.ok(cls.has('scrub'));
+    assert.deepEqual(log, [['scrubTo', 10, 20], ['animate']]);
+    assert.ok(pen.owns(7) && !pen.owns(8));
+    v.move(30, 40, ev(7));
+    assert.deepEqual(log[2], ['scrubTo', 30, 40]);
+    v.up(ev(7));
+    assert.equal(pen.scrub, null);
+    assert.ok(!cls.has('scrub'));
+    v.hover(10, 0);
+    assert.ok(cls.has('ondot'));
+    v.hover(60, 0);
+    assert.ok(!cls.has('ondot'));
+  },
+  penStaleScrub() {
+    // a scrub whose pointerup was lost (focus taken mid-drag; the mouse is always pointer 1): the next press, off the
+    // dot in Draw mode, draws
+    const { pen, v, path, cls } = rig({ dot: (x) => x < 50 });
+    v.down(10, 20, ev(1));
+    assert.equal(pen.scrub, 1);
+    assert.equal(v.down(300, 300, ev(1)), true);
+    assert.equal(pen.scrub, null, 'the stale scrub ends');
+    assert.ok(!cls.has('scrub'));
+    v.move(400, 300, ev(1));
+    assert.equal(pen.stroke.on, true);
+    assert.equal(path.drawing, true, 'and the drag draws');
+  },
+  penSecondFinger() {
+    const { pen, v, path } = rig();
+    v.down(100, 100, ev(1));
+    v.move(200, 100, ev(1));
+    v.cancel();
+    assert.equal(pen.stroke, null);
+    assert.equal(path.drawing, false, 'the stroke ends');
+    const n = path.points.length;
+    v.move(300, 100, ev(1));
+    assert.equal(path.points.length, n);
+    const s = rig({ dot: () => true });
+    s.v.down(0, 0, ev(1));
+    s.v.cancel();
+    assert.equal(s.pen.scrub, null);
+    assert.ok(!s.cls.has('scrub'));
+    s.v.cancel(); // nothing live: nothing happens
+  },
+  penEdge() {
+    const { pen, v } = rig(); // 800 x 600
+    assert.equal(pen.edge(), null);
+    v.down(400, 300, ev(1));
+    assert.equal(pen.edge(), null, 'not before the stroke has begun');
+    v.move(420, 300, ev(1));
+    assert.equal(pen.edge(), null, 'not in the middle');
+    v.move(20, 300, ev(1));
+    assert.deepEqual(pen.edge(), [-0.5, 0]);
+    v.move(790, 590, ev(1));
+    assert.deepEqual(pen.edge(), [0.75, 0.75]);
+    v.move(-500, 700, ev(1));
+    assert.deepEqual(pen.edge(), [-1, 1], 'past the edge: full speed, no more');
+    v.move(40, 560, ev(1));
+    assert.equal(pen.edge(), null, 'the margin is 40 px');
+    v.move(39, 300, ev(1));
+    assert.deepEqual(pen.edge(), [-1 / 40, 0]);
+  },
+  penCarryAndZoom() {
+    let ox = 0,
+      step = 0.04;
+    const { pen, v, path } = rig({ at: (x, y) => [x / 100 + ox, y / 100], step: () => step });
+    v.carry(); // no stroke: nothing
+    v.down(100, 100, ev(1));
+    v.move(110, 100, ev(1));
+    for (let k = 0; k < 40; k++) v.move(110, 100, ev(1));
+    const n = path.points.length;
+    ox = 2; // the view moved under a still pen
+    for (let k = 0; k < 40; k++) v.carry();
+    assert.ok(path.points.length > n + 20, 'the stroke follows the pen over the moving view');
+    assert.ok(Math.abs(path.points.at(-1).x - 3.1) < 0.1);
+    step = 0.01;
+    pen.zoomed(); // the stroke ends, and goes on as a new one once the pen has moved 6 px again
+    assert.equal(path.drawing, false);
+    assert.equal(pen.stroke.on, false);
+    v.move(115, 100, ev(1));
+    assert.equal(path.drawing, false);
+    v.move(116, 100, ev(1));
+    assert.equal(path.drawing, true);
+    assert.equal(path.step, 0.01, "the new zoom's spacing");
+    pen.end();
+    assert.equal(pen.stroke, null);
+    assert.equal(path.drawing, false);
+  },
+  penTwoViews() {
+    // one pen, two projections: what one view began the other can end (a layout switch)
+    const r = rig();
+    const v2 = r.pen.view({
+      cv: canvas(new Set()),
+      start: () => null,
+      at: () => null,
+      step: () => 1,
+    });
+    r.v.down(100, 100, ev(1));
+    r.v.move(200, 100, ev(1));
+    v2.cancel();
+    assert.equal(r.pen.stroke, null);
+    assert.equal(r.path.drawing, false);
+  },
 };
+const ev = (pointerId, button = 0) => ({ pointerId, button });
+const canvas = (cls) => ({
+  classList: {
+    add: (c) => cls.add(c),
+    remove: (c) => cls.delete(c),
+    toggle: (c, on) => (on ? cls.add(c) : cls.delete(c)),
+  },
+});
+function rig(o = {}) {
+  const path = new Path({ step: 0.05 }),
+    log = [],
+    cls = new Set();
+  const pen = createPen({
+    path: () => path,
+    drawMode: () => o.draw ?? true,
+    onDot: (x, y) => (o.dot ? o.dot(x, y) : false),
+    scrubTo: (x, y) => log.push(['scrubTo', x, y]),
+    animate: () => log.push(['animate']),
+    onStart: () => log.push(['start']),
+    size: () => [800, 600],
+  });
+  const at = (x, y) => [x / 100, y / 100];
+  const v = pen.view({
+    cv: canvas(cls),
+    start: o.start || at,
+    at: o.at || at,
+    step: o.step || (() => 0.04),
+  });
+  return { pen, v, path, log, cls };
+}
 let failed = 0;
 for (const [name, fn] of Object.entries(tests)) {
   try {

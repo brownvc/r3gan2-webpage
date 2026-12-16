@@ -57,7 +57,7 @@ with sync_playwright() as p:
     big, reads, bitmaps = pg.evaluate(f'[window.__maps.slice({c0[0]}).filter((n) => n > 48), window.__maps.length - {c0[0]}, window.__bitmaps - {c0[1]}]')
     check(not big and reads > 20 and bitmaps == 0, f'no read-back: {reads} reads over those refines, none over 48 bytes: {big[:5]}; {bitmaps} bitmaps made')
     F = lambda: pg.evaluate('window.__v2.full')
-    check(F()['wgsl'] is True and F()['slices'] > 20, f"the page's own decoder is in use: {F()}")
+    check(F()['loaded'] is True and F()['slices'] > 20, f"the page's own decoder is in use: {F()}")
     def caught():  # a decode under way (its slices going): -> the counters
         pg.wait_for_function('(() => { const s = __v2.full.slices; return new Promise((r) => setTimeout(() => r(__v2.full.slices > s + 3), 50)); })()', timeout=60000, polling=30)
         return F()

@@ -46,7 +46,7 @@ with sync_playwright() as p, tempfile.TemporaryDirectory(ignore_cleanup_errors=T
         keys = pg.evaluate(f'async () => (await (await {SHELL}).keys()).map((k) => k.url)')
         big = [k for k in keys if 'huggingface' in k or k.endswith(('weights.bin', 'embed.bin', 'vae_dec.bin'))]
         out = [k for k in keys if not k.startswith(BASE)]
-        need = ['index.html', 'generator.html', 'map.html', 'src/lab.js', 'src/page.js', 'data/classes.json']
+        need = ['index.html', 'generator.html', 'map.html', 'src/lab.js', 'src/page.js', 'src/globenames.js', 'src/gpucard.js', 'src/input.js', 'src/minimap.js', 'src/showcase.js', 'src/worklist.js', 'data/classes.json']
         check(all(BASE + f in keys for f in need) and not big, f'the cache holds {len(keys)} files ({len(out)} from outside), no weights: {big}')
         check(any('typekit' in k for k in out) and any(k.endswith('shared/project.css') for k in out), 'the cache holds the fonts\' stylesheet and project.css')
         PROBE.write_text('one'); check(pg.evaluate(READ) == 'one', 'online: the probe file reads "one"'); pg.wait_for_timeout(500)

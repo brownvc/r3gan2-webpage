@@ -22,7 +22,7 @@ const FILES = [
   'map.html',
   'generator.html',
   'project.css',
-  ...'caps config fastgan flux2dec globe globeview globework lab labels noiseglobe page path sched tiles timing'
+  ...'caps config fastgan flux2dec globe globenames globeview globework gpucard input lab labels minimap noiseglobe page path sched showcase tiles timing worklist'
     .split(' ')
     .map((f) => `src/${f}.js`),
   ...'class-square classes preview stageheads imagenet_s_classlayout imagenet_m_classlayout imagenet_l_classlayout imagenet_s_noiseaxes imagenet_m_noiseaxes imagenet_l_noiseaxes'

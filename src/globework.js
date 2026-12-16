@@ -5,7 +5,7 @@
 //                                         neighbours, and its cells by place (cellBuckets)
 //   { level, anchorLevel }             -> { anchorOf, anchorTri }: that anchor level's tables alone
 // Every typed array is transferred, not copied.
-import { geodesic, neighbours, cellBuckets } from './globe.js?v=20261209d';
+import { geodesic, neighbours, cellBuckets } from './globe.js?v=20261214e';
 
 onmessage = ({ data: { level, anchorLevel, mesh } }) => {
   const g = geodesic(level, anchorLevel);

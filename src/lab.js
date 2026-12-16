@@ -1,6 +1,9 @@
 // The map's WebGPU engine (map.html), and helpers that generator.html and globeview.js share with it.
 //   createLab() -> lab   the device, model and decoder loading, generation sliced onto the GPU's queue (sched.js), kept
 //                        latents and GPU timing; its members are listed above createLab
+//   runWith              lab.run's choice between the lab's four ways to make tiles (exported for its Node test)
+//   refineSourceWith     lab.refineSource: one FLUX.2 refine at a time for a view (exported for its Node test)
+//   fluxInFlightMaxWith  lab.fluxInFlightMax: how many FLUX.2 decodes a view keeps in flight (exported for its Node test)
 //   MODELS, weightsFile, cachedChunks, cachedBytes, cachedJSON, savedInBrowser, fileExists, fullDecoderAt, fetchRetry   the weights
 //                        and the full FLUX.2 decoder's files, the copies kept in this browser (Cache Storage, shared with
 //                        generator.html), and small startup files tried twice
@@ -15,9 +18,9 @@ import { createFastGAN, fastganBatchInfo } from './fastgan.js?v=20261208h';
 import { DATA } from './config.js';
 import { createCaps, isSmall, loading, loaded, batchHeld, batchBuilt } from './caps.js?v=20261208a';
 import { createFlux2Decoder } from './flux2dec.js?v=20261208h';
-import { createSched, planSlices, GPUQ } from './sched.js?v=20261213a';
-import { createRates, stampsToMs } from './timing.js?v=20261201a';
-import { createTiles, decodeDepth } from './tiles.js?v=20261213a';
+import { createSched, planSlices, GPUQ } from './sched.js?v=20261215a';
+import { createRates, stampsToMs } from './timing.js?v=20261213a';
+import { createTiles, decodeDepth } from './tiles.js?v=20261214d';
 export { DATA };
 
 // Z: the generator's z size; E: the class embedding's size (classVec)
@@ -678,6 +681,111 @@ export async function savedInBrowser(name) {
   }
 }
 
+// lab.run: a batch of tiles by whichever of the lab's four calls fits it, for the flat map, the globe and the noise
+// globe alike. items: [{ inputs, keepId, sink }] (inputs: () => ({ z, c }), read when the work runs); pv: the latent
+// previews, not the images; depth: the decode depth (images only); noise: the generator's noise.
+// One item goes through preview / generate, several through previewBatch / generateBatch (which get the items array
+// itself). -> the chosen call's promise.
+export const runWith =
+  (fns) =>
+  (items, { pv, depth, noise }) =>
+    items.length === 1
+      ? pv
+        ? fns.preview(items[0].inputs, null, noise, items[0].keepId, items[0].sink)
+        : fns.generate(items[0].inputs, null, noise, undefined, items[0].keepId, items[0].sink, depth)
+      : pv
+        ? fns.previewBatch(items, noise)
+        : fns.generateBatch(items, noise, depth);
+
+// How many decodes a view's tile source (worklist.js) keeps in flight while the full FLUX.2 decoder is the decoder: 2,
+// or 1 where the device is slow or short of memory (a decode over 180 ms, a budget under 1024 MB). 2 with any other
+// decoder, where nothing reads it as a limit.
+// lab.fluxInFlightMax() (fluxInFlightMaxWith is exported for its Node test).
+export const fluxInFlightMaxWith = (lab) => () => {
+  const flux = lab.options.decoder === 'flux2',
+    ms = flux ? lab.rates.msPer('flux2') || 0 : 0;
+  return flux && (ms > 180 || (lab.caps.budgetMB != null && lab.caps.budgetMB < 1024)) ? 1 : 2;
+};
+
+// One FLUX.2 refine at a time for a view (the flat map, a globe): tiles already decoded by TAEF2, made again with the
+// full decoder. A source of the scheduler ('slice', the lowest priority), which holds a refine and lets it carry on
+// through pause() and resume(). lab.refineSource(view) (refineSourceWith is exported for its Node test); the view says:
+//   name            the scheduler source's name
+//   ok(at?)         may it refine: asked with no target before a start, and with the target once the decoder is ready
+//                   (false there: the refine is dropped before anything is placed)
+//   idle()          the view has no tile work waiting (a refine starts only then)
+//   pick()          the tile to refine next, as the view's own record (kept as `at`), or null
+//   wanted(at)      asked by check(), which the view calls each frame: false drops the refine (the decode under way,
+//                   or, while the decoder is still loading, the refine before it starts)
+//   ready()         a promise: the full decoder is loaded
+//   inputs(at) -> { z, mix, noise }; keepId(at): its kept latent's id; place(at) -> p (p.sink, p.cancel): where its
+//                   image goes; commit(at, p, r): r is generate's result, the view stores the image or gives p back
+//   failed(e)       the load or the decode failed (not asked for a refine that was dropped)
+// -> { refining, at (the last target, under way or not), check() -> true on the frame it
+//    dropped the refine (once for a refine), remove() }
+export const refineSourceWith =
+  (lab) =>
+  ({ name, ok, idle, pick, wanted, ready, inputs, keepId, place, commit, failed }) => {
+    let refining = false,
+      at = null,
+      dropped = false; // check() found this refine's target not wanted
+    function next(can) {
+      if (!can.slice || refining || !ok() || !idle()) return null;
+      const t = pick();
+      if (t == null) return null;
+      refining = true;
+      at = t;
+      dropped = false;
+      let p = null; // where its image goes (place), once the decoder is ready
+      return {
+        kind: 'slice',
+        pause: () => lab.fullPause(),
+        resume: () => lab.fullResume(),
+        run: () => {
+          lab.fullResume();
+          const ctx = lab.sched.context; // this job, taken now: generate is called later, outside run() (generate)
+          return ready()
+            .then(() => {
+              if (dropped || !ok(t)) throw new Error('cancelled');
+              // late: a refine may be held for as long as the page is in use, so its slots are taken when its image is stored
+              const { z, mix, noise } = inputs(t);
+              p = place(t);
+              return lab.generate(z, Float32Array.from(lab.classVec(mix)), noise, 'flux2', keepId(t), p.sink, undefined, ctx);
+            })
+            .then((r) => {
+              commit(t, p, r);
+            })
+            .catch((e) => {
+              if (p) p.cancel();
+              if (e.message !== 'cancelled') failed(e);
+            })
+            .finally(() => {
+              refining = false;
+            });
+        },
+      };
+    }
+    const remove = lab.sched.source({ name, priority: 3, next });
+    return {
+      get refining() {
+        return refining;
+      },
+      get at() {
+        return at;
+      },
+      check() {
+        if (!refining || wanted(at)) return false;
+        // every frame it is not wanted: fullCancel has nothing to cancel while the decoder loads (run() drops the refine
+        // once it is ready) or before the decode has begun (the generator's pass is still on the queue)
+        lab.fullCancel();
+        if (dropped) return false;
+        dropped = true;
+        return true;
+      },
+      remove,
+    };
+  };
+
 // A generator that can switch model, decoder and precision while running:
 //   lab.setModel(code)                         s | m | l: loads the weights (browser storage first)
 //   lab.setOptions({ half, gHalf, decoder, forceBatch })  precision (half: both decoders), decoder ('taef2' | 'flux2'), batch override
@@ -686,7 +794,10 @@ export async function savedInBrowser(name) {
 //                                              work goes on the scheduler's queue in slices (sched.js: work; onQueue)
 //   lab.generateBatch(items, noise, depth, ctx?) / lab.previewBatch(items, noise, ctx?)  batched TAEF2 / preview execution
 //   lab.preview(z, c, noise, keepId, sink)     the latent alone, in two colourings (null without preview.json)
-//   lab.depthFor(px), lab.runtimeBatchCap(...) decode depth & adaptive runtime batch size selector
+//   lab.run(items, { pv, depth, noise })       the one of those four that fits the batch (runWith, above)
+//   lab.refineSource(view)                     a view's FLUX.2 refining, one tile at a time (refineSourceWith, above)
+//   lab.fluxInFlightMax()                      FLUX.2 decodes a view keeps in flight, 1 or 2 (fluxInFlightMaxWith, above)
+//   lab.depthFor(px), lab.runtimeBatchCap(...) decode depth & the runtime batch size
 //   lab.loadFull(tell?)                        loads the full FLUX.2 decoder, off the status line (its steps go to tell)
 //   lab.latentPool(prefix, max), lab.latKeep, lab.latBytes, lab.hasLatent, lab.dropLatent  kept-latent cache management
 //   lab.batchMiB                               the GPU memory the batches take (activation buffers beyond one tile's)
@@ -715,7 +826,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
     requiredLimits = {};
   if (!SMALL_DEVICE && al) {
     // Request up to 512 MiB single-buffer / storage-binding limits when supported so high-VRAM workstation/datacenter
-    // GPUs can scale batch tiers above 32; phones/tablets stay strictly on WebGPU defaults.
+    // GPUs can use batch plans above 32; phones/tablets stay strictly on WebGPU defaults.
     const wantBuf = Math.min(al.maxBufferSize || 0, 512 * 2 ** 20);
     if (wantBuf > 256 * 2 ** 20) requiredLimits.maxBufferSize = wantBuf;
     const wantBind = Math.min(al.maxStorageBufferBindingSize || 0, 512 * 2 ** 20);
@@ -739,12 +850,9 @@ export async function createLab({ onStatus = () => {} } = {}) {
     fdec = null; // fdec: the full FLUX.2 decoder, once loaded (below)
   const fenced = new Set(); // the rejects of the fences being waited on (below): a lost GPU settles them
   // The one scheduler of this page's GPU work (sched.js). Any input counts as a touch; a hidden tab, a lost GPU and a
-  // switch of model or options hold it. All hardware GPUs run the same continuous adaptive controller (ivEst, stillScale,
-  // level, wdLat, batchCeil) with zero hard-coded device-class cliffs.
-  const sched = createSched({
-    MOVE_MS: 160,
-    smoothMove: !caps.software,
-  });
+  // switch of model or options hold it. Every device runs the same queue: its budget (sched.js) is the one thing that
+  // follows the GPU, and no GPU is classed fast or slow.
+  const sched = createSched({ MOVE_MS: 160 });
   for (const ev of ['pointerdown', 'pointerup', 'pointercancel', 'wheel', 'keydown'])
     addEventListener(ev, () => sched.touch(), { passive: true, capture: true });
   // Ignore passive mouse hover (!e.buttons) so moving the cursor without dragging does not throttle batches for 1.5 s.
@@ -788,17 +896,15 @@ export async function createLab({ onStatus = () => {} } = {}) {
   // also settles when the GPU is lost (it rejects), so nothing that waits on a fence waits for ever.
   // The query sets and buffers are reused through a free list, made on demand and never waited for: one per submit on
   // the GPU's queue (sched.js: GPUQ), a few at a time.
-  const fenceFree = [],
-    rates = createRates(); // rates: each stage's GPU time (timing.js), fed by every fence
   // gpuTotal: all the timed GPU work so far (ms), for the share of the time the GPU is busy with it (the readout)
   let gpuTotal = 0;
-  {
-    const add = rates.add.bind(rates);
-    rates.add = (s, ms, ...r) => {
-      if (ms > 0) gpuTotal += ms;
-      return add(s, ms, ...r);
-    };
-  }
+  const fenceFree = [],
+    // rates: each stage's GPU time (timing.js), fed by every fence; onRate: each result is totalled first
+    rates = createRates({
+      onRate: (stage, ms) => {
+        if (ms > 0) gpuTotal += ms;
+      },
+    });
   const untilLost = (p) =>
     new Promise((yes, no) => {
       if (lost) {
@@ -988,7 +1094,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
       ]
     : [256];
   let model = null; // { code, man, src, embed }: src() streams the weights (fetchModel)
-  const nets = new Map(); // `${half}${gHalf}:${forceBatch ?? 'auto'}` -> { net, prevBG, opMs, tileMs, fastGPU, tuned, scale, sa, se, bOpMs, bCalG, bCalD, bSrcG, bSrcD, storeMs, pvTailMs }
+  const nets = new Map(); // `${half}${gHalf}:${forceBatch ?? 'auto'}` -> { net, prevBG, opMs, tileMs, tuned, scale, sa, se, bOpMs, bCalG, bCalD, bSrcG, bSrcD, storeMs, pvTailMs }
   const opts = {
     half: hasF16,
     gHalf: hasF16,
@@ -999,12 +1105,12 @@ export async function createLab({ onStatus = () => {} } = {}) {
     maxFullBatch: 1,
     forceBatch: null, // null: fully automatic per device; 1..256 (pow2): URL override (?batch=)
   };
-  // [maxBatch, maxMidBatch, maxFullBatch, headroomMiB] tiers: batches of 64 px and smaller, of 128 px, of 256 px.
-  // Every network is built for one tile at a time, and buildNet grows it once to the tier its one-tile times allow.
+  // [maxBatch, maxMidBatch, maxFullBatch, headroomMiB] batch plans: batches of 64 px and smaller, of 128 px, of 256 px.
+  // Every network is built for one tile at a time, and buildNet grows it once to the plan its one-tile times allow.
   const MAX_BATCH = 256,
-    TIERS_1 = [[1, 1, 1, 0]],
-    TIERS_2 = [[2, 2, 1, 0], ...TIERS_1],
-    BATCH_TIERS = [
+    ONE_AT_A_TIME = [[1, 1, 1, 0]],
+    UP_TO_TWO = [[2, 2, 1, 0], ...ONE_AT_A_TIME],
+    BATCH_PLANS = [
       [2, 2, 1, 0],
       [4, 4, 2, 0],
       [8, 8, 4, 128],
@@ -1020,17 +1126,17 @@ export async function createLab({ onStatus = () => {} } = {}) {
     (caps.budgetMB != null && caps.budgetMB <= 384);
   const batchCapKey = () => `batch:${model ? model.code : ''}`;
   function autoBatchPlan(half, gHalf, force) {
-    if (caps.software) return { plan: TIERS_1, info: null };
+    if (caps.software) return { plan: ONE_AT_A_TIME, info: null };
     // crash memory (caps.js): a batched build or promotion killed this tab, so this build is for one tile at a time,
     // whatever the link's batch= asks
-    if (batchHeld()) return { plan: TIERS_1, info: null, held: true };
+    if (batchHeld()) return { plan: ONE_AT_A_TIME, info: null, held: true };
     const info = model ? fastganBatchInfo(device, model.man, { half, gHalf }) : null;
     const fp16All = half && gHalf;
     let raw;
     if (force != null) {
       const f = force >= 2 ? 1 << (31 - Math.clz32(Math.min(MAX_BATCH, force))) : 1;
-      if (f <= 1) raw = TIERS_1;
-      else if (lowMemBoot()) raw = fp16All ? [[Math.min(f, 4), Math.min(f, 4), 1, 0], ...TIERS_2] : TIERS_1;
+      if (f <= 1) raw = ONE_AT_A_TIME;
+      else if (lowMemBoot()) raw = fp16All ? [[Math.min(f, 4), Math.min(f, 4), 1, 0], ...UP_TO_TWO] : ONE_AT_A_TIME;
       else
         raw = fp16All
           ? [
@@ -1047,10 +1153,10 @@ export async function createLab({ onStatus = () => {} } = {}) {
             ]
               .filter(([b]) => b <= f)
               .map(([b, bm, bf]) => [b, bm, bf, 0])
-          : [[Math.min(f, 4), Math.min(f, 4), 1, 0], ...TIERS_2];
+          : [[Math.min(f, 4), Math.min(f, 4), 1, 0], ...UP_TO_TWO];
     } else {
       // Every device starts at one tile at a time; buildNet grows it once, from its measured one-tile times
-      raw = TIERS_1;
+      raw = ONE_AT_A_TIME;
     }
     const prevCap = caps.capped(batchCapKey());
     const seen = new Set(),
@@ -1083,7 +1189,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
     if (oldTuned.length) await Promise.allSettled(oldTuned);
   }
   // Crash memory (caps.js): the marker is the model's, set once its weights are all here (fetchModel: src, in each
-  // try below) and cleared here once the network is built and has run once (opTimes), or on an error. No batch tier
+  // try below) and cleared here once the network is built and has run once (opTimesOf), or on an error. No batch plan
   // is marked on its own: a build that kills the tab blames the model first. A try with batches marks 'batch' with
   // the model (batchBuild), so that the tab's next build is for one tile at a time (autoBatchPlan: held); that
   // build's network is never promoted, and once it has succeeded the build after it may use batches again.
@@ -1095,7 +1201,6 @@ export async function createLab({ onStatus = () => {} } = {}) {
       opts.maxBatch = existing.net.maxBatch;
       opts.maxMidBatch = existing.net.maxMidBatch;
       opts.maxFullBatch = existing.net.maxFullBatch;
-      sched.setFastMove(existing.fastGPU);
       return;
     }
     await clearNets(); // one network at a time: each holds its own copy of the weights
@@ -1142,13 +1247,13 @@ export async function createLab({ onStatus = () => {} } = {}) {
       opts.maxMidBatch = builtNet.maxMidBatch;
       opts.maxFullBatch = builtNet.maxFullBatch;
       ensurePreview(builtNet.maxBatch);
-      opMs = await opTimes(builtNet);
-      // The batch, fixed here once at load: the largest tier whose generator batch takes at most 50 ms with no kernel
+      opMs = await opTimesOf(builtNet);
+      // The batch, fixed here once at load: the largest plan whose generator batch takes at most 50 ms with no kernel
       // of it over 8 ms, within a memory cap (48 MiB on a small device, 320 elsewhere). A batch of B is taken to cost
       // fixed + perTile * B. From the one-tile times alone that is linear (fixed = 0), which fits a small GPU (880M:
       // S 7.3 ms a tile, 25.4 at 4) but not a large one, where most of a one-tile pass is the same at any batch. So
       // when the linear rule already allows 4, the network is grown to 4, a 4-tile generator pass is timed, and the
-      // tier is picked again from the split. A slow GPU or a heavy model stays at one tile (L on an 880M: 45 ms a tile
+      // plan is picked again from the split. A slow GPU or a heavy model stays at one tile (L on an 880M: 45 ms a tile
       // alone, 46 at 16). Grown inside the build's crash marker, before the first tile, and never again: nothing is
       // probed mid-fill.
       if (info && opts.forceBatch == null && stamps && half && gHalf) {
@@ -1162,7 +1267,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
           mib = (t) => info.extraMiB(t[0], t[1], t[2]);
         // cost(B): a B-tile generator pass over a one-tile pass
         const pick = (cost) =>
-          [...BATCH_TIERS]
+          [...BATCH_PLANS]
             .reverse()
             .find(
               (t) =>
@@ -1173,21 +1278,21 @@ export async function createLab({ onStatus = () => {} } = {}) {
                 mib(t) <= (caps.small ? 48 : 320) &&
                 (caps.budgetMB == null || mib(t) <= caps.budgetMB * 0.35),
             );
-        const grow = async (tier) => {
+        const grow = async (plan) => {
           loading(model.code, 'batch'); // crash memory (caps.js): a tab that dies here holds batches next time
-          const ok = await builtNet.growBatch(tier[0], tier[1], tier[2]);
+          const ok = await builtNet.growBatch(plan[0], plan[1], plan[2]);
           if (ok) await device.queue.onSubmittedWorkDone();
           else
             caps.cap(
               batchCapKey(),
               builtNet.maxBatch,
-              `batch ${tier[0]}/${tier[1]}/${tier[2]} did not fit in GPU memory`,
+              `batch ${plan[0]}/${plan[1]}/${plan[2]} did not fit in GPU memory`,
             );
           return ok;
         };
-        const tier = pick((b) => b);
-        if (tier && tier[0] < 4) await grow(tier);
-        else if (tier && (await grow(BATCH_TIERS.find((t) => t[0] === 4)))) {
+        const plan = pick((b) => b);
+        if (plan && plan[0] < 4) await grow(plan);
+        else if (plan && (await grow(BATCH_PLANS.find((t) => t[0] === 4)))) {
           const g1 = await genMs(builtNet, 1),
             g4 = await genMs(builtNet, 4);
           // ponytail: one 4-tile reading, per tile at least 15% of a one-tile pass against timer noise (0.1 ms steps);
@@ -1208,19 +1313,11 @@ export async function createLab({ onStatus = () => {} } = {}) {
     }
     const prevBG = makePrevBG(builtNet);
     const tileMs = opMs.reduce((a, x) => a + x, 0);
-    let decMs = 0;
-    for (let i = builtNet.nG; i < opMs.length; i++) decMs += opMs[i];
-    // Classify fastGPU purely from measured model-independent TAEF2 dec256 time (identical across R3GAN2-S/M/L) with
-    // no hard-coded device-class cliff: fast tablets/discrete GPUs warm-start cleanly while slower GPUs start gentle.
-    const decCutoff = half ? 6.5 : 12;
-    const fastGPU = !caps.software && (decMs > 0 ? decMs < decCutoff : tileMs > 0 && tileMs < 12);
     const entry = {
       net: builtNet,
       prevBG,
       opMs,
       tileMs,
-      decMs,
-      fastGPU,
       tuned: false,
       scale: 1,
       sa: 0,
@@ -1246,12 +1343,11 @@ export async function createLab({ onStatus = () => {} } = {}) {
       entry.bSrcD = {};
     });
     nets.set(key, entry);
-    sched.setFastMove(entry.fastGPU);
   }
   // Each op's GPU time on this GPU, for cutting a network's work into slices (sched.js: planSlices): with GPU
   // timestamps, per-op passes normalized against fused stage totals (generator + decoder); without timestamps,
   // whole-stage wall times distributed by architectural op weight. Only while nothing else uses the network.
-  // GPU ms of one fused generator pass of `batch` tiles (best of 3), timed like opTimes' fused passes
+  // GPU ms of one fused generator pass of `batch` tiles (best of 3), timed like opTimesOf's fused passes
   async function genMs(net, batch) {
     const qs = device.createQuerySet({ type: 'timestamp', count: 2 }),
       U = GPUBufferUsage,
@@ -1277,7 +1373,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
     }
     return best;
   }
-  async function opTimes(net) {
+  async function opTimesOf(net) {
     const N = net.ops.length,
       t = new Float64Array(N).fill(Infinity);
     try {
@@ -1300,7 +1396,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
                 t[k] = Math.min(t[k], Math.max(0.005, Number(ns[2 * k + 1] - ns[2 * k]) / 1e6));
           }
           // Per-op passes include ~0.02-0.05 ms of pass-boundary overhead each, inflating 92-op sums by 30-70% on fast
-          // GPUs and causing planSlices/opLim to over-slice and under-batch. Time fused generator and decoder passes
+          // GPUs and causing planSlices and the batch limits to over-slice and under-batch. Time fused generator and decoder passes
           // (min of 2 runs) and scale each stage's per-op weights to match true single-pass GPU cost on this device.
           const nG = net.nG;
           let genTot = Infinity,
@@ -1497,12 +1593,12 @@ export async function createLab({ onStatus = () => {} } = {}) {
   // ---- a network's work on the GPU's queue (sched.js: work), in slices ----
   // From the latent to op upTo: the latent kept under keepId is copied to dst (the network's latent buffer, or a holding
   // buffer) and stays kept, as the newest; if none is, the generator runs from z, c,
-  // noise, and its latent is kept under keepId and copied to dst. The ops are cut into slices of about GPUQ.slice ms
-  // (each op's time on this GPU, scaled by how the slices' timed passes have compared with it since: a GPU's speed
-  // drifts over a session), a submit each, with a fence: pair 0 times the generator's ops, pair 1 the decoder's,
-  // and tail(encoder, fence) is called on the last one (the store pass: pair 2). The scheduler submits them as its queue
-  // has room, after the work submitted before. -> { gen: whether the generator ran, ms: [generator, decoder, pair 2],
-  // each summed over the slices (undefined: not timed), n: the timed passes of each }
+  // noise, and its latent is kept under keepId and copied to dst. The ops are cut into slices of GPUQ.slice
+  // * sched.frameScale ms (sched.js; each op's time on this GPU, scaled by how the slices' timed passes have compared with it since:
+  // a GPU's speed drifts over a session), a submit each, with a fence: pair 0 times the generator's ops, pair 1 the
+  // decoder's, and tail(encoder, fence) is called on the last one (the store pass: pair 2). The scheduler submits them
+  // as its queue has room, after the work submitted before. -> { gen: whether the generator ran, ms: [generator,
+  // decoder, pair 2], each summed over the slices (undefined: not timed), n: the timed passes of each }
   // Whether a latent is kept is looked up when the work's first slice is submitted, and a latent is kept in the slice
   // that finishes the generator: an earlier work may give a kept latent's buffer to another tile, or the page may drop
   // them all (keepIdNow), so one looked up before then could hold another tile's latent by then.
@@ -1510,33 +1606,6 @@ export async function createLab({ onStatus = () => {} } = {}) {
   // systems a fence's mapAsync comes back tens of ms late at random while onSubmittedWorkDone does not, and a queue
   // waiting on the fences would leave the GPU idle much of the time.
   const workDone = () => untilLost(device.queue.onSubmittedWorkDone());
-  const ivNow = () => sched.stats.ivEst || sched.stats.interval || 1000 / 60;
-  // Continuous display-rate and compositor-health GPU slice target (no hard-coded SMALL_DEVICE or fastGPU cliffs):
-  // always stays below one display frame and tightens continuously with sched.stillScale and sched.stats.level.
-  const sliceTarget = (st) => {
-    const iv = ivNow(),
-      sc = sched.stillScale,
-      lvl = sched.stats.level;
-    if (st === 'moving') {
-      const bud = sched.budget;
-      const cap =
-        lvl < 0.7 ? Math.min(3.0, Math.max(1.5, 0.28 * iv)) : Math.min(GPUQ.slice, Math.max(1.5, 0.38 * iv));
-      return bud > 3.0 ? Math.min(cap, Math.max(1.5, 0.44 * bud)) : Math.min(cap, Math.max(1.5, 0.32 * iv));
-    }
-    if (st === 'touched') return Math.max(1.5, Math.min(4.0, Math.max(1.8, 0.52 * iv)) * sc);
-    return Math.max(1.8, Math.min(5.5, Math.max(2.0, 0.72 * iv)) * sc);
-  };
-  const fluxSliceTarget = (st) => {
-    const iv = ivNow(),
-      sc = sched.stillScale,
-      lvl = sched.stats.level;
-    if (st === 'moving') {
-      const frac = lvl < 0.7 ? 0.28 : 0.36;
-      return Math.min(3.2, Math.max(1.6, frac * iv));
-    }
-    if (st === 'touched') return Math.max(1.8, Math.min(4.2, Math.max(2.2, 0.52 * iv)) * sc);
-    return Math.max(2.0, Math.min(5.5, Math.max(2.8, 0.72 * iv)) * sc);
-  };
   const tailEst = (built, B, isPreview) =>
     isPreview
       ? (built.pvTailMs[B] ?? Math.min(4.0, 0.12 * B))
@@ -1576,7 +1645,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
   }
   // Per-op GPU time estimate at batch size B >= 1: B=1 starts from opMs and refines gen/dec ranges independently;
   // uncalibrated B > 1 stages dynamically re-seed from the nearest already-calibrated B > 1 whenever one becomes
-  // available (so early opLim probes never freeze a cold prior, and tail/new batches avoid cold over-slicing).
+  // available (so early batch-size probes never freeze a cold prior, and tail/new batches avoid cold over-slicing).
   function batchOpMs(built, B) {
     const { opMs, net } = built,
       nG = net.nG,
@@ -1625,6 +1694,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
     seedRange(nG, N, built.bCalD, built.bSrcD, false);
     return arr;
   }
+  let genRuns = 0; // generator passes run (lab.generated, for the tests)
   // Runs B tiles (1 <= B <= net.maxBatch) together through the network in slices.
   // All-kept batches skip the generator and copy each tile's kept latent into targetLat (net.lat or FLUX.2 hold, or
   // net.lat16 + expandLatent); otherwise the generator runs once for all B tiles and keeps each live tile's latent.
@@ -1647,7 +1717,6 @@ export async function createLab({ onStatus = () => {} } = {}) {
         kbs = null,
         gen = false,
         aborted = false,
-        plannedMoving = false,
         gSlices = 0,
         dSlices = 0;
       const ms = [0, 0, 0],
@@ -1681,17 +1750,10 @@ export async function createLab({ onStatus = () => {} } = {}) {
               }
               return null;
             }
-            const st = sched.state,
-              tMs = tail ? tailEst(built, B, isPreview) : 0;
+            const tMs = tail ? tailEst(built, B, isPreview) : 0;
             if (!k) {
-              plannedMoving = st === 'moving';
-              const tgt = sliceTarget(st, built);
-              cuts = balanceTailSlice(plan(tgt), bMs, tgt, tMs);
-            } else if (k < cuts.length && !plannedMoving && st === 'moving') {
-              plannedMoving = true;
-              const tgt = sliceTarget('moving', built);
-              const rest = balanceTailSlice(planSlices(bMs, cuts[k][0], upTo, tgt), bMs, tgt, tMs);
-              cuts = [...cuts.slice(0, k), ...rest];
+              const sl = GPUQ.slice * sched.frameScale;
+              cuts = balanceTailSlice(plan(sl), bMs, sl, tMs);
             }
             if (k >= cuts.length) return null;
             return sum(bMs, cuts[k][0], cuts[k][1]) + (k === cuts.length - 1 ? tMs : 0);
@@ -1706,7 +1768,6 @@ export async function createLab({ onStatus = () => {} } = {}) {
               headHere = last && stageOp;
             try {
               if (k === 1) {
-                sched.noteBatch(B);
                 if (!gen) {
                   const all16 = !!net.lat16 && kbs[0].size === LAT16_BYTES;
                   for (let bi = 0; bi < B; bi++) {
@@ -1921,7 +1982,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
     reconfigure(async () => {
       if (model && model.code === code) return;
       dropLatents(); // another generator
-      sched.reset(); // fresh per-model pacing/health state (never inherit e.g. L's backoff on S)
+      sched.reset(); // the queue's probe and estimate start afresh for the new model
       const old = model;
       const beforeOpts = { ...opts };
       if (initOpts) Object.assign(opts, initOpts);
@@ -2088,13 +2149,11 @@ export async function createLab({ onStatus = () => {} } = {}) {
       fullN.decodes++;
       heldRun = false;
       holdable = canHold;
-      fdec.sliceMs = fluxSliceTarget(sched.state);
+      fdec.sliceMs = GPUQ.slice * sched.frameScale;
       // FLUX.2 slices double-buffered (two in flight) on every GPU, so the GPU always has the next one; the queue's
-      // budget (sched.js) alone limits what is queued. Software devices keep one at a time with a breather.
-      // ponytail (11 Dec): the old test (fast GPU, decode < 90 ms, no slow frames) left an 880M about half idle while
-      // refining.
+      // budget (sched.js) alone limits what is queued. Software devices keep one at a time with a 2 ms breather.
       let prevDone = null;
-      const canPipeline = () => !caps.software;
+      const pipe = !caps.software;
       fdec.queue = (ms, go) =>
         new Promise((yes, no) => {
           let sent = false;
@@ -2108,7 +2167,6 @@ export async function createLab({ onStatus = () => {} } = {}) {
                   yes();
                   return null;
                 }
-                fdec.sliceMs = fluxSliceTarget(sched.state);
                 return ms;
               },
               step() {
@@ -2118,10 +2176,8 @@ export async function createLab({ onStatus = () => {} } = {}) {
                   yes();
                   return Promise.resolve();
                 }
-                fdec.sliceMs = fluxSliceTarget(sched.state);
                 go();
                 const wd = workDone();
-                const pipe = canPipeline();
                 const waitFor = pipe ? prevDone : wd;
                 prevDone = wd;
                 if (!waitFor) {
@@ -2134,20 +2190,8 @@ export async function createLab({ onStatus = () => {} } = {}) {
                         yes();
                         return;
                       }
-                      if (pipe) {
-                        yes();
-                      } else {
-                        const st = sched.state,
-                          gap =
-                            st === 'moving'
-                              ? sched.stats.level < 0.6
-                                ? 4
-                                : 1
-                              : sched.stillScale < 0.7
-                                ? 4
-                                : 2;
-                        setTimeout(yes, gap);
-                      }
+                      if (pipe) yes();
+                      else setTimeout(yes, 2); // the breather: a constant 2 ms
                     },
                     no,
                   );
@@ -2180,7 +2224,6 @@ export async function createLab({ onStatus = () => {} } = {}) {
     return run;
   };
 
-  let genRuns = 0; // generator passes run (lab.generated, for the tests)
   // keepId: the latent kept for this tile is decoded instead of running the generator again, and stays kept; if none
   // is kept the generator runs and its latent is kept (onQueue).
   // sink (tiles.js): where the image is stored, in the submit that makes it: an image has nowhere else to go, so a
@@ -2360,8 +2403,9 @@ export async function createLab({ onStatus = () => {} } = {}) {
     track(previewOnce, sched.context, z, c, noise, keepId, sink);
   const previewBatch = (items, noise, ctx = sched.context) => track(previewBatchOnce, ctx, items, noise);
   // Unified automatic runtime batch selector shared by flat maps and the globe:
-  // adapts to 3-tier depth capacity, user motion, measured GPU speed, single-op latency, total-batch fluidity,
-  // live frame drops, first-wave responsiveness on slower GPUs, and measured per-stage GPU saturation (up to 256).
+  // it follows the capacity at each of the three depths, user motion, measured GPU speed, the two fixed limits on one
+  // kernel and on one batch, first-wave responsiveness on slower GPUs, and measured per-stage GPU saturation (up to
+  // 256). No frame time enters it.
   function runtimeBatchCap({
     kind = 'image',
     depth = 256,
@@ -2383,7 +2427,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
           : built.net.maxBatch;
     let cap = stageCap;
     if (cap <= 1) return 1;
-    // Explicit ?batch=N override honours the requested batch (within the network's depth tier capacity), but never a
+    // Explicit ?batch=N override honours the requested batch (within the network's capacity at that depth), but never a
     // batch whose slowest single kernel is estimated over 100 ms: a slice cannot be cut below one kernel, and a kernel
     // near Windows' 2 s GPU timeout can take the whole machine down (L at 256 on an 880M iGPU, 8 Dec 2026).
     // ponytail: linear in the batch (as measured for L: 3.9 ms a kernel alone, 59 ms at 16), from the one-tile times.
@@ -2393,16 +2437,12 @@ export async function createLab({ onStatus = () => {} } = {}) {
       return cap;
     }
     const st = sched.state,
-      lvl = sched.stats.level,
-      sc = sched.stillScale,
-      iv = ivNow(),
       liveTileMs = built.tileMs * built.scale;
     const isMoving = moving || zooming || st === 'moving';
-    // Fully continuous measurement-driven batch sizing (no hard-coded SMALL_DEVICE or !fastGPU cliffs):
-    // when moving has backed off to level ~0 (slow GPU or sustained moving stutter), drop cleanly to B = 1;
-    // otherwise single-op latency (opLim) and total-batch fluidity (batchLim) size every model & GPU continuously.
+    // Batch size from measurements. What follows the view: a fast pan (fastMove, the caller's) halves or quarters the
+    // caps by depth, and a path's cursor takes 2 at most. Otherwise the two limits below (OP_MS, BATCH_MS) size every
+    // model and GPU, the same in every state (OP_MS follows the display: sched.frameScale).
     if (isMoving) {
-      if (lvl < 0.1) return 1;
       if (cursorMode) cap = Math.min(cap, 2);
       if (kind === 'image' && depth >= 256)
         cap = Math.min(cap, fastMove ? Math.max(2, built.net.maxFullBatch >> 1) : built.net.maxFullBatch);
@@ -2418,18 +2458,13 @@ export async function createLab({ onStatus = () => {} } = {}) {
     }
     // Gentle first-wave ramp when a single tile itself takes > 25 ms so center tiles pop in right away after resets
     if (liveTileMs > 25 && waveN < 2) return 1;
-    // Live frame-drop backoff (sched.js)
-    cap = Math.min(cap, sched.batchCeil);
     if (!stamps) cap = Math.min(cap, liveTileMs > 40 ? 1 : liveTileMs > 20 ? 2 : 4);
-    // Universal single-op latency guard (opLim) and total-batch fluidity guard (batchLim) for ALL cap > 1 over the ops
-    // this stage actually runs (kept-latent decodes skip generator ops 0..nG-1). Automatically puts S at B=32/64 still
-    // & 16 moving, M at 16/4-8, L at 8/2-4, and laptops/phones at 1-4 from measured GPU cost alone.
-    const opLim = isMoving
-        ? Math.min(5.5, Math.max(2.2, (0.35 + 0.3 * lvl) * iv))
-        : st === 'touched'
-          ? Math.max(2.0, Math.min(6.0, Math.max(2.8, 0.58 * iv)) * sc)
-          : Math.max(2.2, Math.min(8.5, Math.max(3.5, 0.8 * iv)) * sc),
-      batchLim = isMoving ? 26 * Math.max(0.35, lvl) : st === 'touched' ? 38 * sc : 65 * sc,
+    // The load rule's two limits (buildNet: no kernel over 8 ms, no pass over 50 ms), for ALL cap > 1 over the ops
+    // this stage actually runs (kept-latent decodes skip generator ops 0..nG-1): the load rule times the generator
+    // only, and this covers the decoder's stages too. The batch that results depends on the model and the GPU's
+    // measured cost: larger for a smaller model and a faster GPU.
+    const OP_MS = 8 * sched.frameScale, // one kernel, which a slice cannot be cut below (8 ms at 60 Hz, in proportion above)
+      BATCH_MS = 50, // one work begun to end: how long the queue stays with tiles chosen before the view moved
       startOp = kept && kind === 'image' ? built.net.nG : 0,
       endOp =
         kind === 'preview'
@@ -2445,7 +2480,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
         if (bMs[i] > m) m = bMs[i];
         tot += bMs[i];
       }
-      if (m <= opLim && tot <= batchLim) break;
+      if (m <= OP_MS && tot <= BATCH_MS) break;
       cap >>= 1;
     }
     return cap;
@@ -2468,7 +2503,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
     }
     return cbuf;
   }
-  return {
+  const lab = {
     device,
     hasF16,
     noF16, // why FP16 can't run here ('' if it can)
@@ -2486,6 +2521,8 @@ export async function createLab({ onStatus = () => {} } = {}) {
     depthFor: (px) => (opts.decoder === 'flux2' ? 256 : decodeDepth(px, DEPTHS)),
     preview: prevFit ? preview : null,
     previewBatch: prevFit ? previewBatch : null,
+    // (the previews are null without preview.json, as the two members above)
+    run: runWith({ generate, generateBatch, preview: prevFit && preview, previewBatch: prevFit && previewBatch }),
     hasLatent,
     runtimeBatchCap,
     loadFull: (tell = () => {}) => vae(tell), // tell(step): the load's progress, for the caller to show
@@ -2579,13 +2616,13 @@ export async function createLab({ onStatus = () => {} } = {}) {
         wantHold = false;
       }
     },
-    // full: the full decoder's counts (fullN), what loading it is doing (stage), wgsl: it is loaded (for the tests),
+    // full: the full decoder's counts (fullN), what loading it is doing (stage), loaded (for the tests),
     // held: its decode is held, and the GPU memory it holds
     get full() {
       return {
         ...fullN,
         stage: fullStage,
-        wgsl: !!fdec,
+        loaded: !!fdec,
         half: fdec ? fdec.half : !!(opts.fHalf && hasF16),
         held: !!fdec && fdec.busy && fdec.paused,
         gpuMB: fdec ? fdec.gpuMB : 0,
@@ -2611,6 +2648,9 @@ export async function createLab({ onStatus = () => {} } = {}) {
       return { ...opts };
     },
   };
+  lab.refineSource = refineSourceWith(lab);
+  lab.fluxInFlightMax = fluxInFlightMaxWith(lab);
+  return lab;
 }
 
 const NF = []; // one formatter per digit count: toLocaleString with options builds a new one every call

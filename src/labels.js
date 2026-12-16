@@ -1,8 +1,13 @@
 // The maps' names as sprites from one texture atlas, and their lines, drawn by WebGPU.
 //   packShelves(sizes, maxW) -> { W, H, at }   the atlas's layout: shelves in the order given, 1 px apart (pure)
+//   p90(ks, key), nameTree(paths, keep)        the two pieces the flat maps' names (buildDyn) and the globe's
+//                                              (globenames.js: nameGroups, nameRanges) share: the weighted 90th percentile
+//                                              a group's name gives way at, and the class tree's maps (pure)
+//   buildDyn({ ... }) -> generator of { labs, chains }   All classes' names: where each shows and over which zooms,
+//                                              from the class regions alone, in slices (see it below)
 //   createLabels(device, format) -> L          the GPU part, for render passes on targets of that format:
-//     L.atlas(items, dpr) -> Atlas   items: [{ text, style }], style 'pill' (a class's name on the flat maps: map.html's
-//       DYN_FONT.cls), 'halo' (a group's name: DYN_FONT.grp) or 'globe' (a class's name on the globe); an atlas's items are
+//     L.atlas(items, dpr) -> Atlas   items: [{ text, style }], style 'pill' (a class's name on the flat maps: FONT.pill
+//       below), 'halo' (a group's name: FONT.halo) or 'globe' (a class's name on the globe); an atlas's items are
 //       all 'halo' or none (it throws otherwise). Only the text's coverage is stored, drawn at dpr on an OffscreenCanvas
 //       with 2D-canvas text calls (paint), in a 2D array texture (a second layer once the shelves pass
 //       device.limits.maxTextureDimension2D): r8unorm for 'pill' and 'globe' (the text's), rg8unorm for 'halo' (R the
@@ -34,10 +39,371 @@
 //     L.atlasBytes(items, dpr): the bytes L.atlas(items, dpr) takes, worked out without drawing.
 //   A draw uploads only the instances set since the last one, and the parameters into one uniform buffer: so one
 //   draw of each Sp or Ln per submit.
-// Nothing touches the GPU or the DOM at import, so Node runs packShelves (tests/labels_test.mjs); tests/labels_page.py
-// checks the drawing against the 2D canvas's.
+// Nothing touches the GPU or the DOM at import, so Node runs the pure part (tests/labels_test.mjs, and buildDyn against
+// saved results: tests/dynlabels_test.mjs); tests/labels_page.py checks the drawing against the 2D canvas's.
 
 // Limitation: a cell wider than maxW gets a shelf of its own and makes W wider (a name over 1,024 CSS px at dpr 4)
+// The n-weighted 90th percentile of key over ks ([{ n, [key] }], any iterable, left as it is): the least value with 0.9
+// of the weight at or under it. A group's name gives way where 90% of what is inside it has started: n is an area on
+// the flat maps, a count of classes on the globe. Infinity for none.
+export const p90 = (ks, key) => {
+  ks = [...ks].sort((p, q) => p[key] - q[key]);
+  const part = 0.9 * ks.reduce((s, k) => s + k.n, 0);
+  let acc = 0;
+  for (const k of ks) {
+    acc += k.n;
+    if (acc >= part) return k[key];
+  }
+  return Infinity;
+};
+
+// The class tree as maps, from each class's path (paths[c]: node ids, the root first, the class's own node last), over
+// the classes in keep alone (an iterable of class numbers; the maps keep the order they are met in, which the views'
+// names follow: the flat maps pass the classes a layout shows, the globe those not blocked, in class order).
+//   kids: node -> Set of its child nodes        (no entry for a class's own node)
+//   leafOf: a class's own node -> the class
+//   depth: node -> its depth, the root's 0      (every node met)
+//   members: node -> [the classes under it]     (the same keys as kids)
+export function nameTree(paths, keep) {
+  const kids = new Map(),
+    leafOf = new Map(),
+    depth = new Map(),
+    members = new Map();
+  for (const c of keep) {
+    const p = paths[c];
+    leafOf.set(p[p.length - 1], c);
+    for (let d = 0; d < p.length; d++) {
+      if (!depth.has(p[d])) depth.set(p[d], d);
+      if (d + 1 === p.length) break;
+      if (!kids.has(p[d])) {
+        kids.set(p[d], new Set());
+        members.set(p[d], []);
+      }
+      kids.get(p[d]).add(p[d + 1]);
+      members.get(p[d]).push(c);
+    }
+  }
+  return { kids, leafOf, depth, members };
+}
+
+// The names of All classes (map.html: drawDyn): dynamic map labelling (Been, Daiches & Yap, IEEE TVCG 2006), worked out
+// once per map.
+// Every WordNet group and class gets a fixed zoom range [a, b] (CSS px per tile) in which its name shows, so what shows
+// depends only on the zoom, never on panning or on what showed before: nothing flickers, and no name pops back.
+//  - Where: the pole of inaccessibility of its patch (the point farthest inside it), on a raster of the class regions
+//    (a pixel per tile, coarser for big squares) with a chamfer distance transform per depth of the tree.
+//  - From a: the zoom where the name fits in the patch's inscribed circle.
+//  - Until b (groups): the zoom where sub-groups covering 90% of the patch have started (sub-groups that never show
+//    count by theirs), at least an octave after a. Classes never end. A group with the same classes as its only
+//    sub-group goes by the sub-group's name (the most specific name for a patch).
+//  - No overlaps: bigger patches first; a name starts only once its box clears every name shown at that zoom (boxes
+//    move apart as the zoom grows, so this only delays its a). The two depend on each other, so a few rounds.
+// Each name fades in over the first quarter octave of its range and out over the last, and its patch's outline shows at
+// the same strength while tiles are small, so the shapes of the regions read too.
+// buildDyn({ side, region, paths, nodes, names, classAt, classWidth, slice }): a generator; its value once done is
+// { labs, chains }. side: the square's side in tiles; region: a region's (the placing's buckets); paths, nodes: the
+// class tree (paths[c]: node ids from the root to the class's own; nodes[v]: a node's name); names[c]: a class's
+// name; classAt(x, y): the class at a point of the square, -1 for none; classWidth(c): its name's width in CSS px, as
+// its atlas measured it; slice(): true when the caller's time for this step is up (it yields there).
+//   labs: the names that show, biggest patches first: { v, c, name, leaf, w, h, n, x, y, box, e, a0, a, b }: its node,
+//     its class (-1 for a group), its size in CSS px, its patch's area in raster pixels, its point in tiles, its
+//     patch's bounds and outline (e: x0, y0, x1, y1 a segment, in tiles), the zoom it fits at, and its range [a, b)
+//   chains: per class shown, its path's groups (and itself) that have names, root first (for the outlines)
+// Pure but for the canvas that measures the groups' names (tests/dynlabels_test.mjs gives Node one).
+export function* buildDyn({
+  side: E,
+  region: LC,
+  paths: P,
+  nodes,
+  names,
+  classAt,
+  classWidth,
+  slice,
+}) {
+  const st = Math.max(1, Math.ceil(E / 512)),
+    R = Math.ceil(E / st),
+    N = R * R;
+  const cls = new Int16Array(N);
+  const row = (y) => {
+    for (let x = 0; x < R; x++) cls[y * R + x] = classAt((x + 0.5) * st, (y + 0.5) * st);
+  };
+  for (let y = 0; y < R; y++) {
+    row(y);
+    if (slice()) yield;
+  }
+  const present = [...new Set(cls)].filter((c) => c >= 0),
+    { depth, kids, leafOf } = nameTree(P, present);
+  const D = Math.max(...present.map((c) => P[c].length)),
+    L = new Int32Array(N),
+    dist = new Float32Array(N);
+  // Per node of the tree, by its id (typed arrays, not maps: these are read for every pixel at every depth): its depth,
+  // its patch's area in pixels, its pixel farthest inside and that distance; order: the nodes as their patches are met.
+  const NN = nodes.length,
+    dep = new Int8Array(NN).fill(-1),
+    area = new Int32Array(NN),
+    best = new Float32Array(NN).fill(-1),
+    at = new Int32Array(NN),
+    order = [],
+    edges = new Map();
+  for (const [v, d] of depth) dep[v] = d;
+  // Each depth of the tree in steps over the raster, each a plain function (browsers optimise those better than loops
+  // written in the generator itself), and each step in bands of BAND rows (or columns) in order, so
+  // a frame's slice ends after a fraction of a pass. step(d, lo, hi): lines lo to hi of the R + 1 there are.
+  const BAND = 32,
+    seg = (d, v, x0, y0, x1, y1) => {
+      if (v >= 0 && dep[v] === d) {
+        let e = edges.get(v);
+        if (!e) edges.set(v, (e = []));
+        e.push(x0 * st, y0 * st, x1 * st, y1 * st);
+      }
+    };
+  const steps = [
+    (d, lo, hi) => {
+      for (let q = lo * R, e = Math.min(hi, R) * R; q < e; q++) {
+        const c = cls[q];
+        L[q] = c < 0 ? -1 : P[c][Math.min(d, P[c].length - 1)];
+      }
+    },
+    (d, lo, hi) => {
+      for (let y = lo; y < Math.min(hi, R); y++)
+        for (let x = 0; x < R; x++) {
+          // 0.5 on a patch's edge (and the raster's), else far
+          const q = y * R + x,
+            v = L[q];
+          dist[q] =
+            !x ||
+            !y ||
+            x === R - 1 ||
+            y === R - 1 ||
+            L[q - 1] !== v ||
+            L[q + 1] !== v ||
+            L[q - R] !== v ||
+            L[q + R] !== v
+              ? 0.5
+              : 1e9;
+        }
+    },
+    (d, lo, hi) => {
+      for (let y = Math.max(1, lo); y < Math.min(hi, R); y++)
+        for (let x = 1; x < R - 1; x++) {
+          const q = y * R + x;
+          dist[q] = Math.min(
+            dist[q],
+            dist[q - 1] + 1,
+            dist[q - R] + 1,
+            dist[q - R - 1] + Math.SQRT2,
+            dist[q - R + 1] + Math.SQRT2,
+          );
+        }
+    },
+    // back up from row R - 2: band lo, hi is rows R - 2 - lo down to R - 1 - hi
+    (d, lo, hi) => {
+      for (let y = R - 2 - lo; y >= Math.max(0, R - 1 - hi); y--)
+        for (let x = R - 2; x >= 1; x--) {
+          const q = y * R + x;
+          dist[q] = Math.min(
+            dist[q],
+            dist[q + 1] + 1,
+            dist[q + R] + 1,
+            dist[q + R + 1] + Math.SQRT2,
+            dist[q + R - 1] + Math.SQRT2,
+          );
+        }
+    },
+    (d, lo, hi) => {
+      for (let q = lo * R, e = Math.min(hi, R) * R; q < e; q++) {
+        const v = L[q];
+        if (v < 0 || dep[v] !== d) continue;
+        if (!area[v]++) order.push(v);
+        if (dist[q] > best[v]) {
+          best[v] = dist[q];
+          at[v] = q;
+        }
+      }
+    },
+    // Outlines: the edges between pixels of different patches at this depth, merged into runs, for both sides.
+    (d, lo, hi) => {
+      for (let y = lo; y < Math.min(hi, R + 1); y++) {
+        let s = 0,
+          pu = y > 0 ? L[(y - 1) * R] : -2,
+          pw = y < R ? L[y * R] : -2;
+        for (let x = 1; x <= R; x++) {
+          const u = x < R && y > 0 ? L[(y - 1) * R + x] : -2,
+            w = x < R && y < R ? L[y * R + x] : -2;
+          if (x === R || u !== pu || w !== pw) {
+            if (pu !== pw) {
+              seg(d, pu, s, y, x, y);
+              seg(d, pw, s, y, x, y);
+            }
+            s = x;
+            pu = u;
+            pw = w;
+          }
+        }
+      }
+    },
+    (d, lo, hi) => {
+      for (let x = lo; x < Math.min(hi, R + 1); x++) {
+        let s = 0,
+          pu = x > 0 ? L[x - 1] : -2,
+          pw = x < R ? L[x] : -2;
+        for (let y = 1; y <= R; y++) {
+          const u = y < R && x > 0 ? L[y * R + x - 1] : -2,
+            w = y < R && x < R ? L[y * R + x] : -2;
+          if (y === R || u !== pu || w !== pw) {
+            if (pu !== pw) {
+              seg(d, pu, x, s, x, y);
+              seg(d, pw, x, s, x, y);
+            }
+            s = y;
+            pu = u;
+            pw = w;
+          }
+        }
+      }
+    },
+  ];
+  for (let d = 0; d < D; d++)
+    for (const step of steps)
+      for (let lo = 0; lo <= R; lo += BAND) {
+        if (slice()) yield;
+        step(d, lo, lo + BAND);
+      }
+  // The names: groups that are not just their only sub-group, and the classes. A class is as wide as its atlas
+  // measured it; a group is measured here, in the font its atlas draws it in ('halo').
+  const mc = new OffscreenCanvas(1, 1).getContext('2d');
+  mc.font = FONT.halo[0];
+  mc.letterSpacing = `${FONT.halo[1]}px`;
+  const subs = (v) => [...(kids.get(v) || [])].filter((u) => area[u] > 0);
+  const kept = new Set(
+    order.filter((v) => {
+      const k = subs(v);
+      return !(k.length === 1 && area[k[0]] === area[v]);
+    }),
+  );
+  const rep = (u) => (kept.has(u) ? [u] : subs(u).flatMap(rep)); // a sub-group, or what names it
+  const lab = (v) => {
+    const leaf = !subs(v).length,
+      c = leaf ? leafOf.get(v) : -1,
+      name = leaf ? names[c] : nodes[v];
+    const q = at[v],
+      w = leaf ? classWidth(c) : mc.measureText(name).width + FONT.halo[2],
+      e = edges.get(v) || [];
+    let x0 = Infinity,
+      y0 = Infinity,
+      x1 = -Infinity,
+      y1 = -Infinity;
+    for (let t = 0; t < e.length; t += 2) {
+      x0 = Math.min(x0, e[t]);
+      x1 = Math.max(x1, e[t]);
+      y0 = Math.min(y0, e[t + 1]);
+      y1 = Math.max(y1, e[t + 1]);
+    }
+    const a0 = (0.9 * w) / (2 * Math.max(best[v], 0.5) * st); // where the name fits
+    return {
+      v,
+      c,
+      name,
+      leaf,
+      w,
+      h: 22,
+      n: area[v],
+      x: ((q % R) + 0.5) * st,
+      y: (Math.floor(q / R) + 0.5) * st,
+      box: [x0, y0, x1, y1],
+      e,
+      a0,
+      a: a0,
+      b: Infinity,
+    };
+  };
+  const labs = [];
+  for (const v of kept) {
+    if (slice()) yield;
+    labs.push(lab(v));
+  }
+  const byV = new Map(labs.map((l) => [l.v, l]));
+  const kidsOf = new Map(
+    labs
+      .filter((l) => !l.leaf)
+      .map((l) => [
+        l,
+        subs(l.v)
+          .flatMap(rep)
+          .map((u) => byV.get(u)),
+      ]),
+  );
+  // when 90% of the area has started: the area-weighted 90th percentile (p90)
+  for (const [l, ks] of kidsOf) l.b = Math.max(p90(ks, 'a0'), l.a0 * 2); // at least an octave, so fully shown a while
+  labs.sort((p, q) => q.n - p.n || p.a0 - q.a0);
+  // Two names' boxes overlap below zoom z, which is under a0 unless they are within (w + w') / 2 + 6 tiles of each
+  // other times 1 / a0 across and (h + h') / 2 + 4 down: so only the names placed in that box (found through a grid
+  // of buckets, LC tiles a side) can delay a name, and they are taken in the order they were placed, as all of them were.
+  const wmax = Math.max(...labs.map((l) => l.w)),
+    hmax = Math.max(...labs.map((l) => l.h)),
+    GN = Math.ceil(E / LC) + 1;
+  const bucket = (t) => Math.min(GN - 1, Math.max(0, Math.floor(t / LC)));
+  let placed = [];
+  function place(l, grid, near) {
+    l.a = l.a0;
+    const rx = ((l.w + wmax) / 2 + 6) / l.a0,
+      ry = ((l.h + hmax) / 2 + 4) / l.a0;
+    near.length = 0;
+    for (let by = bucket(l.y - ry); by <= bucket(l.y + ry); by++)
+      for (let bx = bucket(l.x - rx); bx <= bucket(l.x + rx); bx++)
+        for (const k of grid[by * GN + bx]) near.push(k);
+    near.sort((p, q) => p - q);
+    for (let moved = true; moved && l.a < l.b; ) {
+      moved = false;
+      for (const k of near) {
+        // their boxes overlap below zoom z: no overlap while both show
+        const m = placed[k],
+          dx = Math.abs(l.x - m.x),
+          dy = Math.abs(l.y - m.y);
+        const z = Math.min(
+            dx ? ((l.w + m.w) / 2 + 6) / dx : Infinity,
+            dy ? ((l.h + m.h) / 2 + 4) / dy : Infinity,
+          ),
+          hi = Math.min(l.b, m.b, z);
+        if (Math.max(l.a, m.a) < hi) {
+          l.a = hi;
+          moved = true;
+        }
+      }
+    }
+    if (l.a < l.b) {
+      grid[bucket(l.y) * GN + bucket(l.x)].push(placed.length);
+      placed.push(l);
+    }
+  }
+  // Overlaps can delay sub-groups past their group's end, leaving a patch unnamed: so a group then lasts until most of
+  // its sub-groups have actually started, and the overlaps are worked out again (a few rounds settle it).
+  for (let round = 0; round < 4; round++) {
+    placed = [];
+    const grid = Array.from({ length: GN * GN }, () => []),
+      near = [];
+    for (const l of labs) {
+      if (slice()) yield;
+      place(l, grid, near);
+    }
+    // A sub-group that never shows counts by its own sub-groups (those that do), down to the classes.
+    const shown = new Set(placed),
+      eff = (k) => (shown.has(k) || !kidsOf.has(k) ? [k] : kidsOf.get(k).flatMap(eff));
+    let longer = false;
+    for (const [l, ks] of kidsOf) {
+      const b = p90(ks.flatMap(eff), 'a');
+      if (b > l.b) {
+        l.b = b;
+        longer = true;
+      }
+    }
+    if (!longer) break;
+  }
+  // Outlines: per class, its path's groups (and itself) that have names, root first.
+  const chains = present.map((c) => P[c].map((v) => byV.get(v)).filter(Boolean));
+  return { labs: placed, chains };
+}
+
 export function packShelves(sizes, maxW) {
   const at = [];
   let x = 0,
@@ -59,7 +425,8 @@ export function packShelves(sizes, maxW) {
 }
 
 const Q4 = Math.log(2) / 4;
-// map.html's DYN_FONT: the font, its letter spacing and the padding added to the measured width, in CSS px
+// The flat maps' fonts, the one copy (an atlas draws and measures in them; buildDyn measures the groups' names in
+// 'halo'): the font, its letter spacing and the padding added to the measured width, in CSS px
 const FONT = {
   pill: ['600 14px freight-sans-pro, system-ui, sans-serif', 0, 16],
   halo: ['600 17px freight-sans-pro, system-ui, sans-serif', 1.5, 8],

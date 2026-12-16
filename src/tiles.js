@@ -6,9 +6,12 @@
 //   LAYER, tierShape, slotRect, createSlots   a tier's layout and its slots' owners (pure; LAYER, slotRect and
 //                                      createSlots are exported for the tests)
 //   BAND, bandWeight                   the fade between two stored sizes (pure)
+//   capTier, FLAT_ROOM, GLOBE_ROOM     the cap fallback: the largest size whose store holds the view (pure)
 //   decodeDepth                        how deep a tile is decoded for the size it is drawn from (pure)
-//   tkey, tij                          a flat map tile's (i, j) as one number, and back (pure)
+//   tkey, tij, ti, tj                  a flat map tile's (i, j) as one number, and back (pure; ti and tj: i or j
+//                                      alone, no array)
 //   globeSizes, flatSizes, cellsAt     what each view holds, from the window and the map's parameters (pure)
+//   windowGrew                         when a view's stores are fitted again to a larger window (pure)
 //   createPyrIndex                     the far-zoom pyramid's blocks and pages (pure)
 //   tileTable, tableRec, flatAddr, cellAddr   one record per tile of its slots in every tier and its state bits (pure)
 //   PREVIEW, PREV_ONLY, REFINED, RAW, STALE, STALE_OLD   the state bits
@@ -45,7 +48,7 @@ export function slotRect(shape, slot) {
 // ---- a switch of stored size, faded ----
 // A view switches a tile to the next stored size once the tile is larger on screen (device px) than the size it is
 // drawn from: each switch point is that size's px, so no size is drawn magnified (unless its view's stores cannot hold
-// the larger one: the cap fallback, map.html and globe.js: tierFor). Near a switch point, when the tile holds both
+// the larger one: the cap fallback, capTier below). Near a switch point, when the tile holds both
 // sizes, the two are drawn and mixed across a band below it, where neither is magnified: the larger copy's weight, 0
 // at at / band and 1 at the switch point `at`, smooth and even in log scale (so zooming in and out cross it alike).
 // BAND: the band's width as a ratio, 1.25 squared (the fade starts at at / BAND); globeview.js's WGSL copy of
@@ -54,6 +57,21 @@ export const BAND = 1.5625;
 export function bandWeight(s, at, band = BAND) {
   const x = Math.min(1, Math.max(0, Math.log(s / at) / Math.log(band) + 1));
   return x * x * (3 - 2 * x);
+}
+
+// ---- the cap fallback ----
+// A store that holds fewer tiles than its view shows would evict tiles in view and make them again forever, so a view
+// draws from a smaller size instead, magnified: from tier t (an index into caps, the stores' slot counts, smallest
+// size first), the largest tier at or below t whose store holds the n tiles in view with room to spare (n at most
+// room * caps[t]); tier 0 is the last resort, whatever it holds. -> a tier. The one rule of both views: map.html's and
+// globe.js's tierFor call it, and globeview.js's WGSL tierFor is its copy in whole numbers (tests/tiles_test.mjs).
+// FLAT_ROOM: the flat map's room (n: the most tiles its window can show at a zoom), a tenth to spare.
+// GLOBE_ROOM: the globe's room (n: the cells in view now), a fifth to spare.
+export const FLAT_ROOM = 0.9,
+  GLOBE_ROOM = 0.8;
+export function capTier(t, n, caps, room) {
+  while (t > 0 && n > room * caps[t]) t--;
+  return t;
 }
 
 // ---- how deep a tile is decoded ----
@@ -65,7 +83,9 @@ export const decodeDepth = (px, depths) => depths.find((d) => d >= px) ?? depths
 // 'i,j' string: a frame looks up every tile in view (up to 55,000) in up to seven Maps, and a string key would be made
 // and hashed for each lookup.
 export const tkey = (i, j) => (j + 33554432) * 67108864 + i + 33554432;
-export const tij = (k) => [(k % 67108864) - 33554432, Math.floor(k / 67108864) - 33554432];
+export const ti = (k) => (k % 67108864) - 33554432,
+  tj = (k) => Math.floor(k / 67108864) - 33554432,
+  tij = (k) => [ti(k), tj(k)];
 
 // ---- who holds each slot ----
 // A tile is written to a slot when its work is submitted and shown only once that work is done (its fence), so a slot
@@ -355,6 +375,20 @@ export function tileTable(entries, nTiers, addr) {
 const MIB = 2 ** 20,
   tierBytes = (tiers) => tiers.reduce((n, t) => n + tierShape(t.px, t.slots).bytes, 0);
 export const cellsAt = (level) => 10 * 4 ** level + 2; // the globe's tiles at a mesh level
+// A view's stores follow a larger window (its grow), asked every frame: the canvas (W x H) is larger than the stores were
+// sized for (sizedW x sizedH), no fit is under way (growing), this size has not been tried and failed (grewAt: the
+// sizedAt of the last fit that found no room), the canvas has kept this size for more than 500 ms (sizedAt: when it
+// last changed), and the view is still (state: the scheduler's). now: the clock (ms), for the tests.
+export const windowGrew = (
+  { W, H, sizedW, sizedH, growing, sizedAt, grewAt },
+  state,
+  now = performance.now(),
+) =>
+  (W > sizedW || H > sizedH) &&
+  !growing &&
+  sizedAt !== grewAt &&
+  now - sizedAt > 500 &&
+  state === 'still';
 const HEX = (3 * Math.sqrt(3)) / 8; // a hexagon's area over the square of its corner-to-corner width
 const memScale = (budgetMB, memGB) => {
   if (budgetMB != null) return Math.max(0.2, Math.min(1, budgetMB / 1024));

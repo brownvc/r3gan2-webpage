@@ -12,14 +12,12 @@
 //                         Returns a function that removes the source.
 //   sched.poke()          a source has new work, or a new order
 //   sched.touch()         any input;  sched.moved(): the view changed (pan, zoom, fling, glide, arrow keys, playback)
-//   sched.frame(t)        a frame of the page was drawn at time t (for the frame times)
+//   sched.frame(t)        a frame of the page was drawn at time t: the display's interval and the count of slow frames
+//                         (sched.stats), and a look at the queue. No frame time changes what the queue does.
 //   sched.run(kind, fn)   work that starts now whatever the limits, counted like the rest (a path's frame)
 //   sched.hold(why) / release(why)    held for any reason, nothing starts and a refine under way is held
-//   sched.setFastMove(on) sets initial warm/conservative pacing hint from measured GPU speed
-//   sched.reset()         resets per-model pacing/health state (called on model swap; preserves display interval & delay)
-//   sched.noteBatch(b)    records peak batch size submitted in the current window for frame-drop backoff
-//   sched.batchCeil       live power-of-two batch cap (1..256), halved on sustained frame drops and restored smoothly
-//   sched.stillScale      live closed-loop compositor-health scale (0.2..1.0) shrinking still/touched budget & sliceTarget
+//   sched.reset()         the probe and the estimate start afresh (a switch of model); the display's interval, the
+//                         reporting delay and the budget are kept
 //   sched.state           'moving' (the view changed in the last MOVE_MS) | 'touched' (input in the last IDLE_MS) | 'still'
 //   sched.work(w, ctx)    GPU work for the queue (below): w = { peek() -> ms of its next submit, or null when it has no
 //                         more; step() -> submits that, and returns a promise of when the GPU has done it; fail?(e) }
@@ -35,13 +33,16 @@
 //
 // The GPU's queue. The page's own frames are drawn on the same device, so a frame waits for every submit queued ahead
 // of it, and a tile's work as one submit would hold the frames for its whole length. So each work is cut into submits
-// of about GPUQ.slice ms of GPU time (planSlices), and only a budget of them is submitted and not yet done (by the
-// estimate described at drainAt, below): GPUQ.still when the page is left alone, GPUQ.touched after input, and while
-// the view moves GPUQ.moving x level, where level (0 to 1) follows the frames: a quarter-second with two or more frames
-// over max(interval + 4, 1.35 * interval) halves it, two clean ones in a row add 0.15; a movement starts at half the level the last
-// one ended at (the first at 0: one submit at a time). A submit goes when it fits, or alone when nothing is queued.
+// of a few ms of GPU time (planSlices), and only a budget of them is submitted and not yet done (by the estimate
+// described at drainAt, below). A submit goes when it fits, or alone when nothing is queued.
+// The budget: ms of GPU work submitted and not yet done, the same in every state. By default it follows the GPU
+// ('auto', autoAck below): from 16 ms, halved when acknowledgements come late, doubled (to AUTO_MAX at most) when
+// the budget held work back and the GPU was under 90% busy, never under one frame plus one slice. A number
+// (sched.fixedBudget = ms; the B key in map.html) fixes it instead; 0 means GPUQ.still.
+// The budget is the only thing that paces the queue: the slice length (GPUQ.slice) and the batch limits (lab.js:
+// runtimeBatchCap) are the same in every state, and follow only the display's frame (sched.frameScale).
 // A path frame (run(): priority 0) waiting on the queue lets it hold at least GPUQ.still, for the work begun ahead of
-// it as well, so that a movement's small budget does not hold the frame up.
+// it as well, so that a small budget does not hold the frame up.
 // Works share one network's buffers, so a work once begun is submitted to its end before another begins; then the
 // lowest priority first, and in the order asked within one. A kind with a work waiting to be submitted starts no other
 // job, so a job is ready behind the one being submitted and the rest stay unstarted, free to follow the view.
@@ -49,15 +50,14 @@
 //   CEIL[kind]     jobs of a kind in flight (started and not done) at most. It bounds what they hold (each its slots in
 //                  the stores, its fence's query set and buffers, a FLUX.2 decode a 128 KB latent), not the pacing,
 //                  which is the queue's. One refine, as there is one full decoder.
-//   GPUQ.slice     ms of GPU time a submit aims at: short, so that a frame never waits long behind one.
-//   GPUQ.still     ms queued at most when the page is left alone: enough that the GPU still has work while a submit
-//                  makes its way through the browser's GPU process.
-//   GPUQ.touched   ms queued at most after input: less, as a frame may be wanted soon.
-//   GPUQ.moving    ms queued at most while the view moves, times level: enough to keep the GPU busy during a pan,
-//                  little enough that each frame's own submit reaches the GPU soon.
-//   GPUQ.deep      the ceiling (ms) on one acknowledgement's lateness in stats.late.
+//   GPUQ.slice     the length (ms) of one slice at 60 Hz, in every state (lab.js cuts the generator's and both
+//                  decoders' work by GPUQ.slice * sched.frameScale), and a term in the auto floor and the
+//                  acknowledgement cap: short, so that a frame never waits long behind one.
+//   sched.frameScale  the display's frame over a 60 Hz frame, from 0.4 to 1: lab.js scales the slice and its 8 ms
+//                  kernel limit by it, so a faster display (144 Hz: 6.9 ms) still fits a kernel in a frame.
+//   GPUQ.still     the budget (ms) when sched.fixedBudget is 0, and the least a waiting path frame lets the queue hold.
 export const CEIL = { image: 16, preview: 16, mini: 8, slice: 1 };
-export const GPUQ = { slice: 5, still: 32, touched: 32, moving: 32, deep: 48 };
+export const GPUQ = { slice: 5, still: 32 };
 
 // Ops [from, upTo) cut into consecutive slices of at most target ms (ms[k]: op k's time), each taking as many ops as
 // fit; an op over target is a slice of its own. No ops: one empty slice. -> [[from, b], [b, c], ..., [y, upTo]]
@@ -83,7 +83,6 @@ export function createSched({
   timer = (fn, ms) => setTimeout(fn, ms),
   MOVE_MS = 300,
   IDLE_MS = 1500,
-  smoothMove = false,
 } = {}) {
   const sources = [],
     inflight = { image: 0, preview: 0, mini: 0, slice: 0 },
@@ -91,34 +90,14 @@ export function createSched({
     refines = new Set();
   let lastMove = -1e9,
     lastTouch = -1e9,
-    fastMove = !!smoothMove,
-    level = fastMove ? 0.8 : 0,
-    hadSlowMove = false,
     context = null;
-  // lowPower: a desktop/laptop browser whose active GPU did not meet fastGPU (<12 ms/tile). Uses strict moving queue
-  // ceilings and zero delay()-padded backlog while moving so compute never starves compositor frames on laptop GPUs.
-  const lowPower = () => !!smoothMove && !fastMove;
   // frame times: idle gaps give the display's interval; fastGaps estimates high-refresh displays even before idle
-  // calibration completes; quarter-second busy windows drive level (moving) and stillScale (still/touched)
+  // calibration completes. The interval is the auto budget's floor (aFloor) and the measure of a slow frame.
   const idle = [],
     fastGaps = [];
-  const MAX_BATCH = 256;
   let interval = 1000 / 60,
     lastFrame = null,
-    winStart = null,
-    winSlow = 0,
-    clean = 0,
-    slowFrames = 0,
-    stillScale = 1,
-    lastRafSlowAt = -1e9,
-    batchCeil = MAX_BATCH,
-    peakBatch = 1,
-    bWinStart = null,
-    bWinSlow = 0,
-    bCleanMs = 0,
-    bGaps = [], // this busy window's frame gaps
-    epGap = 0, // the median gap when this run of cuts began (stillScale left 1)
-    moveClean = 0;
+    slowFrames = 0;
   const ivEst = () =>
     idle.length >= 10
       ? interval
@@ -134,8 +113,7 @@ export function createSched({
   let begun = null,
     queued = 0,
     seq = 0,
-    feeding = false,
-    late = 0;
+    feeding = false;
   // drainAt: when the GPU is estimated to finish all that was submitted (each submit's ms, measured GPU time, after the
   // later of now and the last). The budget is checked against that estimate, never more than what is unacknowledged,
   // and the queue looks again on a timer when the estimate says there is room, not when an acknowledgement comes: on
@@ -156,14 +134,10 @@ export function createSched({
   // the cap would rise with it, and the queue would run far ahead of the frames.
   let drainAt = 0,
     shift = 0,
-    armed2At = Infinity,
+    feedTimerAt = Infinity,
     probing = false,
     probeInFlight = false,
-    lastDelay = 0,
-    wdLat = 0,
-    qWinStart = null,
-    qWinHigh = 0,
-    qCleanAt = 0;
+    lastDelay = 0;
   const ACK_CAP = 250,
     PROBE_MS = 10000,
     lates = [];
@@ -183,68 +157,69 @@ export function createSched({
     }; // the queue is full: probe if the delay is not measured (never re-arm while an idle probe awaits ack)
   // what is still ahead of the GPU: the estimate, but never more than what is not yet acknowledged (that much is done)
   const ahead = () => Math.min(Math.max(0, drainAt - now()), queued);
-  // (late, how late acknowledgements come, is kept for the stats only: the queue goes by its estimate, see drainAt)
-  let deep = 'auto'; // the default: the budget follows the GPU (11 Dec)
-  // deep (B key, a test): ms of GPU work queued whatever the state (0: the normal budget; 'auto': below)
-  // ponytail: one flat 32 ms budget in every state and on every GPU, not cut for slow frames (11 Dec: tried with the B
-  // key on an 880M; the 9-14 ms budgets, and 4.5 ms x level on a GPU not classed fast, left the GPU about half idle in
-  // Preview and after a click). Upgrade: a gentler cut if a slower GPU stutters at 32.
-  // deep 'auto' (B key, a test): the budget follows the GPU, from 16 ms. Looked at on an acknowledgement, once 400 ms
-  // have passed with work to do (dry time, nothing queued and nothing waiting, is left out, so an idle page changes
-  // nothing). Halved when the GPU is behind its estimates: the least-late acknowledgement of a submit made with work
-  // ahead of it came over max(slice, budget / 4) after the reporting delay. Else doubled when the budget held work back
-  // and the GPU was under 90% busy: ms acknowledged plus the estimate's corrections (shift), per ms of wall time.
+  // The budget: ms of GPU work submitted and not yet done, the same in every state. By default it follows the GPU
+  // ('auto', autoAck below): from 16 ms, halved when acknowledgements come late, doubled (to AUTO_MAX at most) when
+  // the budget held work back and the GPU was under 90% busy, never under one frame plus one slice. A number
+  // (sched.fixedBudget = ms; the B key in map.html) fixes it instead; 0 means GPUQ.still.
+  let fixedBudget = 'auto';
+  // The auto rule in full. The budget is looked at on an acknowledgement, once a window (AUTO_WINDOW_MS) has passed with
+  // work to do (dry time, nothing queued and nothing waiting, is left out, so an idle page changes nothing). Halved
+  // when the GPU is behind its estimates: the least-late acknowledgement of a submit made with work ahead of it came
+  // over max(slice, budget / 4) after the reporting delay. Else doubled when the budget held work back and the GPU was
+  // under AUTO_BUSY_MAX busy: ms acknowledged plus the estimate's corrections (shift), per ms of wall time.
   // ponytail: busy is from the queue's own estimates, not live timestamps, and a late page thread delays every
-  // acknowledgement alike (the least of a window is taken against that); 4 s without growing after a cut is the only
-  // hysteresis. Upgrade: lab.js's gpuMsTotal through a hook if this misreads.
-  // A doubling is kept only if the next window is at least 5% busier; if not, the budget goes back down and does not
-  // grow again for 10 s (11 Dec: lateness alone never brought it down from 256 ms, as a deep queue with good estimates
-  // is never late). ponytail: at most 64 ms, as the budget is also pan lag (32 ms felt right on an 880M).
-  const AUTO_MAX = 64;
-  let grewFrom = null, // busy in the window before the last doubling, until the window after it is judged
+  // acknowledgement alike (the least of a window is taken against that); AUTO_SHRINK_WAIT_MS without growing after a
+  // cut is the only hysteresis. Upgrade: lab.js's gpuMsTotal through a hook if this misreads.
+  // A doubling is kept only if the next window is busier by AUTO_GROW_GAIN; if not, the budget goes back down and does
+  // not grow again for AUTO_REGROW_WAIT_MS: lateness alone never brings a large budget down, as a long queue with good
+  // estimates is never late. ponytail: at most AUTO_MAX ms, as the budget is also pan lag.
+  const AUTO_MAX = 64,
+    AUTO_WINDOW_MS = 400, // a window: this long with work to do
+    AUTO_SHRINK_WAIT_MS = 4000, // no growing for this long after a halving for lateness
+    AUTO_REGROW_WAIT_MS = 10000, // no growing for this long after a doubling that bought nothing
+    AUTO_BUSY_MAX = 0.9, // the GPU busier than this: no doubling
+    AUTO_GROW_GAIN = 1.05; // a doubling is kept when the next window is this many times as busy
+  // this window: its start (null: none open), ms acknowledged, shift at its start, least lateness, did the budget hold
+  // work back?, ms with no work
+  const win = { start: null, ackMs: 0, shift0: 0, minLate: Infinity, heldBack: false, dryMs: 0 };
+  let busyBeforeGrow = null, // busy in the window before the last doubling, until the window after it is judged
     auto = 16,
-    aAt = null, // this window: its start, ms acknowledged, shift at its start, least lateness, held back?, dry ms
-    aAck = 0,
-    aShift = 0,
-    aLate = Infinity,
-    aHeld = false,
-    aDry = 0,
-    dryAt = null,
-    aWait = 0; // no growing before this time
+    dryAt = null, // since when there has been no work (null: there is work)
+    noGrowBefore = 0; // no growing before this time
   // Auto never goes below one display frame plus one slice (ivEst: the frame interval the page gets): the page tops up
   // the queue about once a frame, so less leaves the GPU dry by construction, and the view's draw cannot come sooner than
-  // the next frame anyway (12 Dec: halving to 4 ms during a noise globe spin finished no tiles).
+  // the next frame anyway (a budget halved to 4 ms during a noise globe spin finishes no tiles).
   const aFloor = () => Math.min(AUTO_MAX, ivEst() + GPUQ.slice);
-  const budget = () => (deep === 'auto' ? Math.max(auto, aFloor()) : deep || GPUQ.still);
+  const budget = () => (fixedBudget === 'auto' ? Math.max(auto, aFloor()) : fixedBudget || GPUQ.still);
   function autoAck(tn, ms, ex) {
     if (!queued && !works.length && dryAt === null) dryAt = tn;
-    if (deep !== 'auto') return;
-    if (aAt === null) {
-      aAt = tn;
-      aAck = aDry = 0;
-      aShift = shift;
-      aLate = Infinity;
-      aHeld = false;
+    if (fixedBudget !== 'auto') return;
+    if (win.start === null) {
+      win.start = tn;
+      win.ackMs = win.dryMs = 0;
+      win.shift0 = shift;
+      win.minLate = Infinity;
+      win.heldBack = false;
       return;
     }
-    aAck += ms;
-    aLate = Math.min(aLate, ex);
-    const wall = tn - aAt - aDry;
-    if (wall < 400) return;
-    const busy = (aAck + shift - aShift) / wall,
-      was = grewFrom;
-    grewFrom = null;
-    if (aLate !== Infinity && aLate > Math.max(GPUQ.slice, auto / 4)) {
+    win.ackMs += ms;
+    win.minLate = Math.min(win.minLate, ex);
+    const wall = tn - win.start - win.dryMs;
+    if (wall < AUTO_WINDOW_MS) return;
+    const busy = (win.ackMs + shift - win.shift0) / wall,
+      was = busyBeforeGrow;
+    busyBeforeGrow = null;
+    if (win.minLate !== Infinity && win.minLate > Math.max(GPUQ.slice, auto / 4)) {
       auto = Math.max(aFloor(), auto / 2);
-      aWait = tn + 4000;
-    } else if (was !== null && busy < was * 1.05) {
+      noGrowBefore = tn + AUTO_SHRINK_WAIT_MS;
+    } else if (was !== null && busy < was * AUTO_GROW_GAIN) {
       auto = Math.max(aFloor(), auto / 2); // the doubling bought nothing: back down
-      aWait = tn + 10000;
-    } else if (aHeld && tn >= aWait && busy < 0.9 && auto < AUTO_MAX) {
-      grewFrom = busy;
+      noGrowBefore = tn + AUTO_REGROW_WAIT_MS;
+    } else if (win.heldBack && tn >= noGrowBefore && busy < AUTO_BUSY_MAX && auto < AUTO_MAX) {
+      busyBeforeGrow = busy;
       auto = Math.min(auto * 2, AUTO_MAX);
     }
-    aAt = null;
+    win.start = null;
   }
   function can() {
     if (holds.size) return null;
@@ -337,42 +312,27 @@ export function createSched({
         const limit = frameWaits ? Math.max(GPUQ.still, budget()) : budget(),
           a = ahead();
         if (a > 0 && a + ms > limit) {
-          aHeld = true;
+          win.heldBack = true;
           full(); // full: look again when enough of it is estimated done (no acknowledgement needed)
           // when it fits (a + ms <= limit), or, for a submit larger than the budget, when nothing is ahead (a = 0)
           const wait = Math.max(1, ms <= limit ? a + ms - limit : a),
             at = now() + wait;
-          if (at < armed2At) {
-            armed2At = at;
+          if (at < feedTimerAt) {
+            feedTimerAt = at;
             timer(() => {
-              if (armed2At <= at) armed2At = Infinity;
+              if (feedTimerAt <= at) feedTimerAt = Infinity;
               feed();
             }, wait);
           }
           break;
         }
-        const stNow = state(),
-          mv = stNow === 'moving',
-          iv = ivEst();
-        // When moving at level ~0 on an adaptive GPU (slow GPU or sustained moving stutter), allow strictly one short
-        // unacknowledged slice in flight; also never stack a second oversized slice (ms > limit) while another moving
-        // slice is unacknowledged so heavy models cannot overshoot peakQ/wdLat behind the compositor.
-        if (smoothMove && mv && !frameWaits && queued > 0 && (level < 0.1 || ms > limit)) {
+        // While the view moves, a slice over the limit (one kernel of a heavy model on a slow GPU) is not stacked on
+        // unacknowledged work, though the estimate says the work ahead is done: the view's frames wait behind both.
+        if (state() === 'moving' && !frameWaits && queued > 0 && ms > limit) {
           full();
           break;
         }
-        const slicePad = Math.min(GPUQ.slice, Math.max(2.5, GPUQ.slice * stillScale));
-        const ackCap =
-          lowPower() && mv
-            ? Math.min(ACK_CAP, limit + Math.min(GPUQ.slice, 3.0))
-            : fastMove && mv
-              ? Math.min(
-                  ACK_CAP,
-                  Math.min(delay(), Math.max(4, 0.7 * iv)) +
-                    limit +
-                    Math.min(GPUQ.slice, Math.max(2.0, 0.35 * iv)),
-                )
-              : Math.min(ACK_CAP, delay() + limit + slicePad);
+        const ackCap = Math.min(ACK_CAP, delay() + limit + GPUQ.slice);
         if (queued > 0 && queued + ms > ackCap) {
           full();
           break;
@@ -384,8 +344,7 @@ export function createSched({
           continue;
         }
         const t = now(),
-          idle = queued === 0,
-          subSt = stNow;
+          idle = queued === 0;
         if (idle) probeInFlight = true;
         if (begun !== x && x.src) x.src.vt = vt(x) + x.n / (x.src.weight || 1); // served: its tiles, for its weight
         begun = x;
@@ -398,7 +357,6 @@ export function createSched({
             // a failed submit is its work's to report
             const tn = now();
             const l = Math.max(0, tn - t - a - ms);
-            late += 0.1 * (Math.min(GPUQ.deep, l) - late);
             if (idle) {
               probeInFlight = false;
               lates.push([tn, l]);
@@ -409,42 +367,6 @@ export function createSched({
               drainAt += err;
               shift += err;
             } // done later than estimated
-            const wd = Math.max(0, tn - t);
-            wdLat = wdLat === 0 ? wd : wdLat + 0.18 * (Math.min(GPUQ.deep * 2, wd) - wdLat);
-            // GPU-side compositor backpressure loop: Chrome JS rAF can stay 6.9 ms while D3D12 queues 15-26 ms ahead
-            // of present. Track actual queue+exec wait (wd - delay()) and gently tighten stillScale/level when high.
-            if (smoothMove && !idle) {
-              const ivA = ivEst(),
-                mvAck = subSt === 'moving' && state() === 'moving',
-                qWait = Math.max(0, wd - delay()),
-                curBud = budget(),
-                qLim = mvAck
-                  ? Math.max(8.5, curBud + 3, 1.2 * ivA)
-                  : Math.max(18, curBud + 4, 2.0 * ivA);
-              if (qWinStart === null) qWinStart = tn;
-              if (qWait > qLim) {
-                qWinHigh++;
-                qCleanAt = tn;
-              }
-              if (tn - qWinStart >= 250) {
-                if (qWinHigh >= 3) {
-                  if (mvAck) level = Math.max(0.25, level * 0.75);
-                  else stillScale = Math.max(0.35, +(stillScale * 0.85).toFixed(3));
-                  qCleanAt = tn;
-                } else if (
-                  qWinHigh === 0 &&
-                  !mvAck &&
-                  stillScale < 1 &&
-                  tn - qCleanAt >= 500 &&
-                  tn - lastRafSlowAt >= 1000
-                ) {
-                  stillScale = Math.min(1, +(stillScale + 0.08).toFixed(3));
-                  qCleanAt = tn;
-                }
-                qWinStart = tn;
-                qWinHigh = 0;
-              }
-            }
             queued = Math.max(0, queued - ms);
             if (queued < 1e-6) {
               queued = 0;
@@ -488,12 +410,12 @@ export function createSched({
       }
   }
   // while not still, a look every 100 ms: the state changes with time alone (the view stops, the page is left alone)
-  let armed = false;
+  let stateTimerSet = false;
   const arm = () => {
-    if (!armed) {
-      armed = true;
+    if (!stateTimerSet) {
+      stateTimerSet = true;
       timer(() => {
-        armed = false;
+        stateTimerSet = false;
         pump();
         if (state() !== 'still') arm();
       }, 100);
@@ -542,7 +464,7 @@ export function createSched({
         seq: seq++,
       });
       if (dryAt !== null) {
-        aDry += now() - dryAt; // (auto) the time with no work
+        win.dryMs += now() - dryAt; // (auto) the time with no work
         dryAt = null;
       }
       feed();
@@ -556,52 +478,18 @@ export function createSched({
       settle();
     },
     moved() {
-      if (state() !== 'moving') {
-        level = fastMove && !hadSlowMove ? Math.max(0.8, Math.min(level, 0.95)) : level / 2;
-        winStart = null;
-        winSlow = 0;
-        clean = 0;
-      } // a new movement
       lastMove = lastTouch = now();
       arm();
       settle();
     },
-    setFastMove(on) {
-      const next = !!smoothMove && !!on;
-      if (next === fastMove) return;
-      fastMove = next;
-      if (!fastMove && state() !== 'moving' && level > 0.25) level = 0;
-      else if (fastMove && !hadSlowMove && state() !== 'moving' && level < 0.8) level = 0.8;
-      if (fastMove && works.length) feed();
-    },
     reset() {
-      level = fastMove ? 0.8 : 0;
-      hadSlowMove = false;
-      stillScale = 1;
-      batchCeil = MAX_BATCH;
-      peakBatch = 1;
-      winStart = null;
-      winSlow = 0;
-      clean = 0;
-      moveClean = 0;
-      bWinStart = null;
-      bWinSlow = 0;
-      bCleanMs = 0;
-      bGaps.length = 0;
-      epGap = 0;
-      lastRafSlowAt = -1e9;
-      wdLat = 0;
-      qWinStart = null;
-      qWinHigh = 0;
-      qCleanAt = 0;
-      late = 0;
       probing = false;
       probeInFlight = false;
       if (queued === 0) {
         drainAt = now();
         shift = 0;
       }
-      armed2At = Infinity;
+      feedTimerAt = Infinity;
     },
     frame(t) {
       if (lastFrame === null) {
@@ -612,111 +500,18 @@ export function createSched({
       lastFrame = t;
       if (!(gap > 0 && gap < 1000)) return;
       if (gap >= 4 && gap <= 20 && fastGaps.length < 20) fastGaps.push(gap);
-      const gpuBusy = queued > 0 || works.length > 0;
-      const backoffBatch = () => {
-        const ref = peakBatch > 1 ? Math.min(batchCeil, peakBatch) : batchCeil;
-        const p2 = 1 << (31 - Math.clz32(Math.max(1, ref)));
-        batchCeil = Math.max(1, p2 >> 1);
-        bCleanMs = 0;
-        peakBatch = 1;
-      };
       const iv = ivEst();
-      if (state() !== 'moving') {
+      if (state() === 'moving') {
+        if (gap > Math.max(iv + 4, 1.35 * iv)) slowFrames++; // for the stats only
+      } else if (gap < 100 && !queued && !works.length) {
         // the display's interval: the median of recent GPU-idle frames only (never let busy startup fill frames
-        // poison a 60/120 Hz screen down to 30 Hz and blind the slow-frame detector).
-        if (gap < 100 && !gpuBusy) {
-          idle.push(gap);
-          if (idle.length > 60) idle.shift();
-          if (idle.length >= 10)
-            interval = Math.min(
-              34,
-              Math.max(4, idle.slice().sort((a, b) => a - b)[idle.length >> 1]),
-            );
-        }
-        // Closed-loop compositor-health controller while GPU work is active (works even before idle calibration via
-        // ivEst): in any 250 ms busy window with >=2 frames over max(iv + 5, 1.45 * iv), steps down stillScale
-        // (shrinking queue depth & sliceTarget) and halves batchCeil once stillScale <= 0.55; recovers on clean windows.
-        if (gpuBusy) {
-          if (bWinStart === null) bWinStart = t - gap;
-          bGaps.push(gap);
-          const slow = gap > Math.max(iv + 5, 1.45 * iv);
-          if (slow) {
-            bWinSlow++;
-            bCleanMs = 0;
-            lastRafSlowAt = t;
-          } else {
-            bCleanMs += gap;
-          }
-          if (t - bWinStart >= 250) {
-            const med = bGaps.slice().sort((a, b) => a - b)[bGaps.length >> 1];
-            // Frames slow for a reason that is not this page's work (on battery, hot, power saving, a slower display):
-            // a whole window run at a deep cut is as slow as when the cutting began, so cutting does not help. The
-            // frames' time is then the display's interval now; the budget and batches come back. ponytail: one
-            // test (a deep cut that did not shorten the median gap by 10%); upgrade to a cut-vs-gap fit if it misfires.
-            if (bWinSlow >= 2 && stillScale <= 0.35 && epGap && med >= 0.9 * epGap) {
-              interval = Math.min(34, med);
-              idle.length = 0;
-              fastGaps.length = 0;
-              stillScale = 1;
-              batchCeil = MAX_BATCH;
-              epGap = 0;
-            } else if (bWinSlow >= 2) {
-              if (stillScale === 1) epGap = med;
-              stillScale = Math.max(0.2, +(stillScale * 0.65).toFixed(3));
-              if (stillScale <= 0.55) backoffBatch();
-            } else {
-              if (stillScale < 1 && bCleanMs >= 500) stillScale = Math.min(1, +(stillScale + 0.1).toFixed(3));
-              peakBatch = 1;
-              // quicker frames than the interval (plugged in again): the interval follows them down
-              if (bGaps.length >= 5 && med < 0.85 * interval) interval = Math.max(4, med);
-            }
-            if (stillScale === 1) epGap = 0;
-            bWinStart = t;
-            bWinSlow = 0;
-            bGaps.length = 0;
-          }
-          if (bCleanMs >= 1000) {
-            if (batchCeil < MAX_BATCH) batchCeil = Math.min(MAX_BATCH, batchCeil << 1);
-            if (stillScale < 1) stillScale = Math.min(1, +(stillScale + 0.15).toFixed(3));
-            bCleanMs = 0;
-          }
-        } else {
-          bWinStart = null;
-          bWinSlow = 0;
-          bGaps.length = 0;
-        }
-        if (works.length) feed();
-        return;
+        // poison a 60/120 Hz screen down to 30 Hz).
+        idle.push(gap);
+        if (idle.length > 60) idle.shift();
+        if (idle.length >= 10)
+          interval = Math.min(34, Math.max(4, idle.slice().sort((a, b) => a - b)[idle.length >> 1]));
       }
-      if (winStart === null) winStart = t - gap;
-      if (gap > Math.max(iv + 4, 1.35 * iv)) {
-        winSlow++;
-        slowFrames++;
-        lastRafSlowAt = t;
-      }
-      if (t - winStart < 250) {
-        if (works.length) feed();
-        return;
-      }
-      if (winSlow >= 2) {
-        hadSlowMove = true;
-        level = level < 0.1 ? 0 : level / 2;
-        if (smoothMove && level <= 0.4 && gpuBusy) backoffBatch();
-        clean = 0;
-        moveClean = 0;
-      } else if (++clean >= (fastMove ? 1 : 2)) {
-        level = Math.min(1, level + (fastMove ? 0.2 : 0.15));
-        if (level >= 0.6) hadSlowMove = false;
-        clean = 0;
-        if (smoothMove && level >= 0.8 && batchCeil < MAX_BATCH && ++moveClean >= 4) {
-          batchCeil = Math.min(MAX_BATCH, batchCeil << 1);
-          moveClean = 0;
-        }
-      }
-      winStart = t;
-      winSlow = 0;
-      peakBatch = 1;
-      if (works.length) feed();
+      if (works.length) feed(); // a frame covers a late timer
     },
     hold(why) {
       if (!holds.has(why)) {
@@ -733,33 +528,18 @@ export function createSched({
     get state() {
       return state();
     },
-    get level() {
-      return level;
-    },
-    noteBatch(b) {
-      if (b > peakBatch) peakBatch = b;
-    },
-    get batchCeil() {
-      return batchCeil;
-    },
-    get stillScale() {
-      return stillScale;
-    },
     get held() {
       return holds.size > 0;
     },
-    get base() {
-      return GPUQ.still; // the budget when deep is 0
+    get fixedBudget() {
+      return fixedBudget;
     },
-    get deep() {
-      return deep;
-    },
-    set deep(on) {
-      deep = on === 'auto' ? on : +on || 0;
+    set fixedBudget(on) {
+      fixedBudget = on === 'auto' ? on : +on || 0;
       auto = 16; // auto starts again each time it is chosen
-      aAt = null;
-      aWait = 0;
-      grewFrom = null; // a doubling judged under the old budget would otherwise halve the new one at once
+      win.start = null;
+      noGrowBefore = 0;
+      busyBeforeGrow = null; // a doubling judged under the old budget would otherwise halve the new one at once
       if (works.length) feed();
     },
     get budget() {
@@ -774,19 +554,18 @@ export function createSched({
     get inflight() {
       return { ...inflight };
     },
+    get frameScale() {
+      return Math.min(1, Math.max(0.4, ivEst() / (1000 / 60)));
+    },
     get stats() {
       return {
         interval,
         ivEst: ivEst(),
         slowFrames,
-        level,
-        stillScale,
-        wdLat,
         state: state(),
         holds: [...holds],
         queued,
         works: works.length,
-        late,
       };
     },
   };

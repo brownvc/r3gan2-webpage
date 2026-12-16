@@ -1,6 +1,7 @@
 // Tests for tiles.js's pure part (tier shapes, slots, the views' sizes, the far-zoom pyramid's index). Run: node tests/tiles_test.mjs
 import assert from 'node:assert/strict';
 import {
+  windowGrew,
   LAYER,
   tierShape,
   slotRect,
@@ -15,6 +16,11 @@ import {
   decodeDepth,
   tkey,
   tij,
+  ti,
+  tj,
+  capTier,
+  FLAT_ROOM,
+  GLOBE_ROOM,
   tileTable,
   tableRec,
   flatAddr,
@@ -689,6 +695,47 @@ for (const [i, j] of [
   [123456, -654321],
 ])
   assert.deepEqual(tij(tkey(i, j)), [i, j], `tkey round trip ${i},${j}`);
+// ti, tj: tij's two numbers, each alone (no array)
+for (let n = 0; n < 2000; n++) {
+  const i = ((n * 7919) % 4001) - 2000 + (n % 3 ? 0 : 2 ** 25 - 2001),
+    j = ((n * 104729) % 4001) - 2000 - (n % 5 ? 0 : 2 ** 25 - 2001),
+    k = tkey(i, j);
+  assert.deepEqual([ti(k), tj(k)], tij(k), `ti, tj of ${i},${j}`);
+  assert.deepEqual([ti(k), tj(k)], [i, j]);
+}
+
+// ---- the cap fallback ----
+assert.deepEqual([FLAT_ROOM, GLOBE_ROOM], [0.9, 0.8]);
+{
+  const caps = [Infinity, 4000, 1000, 250];
+  for (const room of [FLAT_ROOM, GLOBE_ROOM]) {
+    assert.equal(capTier(3, room * 250, caps, room), 3, 'exactly room * cap still fits');
+    assert.equal(capTier(3, Math.floor(room * 250) + 1, caps, room), 2, 'one more does not');
+    assert.equal(capTier(3, room * 1000 + 1, caps, room), 1);
+    assert.equal(capTier(3, 1e9, caps, room), 0, 'tier 0 holds everything');
+    assert.equal(capTier(3, 1e9, [10, 10, 10, 10], room), 0, 'stops at 0 whatever its cap');
+    assert.equal(capTier(0, 1e9, [10], room), 0);
+    assert.equal(capTier(1, room * 1000 + 1, caps, room), 1, 'never steps up');
+    // as the loop it replaces, for every tier and count
+    for (let t = 0; t < caps.length; t++)
+      for (let n = 0; n <= 4200; n += 7) {
+        let w = t;
+        while (w > 0 && n > room * caps[w]) w--;
+        assert.equal(capTier(t, n, caps, room), w, `capTier(${t}, ${n}) at ${room}`);
+      }
+  }
+  // 225 fits a cap of 250 on the flat map (0.9) and not on the globe (0.8)
+  assert.deepEqual([capTier(3, 225, caps, FLAT_ROOM), capTier(3, 225, caps, GLOBE_ROOM)], [3, 2]);
+  // The globe's shader has the rule in whole numbers (globeview.js: n * 100 > cap * ROOM100): the same answer
+  const R = Math.round(GLOBE_ROOM * 100);
+  assert.equal(R / 100, GLOBE_ROOM, 'GLOBE_ROOM is a whole number of hundredths');
+  for (let cap = 1; cap <= 20000; cap++)
+    for (let n = Math.floor(0.8 * cap) - 1; n <= Math.floor(0.8 * cap) + 2; n++)
+      if ((n > GLOBE_ROOM * cap) !== (n * 100 > cap * R)) assert.fail(`shader's rule differs at n ${n}, cap ${cap}`);
+  for (const cap of [65536, 262144, 1048576, 1048575, 999999, 40000000])
+    for (let n = Math.floor(0.8 * cap) - 2; n <= Math.floor(0.8 * cap) + 2; n++)
+      assert.equal(n > GLOBE_ROOM * cap, n * 100 > cap * R, `shader's rule at n ${n}, cap ${cap}`);
+}
 
 // ---- the table: one record per tile, its slot in every tier and its state bits ----
 assert.deepEqual([PREVIEW, PREV_ONLY, REFINED, RAW], [1, 2, 4, 8]);
@@ -1453,6 +1500,21 @@ for (const withIndex of [false, true]) {
     g1024 = globeSizes({ level: 7, W: 1600, H: 1000, budgetMB: 1024 });
   assert.ok(g256.mib < g512.mib && g512.mib < g1024.mib, `globeSizes scales monotonically: ${g256.mib} < ${g512.mib} < ${g1024.mib}`);
   assert.ok(g256.tiers.every((t) => Number.isInteger(t.slots) && t.slots > 0));
+}
+
+// windowGrew: a view's stores follow a larger window once it has kept one size for half a second, the view still
+{
+  const ok = { W: 900, H: 600, sizedW: 800, sizedH: 600, growing: false, sizedAt: 1000, grewAt: -1 };
+  assert.equal(windowGrew(ok, 'still', 1501), true);
+  assert.equal(windowGrew({ ...ok, W: 800, H: 700 }, 'still', 1501), true); // taller alone
+  assert.equal(windowGrew({ ...ok, W: 800 }, 'still', 1501), false); // no larger
+  assert.equal(windowGrew({ ...ok, W: 700, H: 500 }, 'still', 1501), false); // smaller
+  assert.equal(windowGrew({ ...ok, growing: true }, 'still', 1501), false);
+  assert.equal(windowGrew({ ...ok, grewAt: 1000 }, 'still', 1501), false); // this size was tried, and did not fit
+  assert.equal(windowGrew(ok, 'still', 1500), false); // not yet more than 500 ms at this size
+  assert.equal(windowGrew(ok, 'moving', 1501), false);
+  assert.equal(windowGrew({ ...ok, sizedAt: performance.now() - 2000 }, 'still'), true); // now: this clock
+  assert.equal(windowGrew({ ...ok, sizedAt: performance.now() }, 'still'), false);
 }
 
 console.log('tiles.js: all checks passed');

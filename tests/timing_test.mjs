@@ -100,5 +100,16 @@ assert.deepEqual(stampsToMs(BigUint64Array.of(10n, 10n, 7n, 3n, 0n, 5n), [true, 
   assert.equal(r.rate('flux2'), 2);
   assert.equal(r.msPer('flux2'), 500);
 }
+// onRate: called with every add's arguments (the defaults filled in), a result with no time included, before it counts
+{
+  const seen = [];
+  const r = rates({ onRate: (...a) => seen.push([...a, r.rate('gen')]) });
+  r.add('gen', 5, 4, 2);
+  r.add('conv', undefined);
+  assert.deepEqual(seen, [
+    ['gen', 5, 4, 2, null],
+    ['conv', undefined, 1, 1, null],
+  ]);
+}
 
 console.log('timing.js: all checks passed');

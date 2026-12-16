@@ -2,7 +2,8 @@
 //  - The tiling. geodesic(levels, anchorLevel): an icosahedron subdivided `levels` times; one tile per vertex, its cell
 //    the polygon of the circumcentres of the triangles around it (its Voronoi cell: hexagons, and 12 pentagons at the
 //    icosahedron's corners). neighbours(g): each cell's neighbours. cellAt(g, p): the cell nearest a point.
-//  - Class mixes. anchorWeights and cellMix: a cell's anchors and its blend of their mixes. classMix(points, p, soft,
+//  - Class mixes. anchorWeights and cellMix: a cell's anchors and its blend of their mixes. blendMix and blendZ:
+//    anchors blended by weight into one class mix and one z. classMix(points, p, soft,
 //    blocked, spacing): the class mix at a point, from the class layout (made by class_layout.py in the R3GAN2 code
 //    repo); nearestSpacing: each class's distance to its nearest neighbour, for classMix.
 //  - Noise. noiseField and noisePoint: a smooth field of unit 3-vectors over the globe. directions(mix, axes, R0): the
@@ -11,6 +12,8 @@
 //    the noise point p at length sqrt(3) (with own: at z0's own length along them), times psi.
 //  - The view. cellBuckets and cellsNear: the cells that can be on screen. tierFor: the image size a cell draws at.
 //    gridTargets: close in, each cell's place in a rectangular grid.
+// Imports tiles.js (capTier, GLOBE_ROOM: pure at import), so the worker globework.js loads it too.
+import { capTier, GLOBE_ROOM } from './tiles.js?v=20261214d'; // pure at import: no GPU, no DOM
 
 // anchorLevel (optional): also, for each vertex, the triangle of that coarser level it lies in (anchorOf, an index into
 // anchorTri, the coarse triangles' vertices; a coarse level's vertices are the first ones of every finer level).
@@ -279,12 +282,16 @@ export function anchorWeights(g, i, p0, nb = null) {
   ];
 }
 
-// A cell's class mix: its anchors' mixes (anchorMix(a) -> { class: weight }) blended by its anchor weights; classes
-// under 0.5% are dropped. p (optional): as anchorWeights.
-export function cellMix(g, i, anchorMix, p) {
+// Anchors blended into one class mix and one z. pairs: [[anchor, weight]] (anchorWeights gives them); an anchor of
+// weight 0 is left out. The order of the sums is part of what these give: a tile's image depends on every bit, so
+// a change here that only reorders them remakes every image (tests/globe_test.mjs: blendAsBefore).
+// blendMix -> { class: weight }: the anchors' mixes (anchorMix(a) -> { class: weight }), each class's weights summed
+// in the order of pairs, then divided by the sum of all the terms (added in the order met); classes then under drop
+// are left out, and the rest are not brought back to a sum of 1.
+export function blendMix(pairs, anchorMix, drop = 0) {
   const mix = {};
   let t = 0;
-  for (const [a, w] of anchorWeights(g, i, p)) {
+  for (const [a, w] of pairs) {
     if (!w) continue;
     const m = anchorMix(a);
     for (const c in m) {
@@ -294,10 +301,30 @@ export function cellMix(g, i, anchorMix, p) {
   }
   for (const c in mix) {
     mix[c] /= t;
-    if (mix[c] < 0.005) delete mix[c];
+    if (mix[c] < drop) delete mix[c];
   }
   return mix;
 }
+// blendZ -> a Float32Array: the anchors' z (anchorZ(a) -> a Float32Array) summed by weight, then scaled to the squared
+// length len2 (Z for a typical sample's length, sqrt(Z)). The first anchor is asked for its length whatever its weight.
+export function blendZ(pairs, anchorZ, len2) {
+  const Z = anchorZ(pairs[0][0]).length,
+    z = new Float32Array(Z);
+  let s = 0;
+  for (const [a, w] of pairs) {
+    if (!w) continue;
+    const n = anchorZ(a);
+    for (let k = 0; k < Z; k++) z[k] += w * n[k];
+  }
+  for (let k = 0; k < Z; k++) s += z[k] * z[k];
+  s = Math.sqrt(len2 / s);
+  for (let k = 0; k < Z; k++) z[k] *= s;
+  return z;
+}
+
+// A cell's class mix: its anchors' mixes (anchorMix(a) -> { class: weight }) blended by its anchor weights; classes
+// under 0.5% are dropped. p (optional): as anchorWeights.
+export const cellMix = (g, i, anchorMix, p) => blendMix(anchorWeights(g, i, p), anchorMix, 0.005);
 
 // The noise field over the globe: where the map blends random anchors in 64 dimensions (nearly orthogonal there, so
 // a blend never comes near zero), here the noise point is 3-D, where two random points can be nearly opposite and a
@@ -940,12 +967,11 @@ export function cellsNear(B, Rm, r, list, sorted = true) {
 // switch points): the smallest at least the cell's size on screen (cellPx, device px: the width of the square its image
 // spans, corner to corner of its hexagon, at the centre of the disc, where it is widest), so that no image is drawn
 // magnified; but only a tier whose store holds the cells in view (with room to spare): a smaller one would evict tiles
-// in view and remake them forever (the cap fallback: then a smaller size, magnified).
+// in view and remake them forever (the cap fallback, tiles.js: capTier, GLOBE_ROOM: then a smaller size, magnified).
 export function tierFor(cellPx, inView, caps, px) {
   let t = 0;
   while (t < px.length - 1 && cellPx > px[t]) t++;
-  while (t > 0 && inView > 0.8 * caps[t]) t--;
-  return t;
+  return capTier(t, inView, caps, GLOBE_ROOM);
 }
 
 const _SQRT3 = Math.sqrt(3);

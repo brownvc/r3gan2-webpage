@@ -6,18 +6,11 @@
 // its caption names (the class at the view's centre). With the field off, tiles keep their
 // purely random noise and nothing here does any work. The small globe's tiles stay on the GPU: they are stored in its
 // own two textures (tiles.js), made once, the first time it is shown, and it is drawn from them with WebGPU.
-import { geodesic, directions, tileZ, noiseField, noisePoint } from './globe.js?v=20261209d';
-import { tierShape, SAMPLE_WGSL } from './tiles.js?v=20261213a';
-import { fetchRetry } from './lab.js?v=20261213a';
+import { geodesic, directions, tileZ, noiseField, noisePoint } from './globe.js?v=20261214e';
+import { tierShape, SAMPLE_WGSL } from './tiles.js?v=20261214d';
+import { fetchRetry } from './lab.js?v=20261215a';
+import { flinger, unit, mul } from './input.js?v=20261213b';
 
-const unit = (v) => {
-  const r = Math.hypot(...v) || 1;
-  return v.map((x) => x / r);
-};
-const mul = (A, B) =>
-  [0, 1, 2].flatMap((i) =>
-    [0, 1, 2].map((j) => A[3 * i] * B[j] + A[3 * i + 1] * B[3 + j] + A[3 * i + 2] * B[6 + j]),
-  );
 const tr = (A) => [A[0], A[3], A[6], A[1], A[4], A[7], A[2], A[5], A[8]];
 const ortho = (M) => {
   // re-orthonormalise rows against drift
@@ -42,47 +35,6 @@ const mixKey = (mix) => {
   }
   return s;
 };
-// A flick, as on the maps: the drag's velocity (smoothed, px/s) carries on after the release and dies away (e^-6t); a
-// release more than 80 ms after the last move does not fling.
-function flinger(apply) {
-  let vx = 0,
-    vy = 0,
-    t = 0,
-    on = false,
-    last = 0;
-  return {
-    get on() {
-      return on;
-    },
-    down() {
-      vx = vy = 0;
-      on = false;
-      t = performance.now();
-    },
-    move(dx, dy) {
-      const now = performance.now(),
-        dt = Math.max(1, now - t) / 1000;
-      vx = 0.8 * vx + (0.2 * dx) / dt;
-      vy = 0.8 * vy + (0.2 * dy) / dt;
-      t = now;
-    },
-    up() {
-      on = performance.now() - t <= 80 && Math.hypot(vx, vy) > 50;
-      last = performance.now();
-    },
-    step() {
-      const now = performance.now(),
-        dt = Math.min(0.05, (now - last) / 1000);
-      last = now;
-      if (!on) return;
-      apply(vx * dt, vy * dt);
-      const k = Math.exp(-6 * dt);
-      vx *= k;
-      vy *= k;
-      if (Math.hypot(vx, vy) < 10) on = false;
-    },
-  };
-}
 
 // A model's noise directions, as fetched: [noiseaxes.json, noiseaxes.bin (an ArrayBuffer)], each null if it isn't there.
 // The page asks for the first model's as it opens, beside the weights, and hands them over (env.axes), so that the
@@ -126,8 +78,9 @@ export function createNoiseGlobe(env) {
       throw new Error(`its files didn’t load (${e.message}). Reload to try again`);
     });
     if (!aj || !ab) throw new Error('its files aren’t here');
+    const AXES_REC = 1 + 8 + 8 * 64; // floats per class in noiseaxes.bin: its trace, 8 lambdas, 8 directions of 64
     const rec = new Float32Array(ab),
-      C = rec.length / 521;
+      C = rec.length / AXES_REC;
     if (C !== 1000) throw new Error(`noiseaxes.bin holds ${C} classes, not 1000`);
     const a = {
       trace: new Float32Array(C),
@@ -135,9 +88,10 @@ export function createNoiseGlobe(env) {
       U: new Float32Array(C * 512),
     };
     for (let c = 0; c < C; c++) {
-      a.trace[c] = rec[c * 521];
-      a.lambda.set(rec.subarray(c * 521 + 1, c * 521 + 9), c * 8);
-      a.U.set(rec.subarray(c * 521 + 9, c * 521 + 521), c * 512);
+      const at = c * AXES_REC;
+      a.trace[c] = rec[at];
+      a.lambda.set(rec.subarray(at + 1, at + 9), c * 8);
+      a.U.set(rec.subarray(at + 9, at + AXES_REC), c * 512);
     }
     axes = a;
     R0 = Float32Array.from(aj.R0.flat());
@@ -331,7 +285,7 @@ export function createNoiseGlobe(env) {
     // rotate the named class(es)' noise by (ax, ay) radians; also rotates the small globe canvas if shown
     const c = centre();
     if (!c || !ready()) return false;
-    if (!opts || opts.moveSched !== false) G.sched.moved(); // keep the GPU queue light while dragging the small globe
+    if (!opts || opts.moveSched !== false) G.sched.moved(); // dragging the small globe is a movement (the scheduler's 'moving' state)
     if (faceMini()) Hm = mul(tr(Dm), Vm); // a move of the map since the last frame is taken up first (as in drawMini), so only the drag turns the drawn globe
     const cy = Math.cos(ax),
       sy = Math.sin(ax),
@@ -361,7 +315,9 @@ export function createNoiseGlobe(env) {
     if (!(r > 0)) return;
     spinBy(dx / r, dy / r);
   }
-  const miniFling = flinger(spinMini);
+  // A flick (input.js: flinger), quicker to start and to die than the globe view's (its 30 px/s, e^-4t, 4 px/s): a
+  // release faster than 50 px/s spins it on, dying away as e^-6t, to under 10 px/s.
+  const miniFling = flinger(spinMini, { decay: 6, start: 50, stop: 10 });
   let mdrag = null,
     mid = -1; // one pointer spins it: a second finger, or another mouse button, is ignored
   mini.addEventListener('pointerdown', (e) => {
@@ -377,11 +333,11 @@ export function createNoiseGlobe(env) {
       dy = e.clientY - mdrag[1];
     mdrag = [e.clientX, e.clientY];
     spinMini(dx, dy);
-    miniFling.move(dx, dy);
+    miniFling.track(dx, dy);
   });
   const mup = (e) => {
     if (!mdrag || e.pointerId !== mid) return;
-    miniFling.up();
+    miniFling.release();
     mdrag = null;
   };
   const mcancel = (e) => {
@@ -930,15 +886,9 @@ ${SAMPLE_WGSL}
               sink,
             };
           });
-          const p =
-            B === 1
-              ? pv
-                ? G.preview(items[0].inputs, null, sh.NOISE, items[0].keepId, items[0].sink)
-                : G.generate(items[0].inputs, null, sh.NOISE, undefined, items[0].keepId, items[0].sink, d64)
-              : pv
-                ? G.previewBatch(items, sh.NOISE)
-                : G.generateBatch(items, sh.NOISE, d64);
-          return p.catch((e) => console.error(e)).finally(finish);
+          return G.run(items, { pv, depth: d64, noise: sh.NOISE })
+            .catch((e) => console.error(e))
+            .finally(finish);
         } catch (e) {
           finish();
           return Promise.reject(e);

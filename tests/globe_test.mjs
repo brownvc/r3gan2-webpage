@@ -6,6 +6,8 @@ import {
   cellAt,
   classMix,
   cellMix,
+  blendMix,
+  blendZ,
   directions,
   tileZ,
   noiseField,
@@ -1264,6 +1266,165 @@ const tests = {
       close > 0 && visited < 6 * close,
       `close in, ${visited} cells visited for ${close} on screen`,
     );
+  },
+  blendMix() {
+    const mixes = { a: { 3: 1 }, b: { 7: 0.5, 3: 0.5 } },
+      of = (a) => {
+        assert.ok(a in mixes, 'an anchor of weight 0 is not asked for');
+        return mixes[a];
+      },
+      pairs = [
+        ['b', 0.75],
+        ['none', 0],
+        ['a', 0.25],
+      ];
+    // each class's weights summed over the anchors, and the whole brought to a sum of 1
+    assert.deepEqual(blendMix(pairs, of), { 3: 0.625, 7: 0.375 });
+    assert.deepEqual(
+      Object.keys(blendMix(pairs, of)),
+      ['3', '7'],
+      'classes ascending, as an object lists them',
+    );
+    // under drop: left out, and the rest not brought back to 1
+    assert.deepEqual(blendMix(pairs, of, 0.4), { 3: 0.625 });
+    assert.deepEqual(blendMix(pairs, of, 0.375), { 3: 0.625, 7: 0.375 }, 'a weight equal to drop stays');
+  },
+  blendZ() {
+    const zs = { a: Float32Array.of(1, 0, 0, 2), b: Float32Array.of(0, 3, 0, 1) },
+      of = (a) => {
+        assert.ok(a in zs, 'an anchor of weight 0 is not asked for');
+        return zs[a];
+      },
+      z = blendZ(
+        [
+          ['a', 0.25],
+          ['none', 0],
+          ['b', 0.75],
+        ],
+        of,
+        4,
+      );
+    assert.ok(z instanceof Float32Array && z.length === 4);
+    assert.ok(Math.abs(z.reduce((s, x) => s + x * x, 0) - 4) < 1e-5, 'squared length 4');
+    // the direction is the weighted sum's: (0.25, 2.25, 0, 1.25)
+    assert.ok(Math.abs(z[1] / z[0] - 9) < 1e-5 && Math.abs(z[3] / z[0] - 5) < 1e-5 && z[2] === 0);
+  },
+  blendAsBefore() {
+    // The globe's three copies as they were before blendMix and blendZ (cellMix of globe.js; z0At and inputsAt of
+    // globeview.js), word for word but for where their pairs come from: the new functions must give the same bits.
+    const Z = 64;
+    const oldCellMix = (pairs, anchorMix) => {
+      const mix = {};
+      let t = 0;
+      for (const [a, w] of pairs) {
+        if (!w) continue;
+        const m = anchorMix(a);
+        for (const c in m) {
+          mix[c] = (mix[c] || 0) + w * m[c];
+          t += w * m[c];
+        }
+      }
+      for (const c in mix) {
+        mix[c] /= t;
+        if (mix[c] < 0.005) delete mix[c];
+      }
+      return mix;
+    };
+    const oldZ0At = (pairs, anchorZ) => {
+      const z = new Float32Array(Z);
+      let s = 0;
+      for (const [a, w] of pairs) {
+        if (!w) continue;
+        const n = anchorZ(a);
+        for (let k = 0; k < Z; k++) z[k] += w * n[k];
+      }
+      for (let k = 0; k < Z; k++) s += z[k] * z[k];
+      s = Math.sqrt(Z / s);
+      for (let k = 0; k < Z; k++) z[k] *= s;
+      return z;
+    };
+    const oldInputsAt = (pairs, anchorMix, anchorZ) => {
+      const mix = {},
+        z0 = new Float32Array(Z);
+      let t = 0,
+        s = 0;
+      for (const [a, w] of pairs) {
+        if (!w) continue;
+        const m = anchorMix(a),
+          n = anchorZ(a);
+        for (const c in m) {
+          mix[c] = (mix[c] || 0) + w * m[c];
+          t += w * m[c];
+        }
+        for (let k = 0; k < Z; k++) z0[k] += w * n[k];
+      }
+      for (const c in mix) {
+        mix[c] /= t;
+        if (mix[c] < 0.005) delete mix[c];
+      }
+      for (let k = 0; k < Z; k++) s += z0[k] * z0[k];
+      s = Math.sqrt(Z / s);
+      for (let k = 0; k < Z; k++) z0[k] *= s;
+      return { z: z0, mix };
+    };
+    let seed = 20261213;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+    const sameMix = (got, want, what) => {
+      assert.deepEqual(Object.keys(got), Object.keys(want), `${what}: classes and their order`);
+      for (const c in want)
+        assert.ok(Object.is(got[c], want[c]), `${what}: class ${c}, ${got[c]} for ${want[c]}`);
+    };
+    const sameZ = (got, want, what) => {
+      assert.ok(got instanceof Float32Array && got.length === want.length, `${what}: Z numbers`);
+      for (let k = 0; k < want.length; k++)
+        assert.ok(Object.is(got[k], want[k]), `${what}: z[${k}], ${got[k]} for ${want[k]}`);
+    };
+    let dropped = 0,
+      zero = 0;
+    for (let trial = 0; trial < 2000; trial++) {
+      const mixes = [],
+        zs = [];
+      for (let a = 0; a < 3; a++) {
+        // an anchor's mix: 1 to 4 of 8 classes (so anchors share some), some weights small enough to be dropped
+        const m = {},
+          n = 1 + Math.floor(rnd() * 4);
+        for (let k = 0; k < n; k++)
+          m[Math.floor(rnd() * 8) * 37] = rnd() < 0.2 ? rnd() * 0.02 : rnd();
+        let t = 0;
+        for (const c in m) t += m[c];
+        for (const c in m) m[c] /= t;
+        mixes.push(m);
+        zs.push(Float32Array.from({ length: Z }, () => rnd() * 4 - 2));
+      }
+      // weights as anchorWeights gives them: three, summing to 1, sometimes one of them 0 (any of the three)
+      const w = [rnd(), rnd(), rnd()];
+      if (rnd() < 0.2) {
+        w[Math.floor(rnd() * 3)] = 0;
+        zero++;
+      }
+      const s = w[0] + w[1] + w[2],
+        pairs = w.map((x, a) => [a, x / s]);
+      const anchorMix = (a) => mixes[a],
+        anchorZ = (a) => zs[a];
+      const want = oldCellMix(pairs, anchorMix),
+        met = new Set(pairs.flatMap(([a, x]) => (x ? Object.keys(mixes[a]) : [])));
+      if (Object.keys(want).length < met.size) dropped++;
+      sameMix(blendMix(pairs, anchorMix, 0.005), want, `trial ${trial}, cellMix`);
+      sameZ(blendZ(pairs, anchorZ, Z), oldZ0At(pairs, anchorZ), `trial ${trial}, z0At`);
+      const both = oldInputsAt(pairs, anchorMix, anchorZ);
+      sameMix(blendMix(pairs, anchorMix, 0.005), both.mix, `trial ${trial}, inputsAt's mix`);
+      sameZ(blendZ(pairs, anchorZ, Z), both.z, `trial ${trial}, inputsAt's z`);
+    }
+    assert.ok(
+      dropped > 50 && zero > 50,
+      `the cases meant: ${dropped} with a class dropped, ${zero} with a weight of 0`,
+    );
+    // cellMix itself, on a real tiling
+    const gl = geodesic(3, 2),
+      anc = {},
+      mixOf = (a) => (anc[a] ??= { [a % 5]: 0.7, [(a % 3) + 5]: 0.3 });
+    for (let i = 0; i < gl.n; i++)
+      sameMix(cellMix(gl, i, mixOf), oldCellMix(anchorWeights(gl, i), mixOf), `cell ${i}`);
   },
 };
 let failed = 0;

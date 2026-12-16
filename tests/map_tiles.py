@@ -18,7 +18,7 @@ the globe's level 8 (twice, about 0.5 and 1 GB of GPU memory); without it those 
       counts the view's own tiles; and over one session on every view nothing but fences is read back
   t9  a larger window whose globe build finds no room is tried once for that size, not on every still frame
   t10 the flat renderer uploads only the squares that changed: none while the view is still
-  t11 the noise globe keeps its latents within its own budget, so the map's decodes find theirs
+  t11 the noise globe keeps its latents within its own pool, so the map's decodes find theirs
   t12 eviction: a long pan both ways makes no tile over and over; under pressure (one screenful of stores, a diagonal
       pan) the stores keep the tiles on screen
   t13 keepFull far out: FLUX.2 tiles the pyramid alone holds are not made again when the decoder switches to TAEF2
