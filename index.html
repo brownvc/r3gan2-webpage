@@ -429,6 +429,22 @@ redirect_from: r3gan2/
         height: 760px;
         border: 0;
       }
+      /* the slides in Microsoft's viewer: as wide as the videos, 16:9 plus the viewer's toolbar */
+      iframe.slides {
+        --w: min(1120px, calc(100vw - 32px));
+        display: block;
+        width: var(--w);
+        height: calc(var(--w) * 9 / 16 + 24px);
+        position: relative;
+        left: 50%;
+        transform: translateX(-50%);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+      }
+      .slides-link {
+        text-align: center;
+        margin: 0.6em 0 0;
+      }
       .nogpu {
         text-align: center;
         color: var(--ink-muted);
@@ -573,6 +589,7 @@ redirect_from: r3gan2/
           >Weights</a
         >
         <a href="map.html">Live generator</a>
+        <a href="#slides">Slides</a>
       </nav>
 
       <div class="takehome">
@@ -669,6 +686,22 @@ redirect_from: r3gan2/
             ></video>
           </a>
         </div>
+      </section>
+
+      <section id="slides-section">
+        <h2 id="slides">Slides</h2>
+        <iframe
+          class="slides"
+          title="R3GAN2 slides"
+          src="https://1drv.ms/p/c/e10e204fb9e6f665/IQSpG1GQE41DSo6YuHZHg3d2ASnJfwJ8dadr9rWm-5LIcfo?em=2&amp;wdAr=1.7777777777777777"
+          loading="lazy"
+          allow="fullscreen"
+        ></iframe>
+        <p class="slides-link">
+          <a href="https://1drv.ms/p/c/e10e204fb9e6f665/IQSpG1GQE41DSo6YuHZHg3d2ASnJfwJ8dadr9rWm-5LIcfo"
+            >Open in OneDrive (PowerPoint, 92 MB)</a
+          >
+        </p>
       </section>
 
       <section id="demo-section">

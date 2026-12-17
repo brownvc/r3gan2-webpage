@@ -8,7 +8,7 @@ import re
 import sys
 
 ROOT = pathlib.Path(__file__).parent
-ORDER = ['samples', 'speed', 'map', 'demo', 'abstract', 'citation', 'acknowledgements', 'references']
+ORDER = ['samples', 'speed', 'map', 'slides', 'demo', 'abstract', 'citation', 'acknowledgements', 'references']
 problems = []
 
 index = (ROOT / 'index.html').read_text(encoding='utf-8') if (ROOT / 'index.html').exists() else ''
