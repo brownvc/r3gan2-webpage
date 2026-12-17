@@ -193,7 +193,7 @@ export function createNoiseGlobe(env) {
   // second time) until the layout's epoch or the model changes. Directions depend on the mix and the model alone;
   // two mixes within 1/1000 of each other share a cache entry, the first comer's, as they always did, and warming
   // can change which comes first (see the layouts' notes).
-  // ponytail: seen trusts the layout's epoch to change whenever a tile's mix does; where it does not, that tile is
+  // seen trusts the layout's epoch to change whenever a tile's mix does; where it does not, that tile is
   // just not warmed (its own work computes as before). Give kick a mix version if a profile ever shows such misses.
   function warm(mix) {
     if (!ready()) return false;
@@ -770,7 +770,7 @@ ${SAMPLE_WGSL}
       miniMixSince = performance.now();
       sh.wake();
       // the caption's second line: the share of the variation the 3 directions carry, for the classes it names
-      // ponytail: the "(at ψ = 1)" note follows ψ only when the mix next changes
+      // The "(at ψ = 1)" note follows ψ only when the mix next changes
       const nm = named(mix).map((t) => G.names[t]);
       $('minivar').textContent =
         `${Math.round(100 * dirsFor(mix).share)}% of ` +

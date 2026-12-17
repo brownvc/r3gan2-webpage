@@ -54,7 +54,7 @@ export async function fitBeside(tryAll, held, drop, mayDrop = () => true) {
 // blamed. The download is not marked: a tab closed or killed while it waits on the network says nothing about memory.
 // A page left normally (pagehide) clears the marker, and so does a hidden tab, which the browser may discard at any
 // time. The record is the browser's (localStorage). No storage (private mode): no memory, never an error.
-// ponytail: a crash is remembered only when the same tab reloads (not when the crashed tab is closed), and only from
+// A crash is remembered only when the same tab reloads (not when the crashed tab is closed), and only from
 // the last byte on (not a tab killed earlier, as the weights stream to the GPU). A heartbeat in localStorage would
 // cover the first, a marker from the first upload the second.
 // Batches (lab.js builds a network for up to 256 tiles at once, and grows its buffers while running): such a build or

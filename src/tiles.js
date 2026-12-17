@@ -757,7 +757,7 @@ fn tileAt(g: vec4f, slot: u32, uv: vec2f) -> vec3f {
 // beyond that k x k, k = ceil(F) from 2 to 4 (F: texels the pixel covers on its longer axis), spread evenly over
 // +-(F - 1) / 2 texels on each axis, so the filter widens smoothly from a single tap (no step as the zoom changes), is
 // the usual 2 x 2 supersample at a 2x shrink, and a tile drawn from a much larger copy does not shimmer.
-// ponytail: 4 x 4 at most; past a 4x shrink the taps spread apart (mipmaps, if that ever shows).
+// 4 x 4 at most; past a 4x shrink the taps spread apart (mipmaps, if that ever shows).
 fn tileColor(t: texture_2d_array<f32>, s: sampler, g: vec4f, slot: u32, uv: vec2f, fw: vec2f) -> vec4f {
   let n = g.y - 2.0; let f = fw * n; let F = max(f.x, f.y);
   if (F <= 1.0) { let p = tileAt(g, slot, uv); return textureSampleLevel(t, s, p.xy, i32(p.z), 0.0); }

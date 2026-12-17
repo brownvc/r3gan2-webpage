@@ -341,7 +341,7 @@ async function* chunksOf(body) {
 // as a compressed body announces its compressed size. A download is watched: whenever its next bytes are awaited (the
 // response, then each chunk; not while the caller is busy with one), NET.idle with none ends it. A download that fails
 // throws in words a page can show: 'Download stalled', 'Download failed' (the network's own error says less).
-// ponytail: a failed download starts from zero on the next try; resuming needs Range requests and a kept partial copy.
+// A failed download starts from zero on the next try; resuming needs Range requests and a kept partial copy.
 // onStatus: short progress messages; what: the file as messages name it; log: a fuller record.
 export async function* cachedChunks(
   name,
@@ -441,7 +441,7 @@ export async function* cachedChunks(
   if (cache) {
     try {
       for (const k of await cache.keys()) if (k.url.startsWith(url + '?v=')) await cache.delete(k);
-      // ponytail: tee() has no backpressure, so whichever of the caller and storage is slower has its chunks queued
+      // tee() has no backpressure, so whichever of the caller and storage is slower has its chunks queued
       // in memory, up to the whole file. Not seen in Task 36's measurements (L over localhost: 42 MB peak). If a slow
       // disk or GPU shows it, feed storage through a writer this loop awaits instead of a tee.
       const [mine, store] = body.tee();
@@ -1295,7 +1295,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
         else if (plan && (await grow(BATCH_PLANS.find((t) => t[0] === 4)))) {
           const g1 = await genMs(builtNet, 1),
             g4 = await genMs(builtNet, 4);
-          // ponytail: one 4-tile reading, per tile at least 15% of a one-tile pass against timer noise (0.1 ms steps);
+          // One 4-tile reading, per tile at least 15% of a one-tile pass against timer noise (0.1 ms steps);
           // time 16 too if a GPU's batch cost bends well past 4
           const r = (g4 - g1) / 3 / g1,
             per = Number.isFinite(r) ? Math.max(0.15, Math.min(1, r)) : 1;
@@ -2430,7 +2430,7 @@ export async function createLab({ onStatus = () => {} } = {}) {
     // Explicit ?batch=N override honours the requested batch (within the network's capacity at that depth), but never a
     // batch whose slowest single kernel is estimated over 100 ms: a slice cannot be cut below one kernel, and a kernel
     // near Windows' 2 s GPU timeout can take the whole machine down (L at 256 on an 880M iGPU, 8 Dec 2026).
-    // ponytail: linear in the batch (as measured for L: 3.9 ms a kernel alone, 59 ms at 16), from the one-tile times.
+    // Linear in the batch (as measured for L: 3.9 ms a kernel alone, 59 ms at 16), from the one-tile times.
     if (opts.forceBatch != null) {
       const slowest = Math.max(0, ...built.opMs);
       while (cap > 1 && cap * slowest > 100) cap >>= 1;

@@ -5143,7 +5143,7 @@
         // Reset to defaults: the page opened afresh at its bare address. Every setting is the link's (showConfig), so
         // without it the model, the layout, the settings, the view, the path and the noise spins are the defaults',
         // and every tile is gone; nothing is left over to miss.
-        // ponytail: a reload, so the network is built again from browser storage (seconds). An in-page reset would
+        // A reload, so the network is built again from browser storage (seconds). An in-page reset would
         // have to undo each setting and each view's state one by one; worth it only if those seconds matter.
         $('resetall').onclick = () => location.assign(location.pathname);
         const applyNoiseStr = () => {
@@ -5879,7 +5879,7 @@
             // just above decodes.
             const left = C.left,
               leftP = C.leftP;
-            // the view complete: the latent pass is over (ponytail: 1 s, so a want list not yet collected after the
+            // the view complete: the latent pass is over (1 s, so a want list not yet collected after the
             // remake does not read as complete; a view panned away mid-pass ends it when complete there)
             if (passAt && !left && pm - passAt > 1000) {
               passAt = 0;

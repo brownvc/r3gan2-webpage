@@ -15,7 +15,7 @@ const SHELL = 'r3gan2-shell-v1';
 const OUTSIDE = ['use.typekit.net', 'p.typekit.net', 'visual.cs.brown.edu'];
 const SKIP = /(weights|embed|vae_dec\w*)\.bin$|\.(mp4|webm|mov)$/;
 // Fetched when the worker is installed, so a page not yet visited opens offline too. A file missing here is still kept
-// once a page asks for it. ponytail: a list by hand; images (10 MB) and the noise directions are kept only once shown.
+// once a page asks for it. A list by hand; images (10 MB) and the noise directions are kept only once shown.
 const FILES = [
   './',
   'index.html',

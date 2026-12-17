@@ -16,3 +16,10 @@ read them from this folder instead.
 
 Before pushing, run `python check.py`: it checks section order, local links and images, and that every data file is
 fetched through `DATA`.
+
+Modules are imported with a version tag (`?v=`). When a file changes, change its tag in every file that imports it,
+and then those files' tags in turn, up to `map.html`, `index.html` or `generator.html`; otherwise browsers keep the
+old copy.
+
+Tests: serve this folder (`python -m http.server 8768`), then run `python tests/quick.py`. It runs the Node tests and
+loads each view once in Chrome. The longer browser suites in `tests/` are for before a push.

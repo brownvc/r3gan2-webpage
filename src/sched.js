@@ -167,12 +167,12 @@ export function createSched({
   // when the GPU is behind its estimates: the least-late acknowledgement of a submit made with work ahead of it came
   // over max(slice, budget / 4) after the reporting delay. Else doubled when the budget held work back and the GPU was
   // under AUTO_BUSY_MAX busy: ms acknowledged plus the estimate's corrections (shift), per ms of wall time.
-  // ponytail: busy is from the queue's own estimates, not live timestamps, and a late page thread delays every
+  // Busy is from the queue's own estimates, not live timestamps, and a late page thread delays every
   // acknowledgement alike (the least of a window is taken against that); AUTO_SHRINK_WAIT_MS without growing after a
   // cut is the only hysteresis. Upgrade: lab.js's gpuMsTotal through a hook if this misreads.
   // A doubling is kept only if the next window is busier by AUTO_GROW_GAIN; if not, the budget goes back down and does
   // not grow again for AUTO_REGROW_WAIT_MS: lateness alone never brings a large budget down, as a long queue with good
-  // estimates is never late. ponytail: at most AUTO_MAX ms, as the budget is also pan lag.
+  // estimates is never late. At most AUTO_MAX ms, as the budget is also pan lag.
   const AUTO_MAX = 64,
     AUTO_WINDOW_MS = 400, // a window: this long with work to do
     AUTO_SHRINK_WAIT_MS = 4000, // no growing for this long after a halving for lateness

@@ -8,7 +8,7 @@
 // which runs the same scenario on that commit's source (git show; the functions' text as written there, with the
 // view's variables they closed over given to them) and prints it. Without --print, --at checks that source against
 // FIX: the test passes on the code before the move and on the module after it.
-// ponytail: hashes of floats, so another JS engine's Math.cos could differ in a last bit; compare values within a
+// Hashes of floats, so another JS engine's Math.cos could differ in a last bit; compare values within a
 // tolerance if that ever happens.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
